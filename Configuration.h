@@ -144,6 +144,24 @@ struct MyConfig {
     bool        aiAdaptiveStrategies = true;
     bool        aiRestartCountdown = true;
 
+    // Video recording master enable (Game Play tab, "Enable Recording:",
+    // METAL_DESIGN.md §8, 2 Dec 2026).  When OFF, neither recorder can start
+    // and the menu entry is hidden; when ON, the menu / HOME toggle can start
+    // screenRecorder (gameplayRecorder's high-score start lives in Daniel's
+    // unmerged vector system and is out of scope for the CPGE base).
+    // Default is OFF on mobile / Apple GPUs and ON elsewhere, decided on
+    // Daniel's behalf (his instruction: OFF on Android and macOS; iOS OFF by
+    // the same mobile-GPU reasoning, Windows/Linux ON to preserve current
+    // HOME-recording behaviour).  The default applies only when the key is
+    // absent from GameConfig.cfg (first run / old config) — a saved choice is
+    // never overwritten.  Same persistence rules as the AI fields above
+    // (j.value defaults, NOT part of calculateChecksum()).
+    #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
+        bool    enableRecording = false;   // Android / macOS / iOS: OFF
+    #else
+        bool    enableRecording = true;    // Windows / Linux: ON (no-regression default)
+    #endif
+
     int         vectorQuality     = 0;
     int         vectorTargetFps   = 60;
     long double vectorDetailDist  = 1.0;

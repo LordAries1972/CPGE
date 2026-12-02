@@ -26,7 +26,7 @@ elseif(RENDERER STREQUAL "METAL")
     set(RENDERER_PREFIX "METAL")
     set(RENDERER_DEFINE "__USE_METAL__")
 else()
-    message(FATAL_ERROR "Unknown RENDERER '${RENDERER}'. Valid values: DX11, DX12, OpenGL, Vulkan")
+    message(FATAL_ERROR "Unknown RENDERER '${RENDERER}'. Valid values: DX11, DX12, OpenGL, Vulkan, METAL")
 endif()
 
 # Platform-appropriate output name:

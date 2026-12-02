@@ -77,7 +77,7 @@
 #include "GamingAI.h"
 #include "MyRandomizer.h"
 
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
     #include "TTSManager.h"
 #endif
 
@@ -86,6 +86,10 @@
     #include <android_native_app_glue.h>           // struct android_app, android_main entry
     #include <android/input.h>                     // AInputEvent, ALooper_pollAll
     #include <android/keycodes.h>                  // AKEYCODE_*
+#endif
+
+#if defined(PLATFORM_APPLE)
+    #include "AppleApp.h"                          // Shared Apple app accessor (Run/GetMetalLayer/...)
 #endif
 
 #include "Renderer.h"
@@ -111,7 +115,19 @@
             #error No rendering backend defined for Linux platform!
         #endif
     #elif defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-        #include "OpenGLRenderer.h" // OpenGL as a fallback for macOS/iOS
+        // Apple renderer selection (Metal §10 item 6): Metal is the primary
+        // Apple backend; OpenGL stays as the header-only fallback. A build
+        // with neither define fails here instead of silently including the
+        // wrong renderer. METALRenderer.h does not exist yet — it is created
+        // with the Metal core (METAL_DESIGN.md §12 step 3); no Apple build
+        // defines __USE_METAL__ until then.
+        #if defined(__USE_METAL__)
+            #include "METALRenderer.h"
+        #elif defined(__USE_OPENGL__)
+            #include "OpenGLRenderer.h" // OpenGL as a fallback for macOS/iOS
+        #else
+            #error No rendering backend defined for macOS/iOS platform!
+        #endif
     #else
         #error Unsupported Rendering platform!
     #endif
@@ -127,6 +143,7 @@
 #include "Lights.h"
 #include "MoviePlayer.h"
 #include "ScreenRecorder.h"
+#include "RecordingGate.h"
 #include "ConsoleWindow.h"
 
 // You may use MP3 Players along with one additional module player (XM, S3M, MPTM, IT, MOD).  
@@ -204,9 +221,9 @@ extern ConsoleWindow consoleWindow;
 #endif
 
 // If we are using Text To Speech, we need to include the TTSManager
-// (Windows SAPI, Linux eSpeak-ng; Android uses the platform TTS via JNI
-// in Phase D, so it is not included there yet).
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+// (Windows SAPI, Linux eSpeak-ng, Apple AVSpeechSynthesizer; Android uses
+// the platform TTS via JNI in Phase D, so it is not included there yet).
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
     TTSManager ttsManager;
 #endif
 
@@ -1034,12 +1051,21 @@ static bool PumpPlatformMessages()
     return handled;
 }
 
-#else // neither PLATFORM_WINDOWS, PLATFORM_LINUX nor PLATFORM_ANDROID
+#elif defined(PLATFORM_APPLE)
+
+static void CloseEngineWindow(HINSTANCE /*hInstance*/) {}
+// Apple: NSApplication (macOS) / UIApplication (iOS) owns the event loop on
+// the main thread — AppleApp.mm runs it there and forwards keyboard / mouse /
+// touch input to the engine.  The engine thread's PumpPlatformMessages() is
+// therefore a no-op; returning false keeps the main loop's cadence unchanged.
+static bool PumpPlatformMessages() { return false; }
+
+#else // neither PLATFORM_WINDOWS, PLATFORM_LINUX, PLATFORM_ANDROID nor PLATFORM_APPLE
 
 static void CloseEngineWindow(HINSTANCE /*hInstance*/) {}
 static bool PumpPlatformMessages() { return false; }
 
-#endif // PLATFORM_WINDOWS / PLATFORM_LINUX / PLATFORM_ANDROID
+#endif // PLATFORM_WINDOWS / PLATFORM_LINUX / PLATFORM_ANDROID / PLATFORM_APPLE
 
 
 // *----------------------------------------------------------------------------------------------
@@ -1256,11 +1282,81 @@ void android_main(struct android_app* app)
     RunEngine(nullptr, 0);
     s_androidEngineStarted = false;
 }
-#endif // PLATFORM_WINDOWS / PLATFORM_LINUX / PLATFORM_ANDROID
+
+#elif defined(PLATFORM_APPLE)
+// ----------------------------------------------------------------------------------------------
+// Apple entry point: NSApplicationMain (macOS) / UIApplicationMain (iOS) via
+// AppleApp.  AppKit/UIKit owns the main thread's event loop, so
+// AppleApp::Run() spawns the engine thread (which waits for the CAMetalLayer,
+// then runs the shared preamble + RunEngine() through AppleApp_RunEngine()
+// below) and then runs the application loop on this thread; it returns only
+// at quit.
+// ----------------------------------------------------------------------------------------------
+int main(int argc, char* argv[])
+{
+    return AppleApp::Run(argc, argv);
+}
+
+// AppleApp_RunEngine — the engine thread's entry, called by AppleApp.mm once
+// the window / CAMetalLayer exists.  Mirrors the WinMain / Linux main() /
+// android_main() preamble (buffers, base directory, config, renderer
+// instance) and then hands control to the shared RunEngine() body.  The
+// CAMetalLayer* arrives as a void* (the .mm side owns it); hwnd carries it
+// (HWND is void* on Apple — see Platform.h).
+extern "C" int AppleApp_RunEngine(void* metalLayer)
+{
+    // Initialize local Buffers.
+    SecureZeroMemory(&winMetrics, sizeof(WindowMetrics));
+    SecureZeroMemory(&errorMsg, sizeof(errorMsg));
+
+    baseDir = sysUtils.Get_Current_Directory();
+
+    // Load in our Configuration file.
+    config.loadConfig();
+
+    // Create appropriate Renderer Interface
+    if (CreateRendererInstance() != EXIT_SUCCESS)
+    {
+        debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[SYSTEM]: Failed to Renderer Instance.\n");
+        return EXIT_FAILURE;
+    }
+
+    // The CAMetalLayer is the engine's window handle (MetalRenderer::
+    // Initialize takes the layer from hwnd).
+    hwnd = reinterpret_cast<HWND>(metalLayer);
+
+    return RunEngine(nullptr, 0);
+}
+
+// AppleApp_HandlePointerEvent — pointer input bridge for AppleApp.mm
+// (macOS mouse, iOS touch). AppleApp.mm converts the event to pixels in
+// top-left-origin coordinates (the engine's convention, like Windows /
+// Linux); this updates the engine pointer state and feeds the GUI.
+// action: 0 = down, 1 = up / cancel, 2 = move. Mirrors the Android touch
+// handler (HandleAndroidInputEvent) and the Linux motion handler.
+extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action)
+{
+    cursorPos.x = static_cast<LONG>(x);
+    cursorPos.y = static_cast<LONG>(y);
+    myMouseCoords.x = x;
+    myMouseCoords.y = y;
+    if (action == 0)
+        isLeftClicked = true;
+    else if (action == 1)
+        isLeftClicked = false;
+    // Clamp to the window (mirrors the Linux motion handler).
+    if (cursorPos.x >= winMetrics.width)
+        myMouseCoords.x = static_cast<float>(winMetrics.width - 1);
+    if (cursorPos.y >= winMetrics.height)
+        myMouseCoords.y = static_cast<float>(winMetrics.height - 1);
+    guiManager.HandleAllInput(myMouseCoords, isLeftClicked);
+}
+#endif // PLATFORM_WINDOWS / PLATFORM_LINUX / PLATFORM_ANDROID / PLATFORM_APPLE
 
 // ----------------------------------------------------------------------------------------------
 // RunEngine() — the shared engine body used by every platform entry point.
-// WinMain (Windows) and main() (Linux) both do the same preamble first
+// WinMain (Windows), main() (Linux), android_main() (Android) and
+// AppleApp_RunEngine() (Apple) all do the same preamble first
 // (base directory, config load, renderer instance, window creation) and
 // then call this: exception-handler setup, subsystem init, renderer init,
 // the main loop, and shutdown/cleanup. Platform-only calls inside are
@@ -1490,7 +1586,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         fxManager.Initialize();
 
         // Initialize TTSManager (Text To Speech: Windows SAPI, Linux eSpeak-ng)
-        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
             // Initialise our TTS Manager
             if (!ttsManager.Initialize()) {
                 debug.logLevelMessage(LogLevel::LOG_WARNING, L"TTS system initialization failed - continuing without TTS");
@@ -1647,7 +1743,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
 
             screenRecorder.SetMicMonitorGain(static_cast<float>(cfg.microphoneVolume));
             screenRecorder.SetMicRecordGain (static_cast<float>(cfg.microphoneVolume));
-            #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+            #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
                 // Always hand the volume to the speech engine, whether or not Text-to-Speech is switched on right now: the manager remembers it, so a line spoken after the
                 // switch is turned on already uses the slider's value (it used to keep the old volume until the slider was moved again).
                 if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR)
@@ -1656,8 +1752,8 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         });
 
         // Add TTS announcement for Startup Splash Screen (Windows SAPI,
-        // Linux eSpeak-ng; Android uses the platform TTS in Phase D).
-    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+        // Linux eSpeak-ng, Apple AVSpeechSynthesizer; Android uses the platform TTS in Phase D).
+    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
         if (config.myConfig.UseTTS)
         {
             if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR) {
@@ -1673,7 +1769,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         //  --------------------------------------------------------------------------
         sysUtils.StartTimer();                                  // Start the system timer
         OpenStartMovieAndPlay();                                // Start the opening movie
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
         // From here the main loop is running: fatal errors may now request
         // a quit (see Debug::EmitMessage). Startup errors above this point
         // are logged only, so a missing intro movie cannot kill the engine
@@ -1908,11 +2004,40 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                 // hook, so the message pump is never blocked.
                 if (bRecordingToggleRequested.exchange(false))
                 {
-                    if (screenRecorder.IsRecording())
+                    // Recording master enable (Game Play option, METAL_DESIGN.md §8):
+                    // when OFF, neither the menu entry nor HOME can start a
+                    // recording — the request is consumed and ignored.  The menu
+                    // entry is hidden in that state; HOME is a silent no-op.
+                    if (!config.myConfig.enableRecording)
                     {
-                        screenRecorder.StopRecording();
+                        debug.logLevelMessage(LogLevel::LOG_INFO, L"[REC] Recording is disabled in Game Play options — toggle ignored.");
+                    }
+                    else if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+                    {
+                        // Stop whichever recorder is running.  gameplayRecorder
+                        // has no start path in the CPGE base (its high-score
+                        // start lives in Daniel's unmerged vector system), so
+                        // in practice this stops screenRecorder; stopping both
+                        // keeps the menu label truthful if it ever is running.
+                        if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
+                        if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
                         soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
                         debug.logLevelMessage(LogLevel::LOG_INFO, L"[REC] Recording stopped.");
+                        guiManager.RefreshGameMenuRecordingButton();
+                    }
+                    else if (!RecordingGate::CanStartRecording())
+                    {
+                        // 60 fps gate (METAL_DESIGN.md §8): the smoothed frame
+                        // time has not held within the 15% recording reserve
+                        // for 1.0 s — refuse the start.  One-shot warning,
+                        // IsRecording() stays false, no file created, no
+                        // encoder started, no throw, no quit.  The menu label
+                        // already shows the reason (RECORDING OFF — BELOW
+                        // 60 FPS); refresh it in case fps dropped after the
+                        // menu was built.  Playback (movie or gameplay replay)
+                        // is NOT a refusal condition — only frame rate gates.
+                        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Recording refused — frame time above the 60 fps gate (needs sustained headroom).");
+                        guiManager.RefreshGameMenuRecordingButton();
                     }
                     else
                     {
@@ -1989,9 +2114,16 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                         {
                             soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
                             debug.logLevelMessage(LogLevel::LOG_INFO, L"[REC] Recording started -> " + outPath);
+                            guiManager.RefreshGameMenuRecordingButton();
                         }
                     }
                 }
+
+                // Recording stopped by the 60 fps gate on the render thread —
+                // refresh the menu label.  The render thread never touches GUI
+                // state itself; it only sets the flag (RecordingGate.h).
+                if (RecordingGate::ConsumeStateChanged())
+                    guiManager.RefreshGameMenuRecordingButton();
 
                 // Close every volume OSD window (used when F2 debug OSD takes over)
                 auto dismissAllVolOSDs = [&]() {
@@ -2306,7 +2438,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                     }
                 }
 
-                #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+                #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
                 // TTS volume — CTRL+ALT+NUMPAD+ raises, CTRL+ALT+NUMPAD- lowers. Range: 0.0-1.0 (step 0.05).
                 // Applied immediately to ttsManager and persisted in config; OSD auto-removed after 10 seconds.
                 {
@@ -2401,7 +2533,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                 #endif
             }
         } // End of main loop (exits when g_cpgeQuitRequested is set)
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
         g_cpgeMainLoopActive.store(false);
 #endif
     }
@@ -2445,7 +2577,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
     scene.CleanUp();
 
     // TTS Stop
-    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
         if (config.myConfig.UseTTS)
         {
             ttsManager.Stop();                          // Stop immediately
@@ -2973,7 +3105,7 @@ void SwitchToGamePlay()
     fxManager.StopTextScroller(textScrollerEffectID);
     StopMusicPlayback();
     // TTS announcement (Windows SAPI, Linux eSpeak-ng)
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
     if (config.myConfig.UseTTS)
     {
         if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR) {
@@ -3057,7 +3189,7 @@ void SwitchToMovieIntro()
 {
     threadManager.PauseThread(THREAD_RENDERER); // Pause the Renderer Thread
     // Add TTS announcement for movie intro
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
     if (config.myConfig.UseTTS)
     {
         if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR) {
@@ -3097,7 +3229,7 @@ void SwitchToGameIntro()
     // Stop Music Playback!
     StopMusicPlayback();
     // Add TTS announcement for movie intro
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX)
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
     if (config.myConfig.UseTTS)
     {
         if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR) {

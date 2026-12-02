@@ -75,6 +75,7 @@
 //   HasPlatformOverlayTarget() — returns true; BeginPlatformOverlayDraw() — no-op
 //   RenderPlatformOverlay(...) — fxManager.Render2D() + guiManager.Render()
 //   UploadPlatformOverlays(...) / CompositePlatformBackgroundOverlay(...) — no-op
-//   RenderIntroMovie() — staging-buffer movie frame copy
+//   ReplayQueued2DBlits(VkCommandBuffer, bool) — empty no-op (Phase C; Windows draws via D2D, Android blits are still stubs)
+//   RenderIntroMovie() — staging-buffer movie frame copy (UpdateFrame() pump added Phase C, 25 Nov 2026)
 
 #endif // __USE_VULKAN__

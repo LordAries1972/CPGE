@@ -252,6 +252,7 @@ public:
     void Initialize(Renderer* renderer);                                    // Updated to accept Renderer
     void CreateAlertWindow(const std::wstring& message);                    // No longer needs Renderer parameter
     void CreateGameMenuWindow(const std::wstring& message);
+    void RefreshGameMenuRecordingButton();  // Recompute the Game Menu recording entry's label / disabled state from live state (config + IsRecording + 60 fps gate); no-op when the menu is not open.  See GUIWindows.cpp (METAL_DESIGN.md §8).
     void CreateDifficultyWindow();
     void CreateGamePlayTypesWindow();
     void CreateConfigWindow();

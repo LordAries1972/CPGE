@@ -7,6 +7,8 @@
     #include "OpenGLCamera.h"
 #elif defined(__USE_VULKAN__)
     #include "VulkanCamera.h"
+#elif defined(__USE_METAL__)
+    #include "METALCamera.h"
 #endif
 #include "Configuration.h"
 #include <atomic>
@@ -45,7 +47,7 @@ const float JOYSTICK_CENTER = 32767.5f;
 const float JOYSTICK_DEADZONE = 4000.0f;                                            // About 6% deadzone
 
 #if !defined(PLATFORM_WINDOWS)
-// Portable winmm stand-ins (Linux/Android only; Windows uses mmsystem.h
+// Portable winmm stand-ins (Linux/Android/Apple only; Windows uses mmsystem.h
 // via Includes.h).  Platform.h provides the generic Win32 aliases
 // (DWORD, UINT, ...); the winmm-specific types below live here because no
 // other header provides them on Linux/Android.  Minimal layout only: the
@@ -127,9 +129,15 @@ struct JoystickAxes {
 };
 
 // Linux (Phase B): evdev backend — reads real pads from /dev/input/event*.
-// Android, macOS and iOS have no backend yet: detectJoysticks clears the pad
-// list, ReadRawPad returns false and no warning is logged (disabled, not
-// stubbed).  Android input arrives through AInputEvent in Phase D.
+// Android (Phase D): AInputEvent backend — the NDK exposes no enumeration,
+// so slots are claimed by device id from HandleAndroidInputEvent.
+// Apple (Metal port): GameController backend — same shape as Android (a
+// per-deviceId slot cache fed by an event entry point), but the event feed
+// is ObjC (GCController notifications) and therefore lives in a separate
+// apple-joystick.mm bridge that does not exist yet (see
+// HandleAppleGamepadEvent below): until it lands, the Apple arms of
+// detectJoysticks / ReadRawPad report no pads — disabled, not stubbed,
+// exactly as the old #else arm did.
 class Joystick {
 public:
     // Shared menu navigation: a held east button never skips pages, and a
@@ -172,6 +180,41 @@ public:
     // consumed (key or motion); keyboard keys are NOT consumed here — the
     // KeyboardHandler backend owns them.
     bool HandleAndroidInputEvent(AInputEvent* event);
+#endif
+
+#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+    // Apple: one GameController state snapshot, in plain C++ types.
+    // GameController is ObjC-only, so no GameController type may appear
+    // here: the ObjC++ bridge (apple-joystick.mm — NOT written yet, see the
+    // gap note in Joystick.cpp) translates the GCController /
+    // GCExtendedGamepad profile into this struct and calls
+    // HandleAppleGamepadEvent on the engine's global joystick (main.cpp
+    // `js`, extern-declared in GamingAI.h).  The bridge owns the deviceId:
+    // any small int that stays stable for one controller while it is
+    // connected (e.g. a counter assigned at connect time).  buttonMask
+    // carries the LOGICAL PadButtons bits (buttonA -> kPadSouth,
+    // buttonB -> kPadEast, buttonX -> kPadWest, buttonY -> kPadNorth,
+    // left/right shoulder -> kPadL1/R1, triggers are axes, not bits, and
+    // the d-pad is the hat pair + dpadMask, exactly like Android).
+    // productName is GCController.vendorName (may be empty — the pad is
+    // then Generic); it is only used to classify the pad on first sight
+    // (ClassifyPad matches "dualsense" / "dualshock" / "xbox" by name when
+    // no USB IDs exist).  Returns true when the snapshot was consumed.
+    struct AppleGamepadState
+    {
+        float axisX = 0.0f, axisY = 0.0f;           // left stick, -1..1
+        float axisZ = 0.0f, axisRz = 0.0f;          // right stick, -1..1
+        float triggerL = 0.0f, triggerR = 0.0f;     // 0..1
+        float hatX = 0.0f, hatY = 0.0f;             // d-pad hat axes, -1/0/1
+        uint32_t buttonMask = 0;                    // logical PadButtons bits
+        uint32_t dpadMask = 0;                      // bit0 up, bit1 right, bit2 down, bit3 left
+        std::wstring productName;                   // GCController.vendorName, may be empty
+    };
+    bool HandleAppleGamepadEvent(int deviceId, const AppleGamepadState& state);
+    // Apple: a controller disconnected (GCControllerDidDisconnectNotification).
+    // Clears the slot so the next PollControllers re-scan drops the pad.
+    // Returns true when a slot was actually owned by that deviceId.
+    bool HandleAppleGamepadRemoved(int deviceId);
 #endif
 
     // Status snapshot for DebugLog.txt.  Writes one line through the diagnostics
@@ -272,6 +315,33 @@ private:
     };
     std::array<AndroidSlot, MAX_JOYSTICKS> m_android;
     void AndroidFillJoyInfo(int slot, JOYINFOEX& ji) const;
+#endif
+#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+    // ---------------------------------------------------------------------
+    // Per-slot Apple state (macOS + iOS).  Same shape as AndroidSlot:
+    // GameController exposes no enumeration API either, so the first
+    // snapshot from a device claims a free slot (HandleAppleGamepadEvent
+    // matches later snapshots to the slot by the bridge-assigned device
+    // id); detectJoysticks() reports a slot while any snapshot has been
+    // seen for it.  The cache mirrors AndroidSlot field for field so
+    // AppleFillJoyInfo is the same translation into the winmm JOYINFOEX
+    // the game code already understands.  There is nothing to close in
+    // the destructor: the GCController observation (connect / disconnect
+    // notifications, valueChangedHandler) is owned by the ObjC++ bridge
+    // (apple-joystick.mm — not written yet), not by this class.
+    // ---------------------------------------------------------------------
+    struct AppleSlot {
+        bool seen = false;                          // any gamepad snapshot received
+        int deviceId = -1;                          // bridge-assigned id that owns this slot
+        float axisX = 0.0f, axisY = 0.0f;           // left stick, -1..1
+        float axisZ = 0.0f, axisRz = 0.0f;          // right stick, -1..1
+        float triggerL = 0.0f, triggerR = 0.0f;     // 0..1
+        float hatX = 0.0f, hatY = 0.0f;             // d-pad hat axes, -1/0/1
+        uint32_t buttonMask = 0;                    // logical PadButtons bits
+        uint32_t dpadMask = 0;                      // DPAD keys: bit0 up, bit1 right, bit2 down, bit3 left
+    };
+    std::array<AppleSlot, MAX_JOYSTICKS> m_apple;
+    void AppleFillJoyInfo(int slot, JOYINFOEX& ji) const;
 #endif
     // Central warning path.  Every joystick failure in this file goes through
     // one of these two helpers, which use the diagnostics path only, so a

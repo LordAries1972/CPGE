@@ -616,10 +616,28 @@ void Joystick::detectJoysticks() {
     activeJoysticks.swap(found);
     m_activeCount.store(activeJoysticks.size(), std::memory_order_relaxed);
 }
+#elif defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+void Joystick::detectJoysticks() {
+    std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
+    // Apple: GameController exposes no gamepad enumeration API either (like
+    // the NDK), so a slot is reported while any gamepad snapshot has been
+    // seen for it (HandleAppleGamepadEvent sets AppleSlot::seen and fills
+    // the slot's PadInfo on first sight).  A slot that has never seen a
+    // snapshot is not a fault — no pad attached is normal — so this stays
+    // silent, like the evdev scan and the Android arm.  Until the ObjC++
+    // bridge (apple-joystick.mm) lands, no snapshot ever arrives and this
+    // reports zero pads — disabled, not stubbed.
+    std::vector<int> found;
+    for (int i = 0; i < MAX_JOYSTICKS; ++i) {
+        if (m_apple[static_cast<size_t>(i)].seen) found.push_back(i);
+    }
+    activeJoysticks.swap(found);
+    m_activeCount.store(activeJoysticks.size(), std::memory_order_relaxed);
+}
 #else
 void Joystick::detectJoysticks() {
     std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
-    // macOS / iOS: no joystick backend yet, so no pad is ever
+    // Unknown platform: no joystick backend yet, so no pad is ever
     // found.  Clear any previous state and report zero active controllers.
     // Deliberately silent: the feature is disabled on this platform, not
     // stubbed, so there is nothing to warn about.
@@ -693,16 +711,56 @@ bool Joystick::ReadRawPad(int joystickID, JOYINFOEX& ji) {
     AndroidFillJoyInfo(joystickID, ji);
     return true;
 }
+#elif defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+bool Joystick::ReadRawPad(int joystickID, JOYINFOEX& ji) {
+    std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
+    if (joystickID < 0 || joystickID >= MAX_JOYSTICKS) {
+        LogJoystickWarning(L"ReadRawPad: invalid joystick ID " + std::to_wstring(joystickID) + L", expected 0.." + std::to_wstring(MAX_JOYSTICKS - 1));
+        ji = {};
+        return false;
+    }
+    if (!m_apple[static_cast<size_t>(joystickID)].seen) {
+        // No gamepad snapshot seen for this slot yet: no pad, not a fault.
+        ji = {};
+        return false;
+    }
+    AppleFillJoyInfo(joystickID, ji);
+    return true;
+}
 #else
 bool Joystick::ReadRawPad(int joystickID, JOYINFOEX& ji) {
     std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
     (void)joystickID;
     ji = {};
-    // macOS / iOS: no joystick backend yet, so no pad is ever read.
+    // Unknown platform: no joystick backend yet, so no pad is ever read.
     // Deliberately silent (disabled, not stubbed).
     return false;
 }
 #endif
+
+#if defined(PLATFORM_ANDROID) || defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+// ---- Shared hat helper (Android + Apple backends) ---------------------------
+// The hat (d-pad) as a winmm POV angle: hundredths of a degree clockwise
+// from up, or JOY_POVCENTERED when the hat is centred.  |hat| >= 0.5 counts
+// as pressed, so both the -1/0/1 hat axes and the DPAD keys (which set the
+// same pair) read the same way.  Used by AndroidFillJoyInfo and
+// AppleFillJoyInfo; the evdev backend has its own copy in the Linux
+// section below (different hat source type).
+static DWORD AppleAndroidHatToPov(float hatX, float hatY)
+{
+    const int x = (hatX >= 0.5f) ? 1 : (hatX <= -0.5f) ? -1 : 0;
+    const int y = (hatY >= 0.5f) ? 1 : (hatY <= -0.5f) ? -1 : 0;
+    if (x == 0 && y == 0) return JOY_POVCENTERED;
+    if (x == 0 && y < 0) return 0;
+    if (x > 0 && y < 0) return 4500;
+    if (x > 0 && y == 0) return 9000;
+    if (x > 0 && y > 0) return 13500;
+    if (x == 0 && y > 0) return 18000;
+    if (x < 0 && y > 0) return 22500;
+    if (x < 0 && y == 0) return 27000;
+    return 31500;
+}
+#endif // PLATFORM_ANDROID || PLATFORM_IOS || PLATFORM_MACOS
 
 #if defined(PLATFORM_ANDROID)
 // ---- Android AInputEvent backend (see Joystick.h) ---------------------------
@@ -720,24 +778,8 @@ bool Joystick::ReadRawPad(int joystickID, JOYINFOEX& ji) {
 // diagnostics path only (see the hard-point rule in Joystick.h): a
 // missing pad is silent, never a dialog or quit.
 // ----------------------------------------------------------------------------
-// The hat (d-pad) as a winmm POV angle: hundredths of a degree clockwise
-// from up, or JOY_POVCENTERED when the hat is centred.  |hat| >= 0.5 counts
-// as pressed, so both the -1/0/1 hat axes and the DPAD keys (which set the
-// same pair) read the same way.
-static DWORD AndroidHatToPov(float hatX, float hatY)
-{
-    const int x = (hatX >= 0.5f) ? 1 : (hatX <= -0.5f) ? -1 : 0;
-    const int y = (hatY >= 0.5f) ? 1 : (hatY <= -0.5f) ? -1 : 0;
-    if (x == 0 && y == 0) return JOY_POVCENTERED;
-    if (x == 0 && y < 0) return 0;
-    if (x > 0 && y < 0) return 4500;
-    if (x > 0 && y == 0) return 9000;
-    if (x > 0 && y > 0) return 13500;
-    if (x == 0 && y > 0) return 18000;
-    if (x < 0 && y > 0) return 22500;
-    if (x < 0 && y == 0) return 27000;
-    return 31500;
-}
+// (The hat helper lives in the shared Android+Apple block above
+// AppleAndroidHatToPov — the Android and Apple backends share one hat pair.)
 
 void Joystick::AndroidFillJoyInfo(int slot, JOYINFOEX& ji) const
 {
@@ -782,7 +824,7 @@ void Joystick::AndroidFillJoyInfo(int slot, JOYINFOEX& ji) const
     if (s.buttonMask & kPadR3)     buttons |= raw(m->r3);
     if (s.buttonMask & kPadGuide)  buttons |= raw(m->guide);
     ji.dwButtons = buttons;
-    ji.dwPOV = AndroidHatToPov(s.hatX, s.hatY);
+    ji.dwPOV = AppleAndroidHatToPov(s.hatX, s.hatY);
 }
 
 bool Joystick::HandleAndroidInputEvent(AInputEvent* event)
@@ -888,6 +930,169 @@ bool Joystick::HandleAndroidInputEvent(AInputEvent* event)
     return false;
 }
 #endif // PLATFORM_ANDROID
+
+#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+// ---- Apple GameController backend (see Joystick.h) ---------------------------
+// The cache half of the backend: HandleAppleGamepadEvent updates the
+// cached AppleSlot from one plain-C++ snapshot, AppleFillJoyInfo
+// translates the cache into the winmm JOYINFOEX the game code already
+// understands, mirroring AndroidFillJoyInfo (same trigger-on-Z combination,
+// same PadMap button translation, same shared hat helper).  Slots are
+// per-deviceId, exactly like Android's Phase D step 3: the first snapshot
+// from a new bridge-assigned device id claims a free slot and later
+// snapshots from that device find it again.
+//
+// GAP — the event feed half is NOT here and cannot be: GameController is
+// ObjC-only and this is a plain C++ file.  What is still missing, with
+// exact refs for the worker that picks it up:
+//   * `apple-joystick.mm` (new file, repo root): registers for
+//     GCControllerDidConnectNotification / GCControllerDidDisconnectNotification,
+//     sets each controller's extendedGamepad.valueChangedHandler, and on
+//     every event calls `js.HandleAppleGamepadEvent(deviceId, state)` /
+//     `js.HandleAppleGamepadRemoved(deviceId)` on the engine's global
+//     joystick (main.cpp:191 `Joystick js;`, extern-declared in
+//     GamingAI.h:38).  It owns the deviceId allocation (any small int
+//     stable per controller while connected) and the button translation
+//     (buttonA -> kPadSouth, buttonB -> kPadEast, buttonX -> kPadWest,
+//     buttonY -> kPadNorth, left/right shoulder -> kPadL1/R1, d-pad ->
+//     hat pair + dpadMask, left/right trigger -> triggerL/R 0..1,
+//     vendorName -> productName).  Plain-C bridge functions, void*
+//     opaque handles — the AppleApp.mm pattern, never AppKit/UIKit calls
+//     in this file.
+//   * `Metal/CMakeLists.txt` SOURCES: one line adding
+//     `${SRC_DIR}/apple-joystick.mm` to the Apple-only list (alongside
+//     apple-movieplayer.mm / apple-tts.mm).  GameController.framework is
+//     already linked there.
+//   * A start/stop call: the bridge's start (register notifications,
+//     feed already-connected controllers via GCController.controllers)
+//     must run once the engine starts — the natural home is
+//     AppleApp.mm's Run / delegate, or the Joystick constructor via a
+//     bridge start function; stop (remove observers) at shutdown.
+// Until the bridge lands, no snapshot ever arrives: detectJoysticks()
+// reports zero pads and ReadRawPad returns false, silently — the same
+// disabled-not-stubbed behaviour the old #else arm had, so nothing in
+// the engine changes.  Every failure here is a WARNING on the
+// diagnostics path only (see the hard-point rule in Joystick.h): a
+// missing pad is silent, never a dialog or quit.
+// ----------------------------------------------------------------------------
+void Joystick::AppleFillJoyInfo(int slot, JOYINFOEX& ji) const
+{
+    const AppleSlot& s = m_apple[static_cast<size_t>(slot)];
+    const PadInfo& pi = m_padInfo[static_cast<size_t>(slot)];
+    ji = {};
+    ji.dwSize = sizeof(JOYINFOEX);
+    ji.dwFlags = JOY_RETURNALL;
+    // One axis: -1..1 -> the winmm [0, 65535] range.  An axis at rest reads
+    // as the centre, so getNormalizedAxes never sees a false deflection.
+    auto axis01 = [](float v) -> DWORD {
+        return static_cast<DWORD>(std::clamp((v + 1.0f) * 32767.5f, 0.0f, 65535.0f));
+    };
+    ji.dwXpos = axis01(s.axisX);
+    ji.dwYpos = axis01(s.axisY);
+    // Triggers on the Z axis (Xbox-style): combine the two 0..1 trigger
+    // axes into one axis around the centre, so a pad at rest reads as the
+    // centre instead of a fully pressed trigger.  dwRpos is the centre:
+    // there is no R rotation axis on such a pad.
+    ji.dwZpos = static_cast<DWORD>(std::clamp(32767.5f + (s.triggerL - s.triggerR) * 32767.5f, 0.0f, 65535.0f));
+    ji.dwRpos = 32767;
+    ji.dwUpos = axis01(s.axisZ);    // right stick X (AXIS_Z)
+    ji.dwVpos = axis01(s.axisRz);   // right stick Y (AXIS_RZ)
+    // Buttons: translate the logical PadButtons mask into the raw winmm
+    // numbering for this pad's family, using the same PadMap as
+    // ReadPadButtons, so a game sees the same raw buttons on Apple as it
+    // does on Windows.
+    const PadMap* m = PadMapFor(pi.type);
+    auto raw = [](int n) { return n > 0 ? (1u << (n - 1)) : 0u; };
+    DWORD buttons = 0;
+    if (s.buttonMask & kPadSouth)  buttons |= raw(m->south);
+    if (s.buttonMask & kPadEast)   buttons |= raw(m->east);
+    if (s.buttonMask & kPadWest)   buttons |= raw(m->west);
+    if (s.buttonMask & kPadNorth)  buttons |= raw(m->north);
+    if (s.buttonMask & kPadL1)     buttons |= raw(m->l1);
+    if (s.buttonMask & kPadR1)     buttons |= raw(m->r1);
+    if (s.buttonMask & kPadL2)     buttons |= raw(m->l2);
+    if (s.buttonMask & kPadR2)     buttons |= raw(m->r2);
+    if (s.buttonMask & kPadSelect) buttons |= raw(m->select);
+    if (s.buttonMask & kPadStart)  buttons |= raw(m->start);
+    if (s.buttonMask & kPadL3)     buttons |= raw(m->l3);
+    if (s.buttonMask & kPadR3)     buttons |= raw(m->r3);
+    if (s.buttonMask & kPadGuide)  buttons |= raw(m->guide);
+    ji.dwButtons = buttons;
+    ji.dwPOV = AppleAndroidHatToPov(s.hatX, s.hatY);
+}
+
+bool Joystick::HandleAppleGamepadEvent(int deviceId, const AppleGamepadState& state)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
+    // Per-device slots (mirrors Android): the first snapshot from a new
+    // device claims a free slot and later snapshots from the same device
+    // find it again.  A device that disconnects keeps its slot (its last
+    // state stays cached) until HandleAppleGamepadRemoved clears it or a
+    // new device needs it.
+    int slot = -1;
+    for (int i = 0; i < MAX_JOYSTICKS; ++i) {
+        if (m_apple[static_cast<size_t>(i)].seen &&
+            m_apple[static_cast<size_t>(i)].deviceId == deviceId) { slot = i; break; }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < MAX_JOYSTICKS; ++i) {
+            if (!m_apple[static_cast<size_t>(i)].seen) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        // Every slot is taken by another pad, so this device cannot be
+        // tracked.  A warning only (the diagnostics layer throttles
+        // repeats); the snapshot is dropped, never a dialog or quit.
+        LogJoystickWarning(L"Joystick: Apple gamepad event from device " + std::to_wstring(deviceId) + L" ignored — no free joystick slot");
+        return false;
+    }
+    AppleSlot& s = m_apple[static_cast<size_t>(slot)];
+    // First snapshot for this slot: describe the pad.  GameController
+    // gives no USB vendor / product IDs, so classification is by the
+    // product name only (ClassifyPad matches "dualsense" / "dualshock" /
+    // "xbox" / "pro controller"); anything else is Generic.  The triggers
+    // ride the Z axis (Xbox-style) and the right stick is U/V.
+    if (!s.seen) {
+        s.seen = true;
+        s.deviceId = deviceId;
+        PadInfo& pi = m_padInfo[static_cast<size_t>(slot)];
+        pi.slot = slot;
+        pi.name = state.productName.empty() ? L"Apple gamepad" : state.productName;
+        pi.type = ClassifyPad(0, 0, pi.name, 13, true, pi.typeName);
+        pi.numButtons = 13; pi.numAxes = 6;
+        pi.hasZ = true; pi.hasR = false; pi.hasU = true; pi.hasV = true; pi.hasPov = true;
+        pi.triggersOnZ = true;
+        debug.logLevelMessage(LogLevel::LOG_INFO, L"[Joystick] Apple gamepad detected (slot " + std::to_wstring(slot) + L", device " + std::to_wstring(deviceId) + L", " + pi.typeName + L")");
+    }
+    s.axisX = state.axisX;
+    s.axisY = state.axisY;
+    s.axisZ = state.axisZ;
+    s.axisRz = state.axisRz;
+    s.triggerL = state.triggerL;
+    s.triggerR = state.triggerR;
+    s.hatX = state.hatX;
+    s.hatY = state.hatY;
+    s.buttonMask = state.buttonMask;
+    s.dpadMask = state.dpadMask;
+    return true;
+}
+
+bool Joystick::HandleAppleGamepadRemoved(int deviceId)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_joyMutex);
+    for (int i = 0; i < MAX_JOYSTICKS; ++i) {
+        AppleSlot& s = m_apple[static_cast<size_t>(i)];
+        if (s.seen && s.deviceId == deviceId) {
+            const std::wstring removed = L"[Joystick] Slot " + std::to_wstring(i) + L" Apple pad removed (" + m_padInfo[static_cast<size_t>(i)].typeName + L"), continuing with keyboard fallback; zeroed axes";
+            s = AppleSlot{};
+            m_padInfo[static_cast<size_t>(i)] = PadInfo{};
+            LogJoystickWarning(removed);
+            return true;
+        }
+    }
+    return false;
+}
+#endif // PLATFORM_IOS || PLATFORM_MACOS
 
 size_t Joystick::PollControllers() {
     size_t prevCount = m_activeCount.load(std::memory_order_relaxed);

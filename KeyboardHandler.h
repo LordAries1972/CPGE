@@ -35,31 +35,45 @@ extern ExceptionHandler exceptionHandler;
 //==============================================================================
 // Platform-specific conditional compilation blocks
 //==============================================================================
-#if defined(_WIN32) || defined(_WIN64)
-#define PLATFORM_WINDOWS
-#include <windows.h>
-#include <winuser.h>
-#elif defined(__ANDROID__)
-#define PLATFORM_ANDROID
-#include <android/input.h>
-#include <android/keycodes.h>
-#elif defined(__linux__) && !defined(__ANDROID__)
-#define PLATFORM_LINUX
-// X11 typedefs KeyCode (unsigned char), which collides with the engine's
-// enum class KeyCode (KeyboardHandler.h). Rename the X11 typedef at include
-// time so the two can coexist in one translation unit.
-#define KeyCode X11KeyCode
-#include <X11/Xlib.h>
-#include <X11/keysym.h>
-#include <X11/XKBlib.h>
-#undef KeyCode
-#elif defined(__APPLE__)
-#define PLATFORM_MACOS
-#include <Carbon/Carbon.h>
-#include <ApplicationServices/ApplicationServices.h>
-#elif defined(__iOS__)
-#define PLATFORM_IOS
-// iOS uses different input handling through UIKit
+// Platform identity comes from Platform.h (single source of truth — Metal
+// §10 item 2 / risk R1). This header used to re-derive PLATFORM_WINDOWS /
+// PLATFORM_ANDROID / PLATFORM_LINUX / PLATFORM_MACOS / PLATFORM_IOS itself,
+// and its __iOS__ arm was dead (__iOS__ is not a compiler-defined macro), so
+// on iOS it defined PLATFORM_MACOS. Only the platform includes below remain
+// here: the header itself needs them (WindowsKeyboardProc uses WPARAM/LPARAM,
+// m_display/m_rootWindow are X11 types, HandleAndroidInputEvent takes
+// AInputEvent*).  Apple input needs NO framework headers here: the macOS
+// NSEvent monitor and the iOS UIKeyCommand / GCKeyboard handlers live in
+// AppleApp.mm, which feeds plain integers into HandleMacOSKeyEvent /
+// HandleIOSInputEvent below.
+#include "Platform.h"
+
+#if defined(PLATFORM_WINDOWS)
+    #include <windows.h>
+    #include <winuser.h>
+#elif defined(PLATFORM_ANDROID)
+    #include <android/input.h>
+    #include <android/keycodes.h>
+#elif defined(PLATFORM_LINUX)
+    // X11 typedefs KeyCode (unsigned char), which collides with the engine's
+    // enum class KeyCode (KeyboardHandler.h). Rename the X11 typedef at include
+    // time so the two can coexist in one translation unit.
+    #define KeyCode X11KeyCode
+    #include <X11/Xlib.h>
+    #include <X11/keysym.h>
+    #include <X11/XKBlib.h>
+    #undef KeyCode
+#elif defined(PLATFORM_MACOS)
+    // macOS keyboard input comes from the NSEvent local monitor in
+    // AppleApp.mm (no accessibility / Input Monitoring permission needed —
+    // own window only).  The deprecated Carbon / ApplicationServices
+    // CGEventTap backend was removed by the Metal port (2 Dec 2026):
+    // the tap needed the deprecated Carbon umbrella headers, could fail
+    // without Input Monitoring permission, and its callback mapped nothing
+    // (PlatformKeyToKeyCode had no macOS arm).  No framework headers are
+    // needed here — AppleApp.mm feeds plain key codes + modifier bits.
+#elif defined(PLATFORM_IOS)
+    // iOS uses different input handling through UIKit
 #endif
 
 // Maximum number of key presses to log for AI system integration
@@ -470,6 +484,39 @@ public:
     bool HandleAndroidInputEvent(AInputEvent* event);
 #endif
 
+#if defined(PLATFORM_IOS)
+    // iOS: feed one key event from AppleApp.mm (UIKeyCommand for hardware
+    // keyboards, GCKeyboard for GameController keyboards) into the handler.
+    // hidUsage is the USB HID usage ID (0x04-0x1D letters, 0x1E-0x27 digits,
+    // 0x28 Enter, 0x29 Escape, 0x2A Backspace, 0x2B Tab, 0x2C Space,
+    // 0x4F-0x52 arrows, 0xE0-0xE7 modifiers — see PlatformKeyToKeyCode).
+    // modifierFlags uses the Apple modifier bits below.  Returns true when
+    // the usage mapped to a KeyCode (key down/up -> HandleKeyDown/HandleKeyUp).
+    bool HandleIOSInputEvent(int32_t hidUsage, bool isDown, uint32_t modifierFlags);
+#endif
+
+#if defined(PLATFORM_MACOS)
+    // macOS: feed one NSEvent key event from AppleApp.mm's local event
+    // monitor into the handler.  macKeyCode is the numeric macOS virtual
+    // key code (no HIToolbox/Carbon header — see PlatformKeyToKeyCode).
+    // modifierFlags uses the Apple modifier bits below.  Returns true when
+    // the key code mapped to a KeyCode (key down/up -> HandleKeyDown/HandleKeyUp).
+    // NSEvent auto-repeat delivers repeated down events; HandleKeyDown
+    // counts only fresh presses (enableKeyRepeat gates the repeat path).
+    bool HandleMacOSKeyEvent(uint32_t macKeyCode, bool isDown, uint32_t modifierFlags);
+#endif
+
+    // Apple modifier-flag bits (shared by HandleMacOSKeyEvent /
+    // HandleIOSInputEvent and AppleApp.mm's NSEvent / UIKeyCommand mapping):
+    //   bit 0 (0x01) = Command / GUI, bit 1 (0x02) = Shift,
+    //   bit 2 (0x04) = Option / Alt,  bit 3 (0x08) = Control.
+    // (Same layout the old CGEventTap callback used, so existing combo
+    // handling is unchanged.)
+    static constexpr uint32_t kAppleModifierCommand = 0x01;
+    static constexpr uint32_t kAppleModifierShift   = 0x02;
+    static constexpr uint32_t kAppleModifierOption  = 0x04;
+    static constexpr uint32_t kAppleModifierControl = 0x08;
+
     // Get current modifier flags (Ctrl, Shift, Alt combinations)
     uint32_t GetCurrentModifierFlags() const;
 
@@ -592,9 +639,9 @@ private:
     Window m_rootWindow;                                   // X11 root window for events
     bool m_savedHotkeysState;                              // Saved Linux hotkey state
 #elif defined(PLATFORM_MACOS)
-    CFMachPortRef m_eventTap;                              // macOS event tap for keyboard events
-    CFRunLoopSourceRef m_runLoopSource;                    // macOS run loop source
-    static CGEventRef MacOSKeyboardCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void* refcon);
+    bool m_macosInitialized;                                 // macOS keyboard initialization status
+    // No event-tap members: the NSEvent local monitor lives in AppleApp.mm
+    // and feeds HandleMacOSKeyEvent() below (Metal port, 2 Dec 2026).
 #elif defined(PLATFORM_ANDROID)
     // Android-specific keyboard state (handled through JNI)
     bool m_androidInitialized;                            // Android keyboard initialization status

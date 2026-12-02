@@ -70,6 +70,7 @@
 //   CopyPlatformOverlayToStaging() / CopyPlatformBgOverlayToStaging()
 //   LoadTextureFromFilePlatform(...) — WIC decode + D2D bitmap
 //   HasPlatformOverlayTarget() / BeginPlatformOverlayDraw() / RenderPlatformOverlay(...) / UploadPlatformOverlays(...) / CompositePlatformBackgroundOverlay(...)
+//   ReplayQueued2DBlits(VkCommandBuffer, bool) — empty no-op (Phase C; Windows draws via D2D)
 //   RenderIntroMovie() — D2D bitmap video frame
 
 #endif // __USE_VULKAN__

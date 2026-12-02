@@ -13,6 +13,13 @@
     // Android: no GLEW in the NDK — the GLES3 headers provide GLuint/GLenum
     // for the same OpenGL-only members.
     #include <GLES3/gl3.h>
+#elif defined(__USE_METAL__)
+    // Metal-only build: no GL headers are included anywhere on Apple (the
+    // Apple build defines only __USE_METAL__), so the GL handle types the
+    // shared OpenGL/Metal model arm below uses have no provider. The
+    // handles are plain 32-bit ids — unsigned int is exactly the GL
+    // typedef for GLuint, so the struct layout is identical.
+    using GLuint = unsigned int;
 #endif
 
 #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__)
@@ -54,7 +61,7 @@ struct Vertex {
     float    tangentW  = 1.0f;                                                       // GLTF handedness sign (+1 or -1) for correct bitangent
 };
 
-#elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
+#elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__) || defined(__USE_METAL__)
 struct Vertex {
     float position[3];
     float normal[3];
@@ -338,12 +345,12 @@ struct ModelInfo {
     XMFLOAT3 animLocalScale         = { 1.0f, 1.0f, 1.0f };
 
     // --- Platform-specific transformation matrices ---
-    // Windows+Vulkan uses DirectXMath (same as DX11/DX12); other Vulkan/OpenGL use Matrix4x4.
+    // Windows+Vulkan uses DirectXMath (same as DX11/DX12); other Vulkan/OpenGL/Metal use Matrix4x4.
     #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__) || (defined(__USE_VULKAN__) && defined(PLATFORM_WINDOWS))
         XMMATRIX worldMatrix;
         XMMATRIX viewMatrix;
         XMMATRIX projectionMatrix;
-    #elif defined(__USE_OPENGL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
+    #elif defined(__USE_OPENGL__) || defined(__USE_METAL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
         Matrix4x4 worldMatrix;
         Matrix4x4 viewMatrix;
         Matrix4x4 projectionMatrix;
@@ -489,7 +496,7 @@ struct ModelInfo {
             ComPtr<ID3D12Resource>      d3d12TexResources[9];   // Underlying D3D12 resources [0..8] (t0-t8)
         #endif
 
-    #elif defined(__USE_OPENGL__)
+    #elif defined(__USE_OPENGL__) || defined(__USE_METAL__)
         GLuint VAO          = 0;    // Vertex Array Object
         GLuint VBO          = 0;    // Vertex Buffer Object
         GLuint EBO          = 0;    // Element (Index) Buffer Object
@@ -607,7 +614,7 @@ public:
         void Render(ID3D11DeviceContext* deviceContext, float deltaTime);
         HRESULT CompileShaderFromFile(const std::wstring& filePath, const std::string& entryPoint,
                                     const std::string& shaderModel, ID3DBlob** blobOut);
-    #elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
+    #elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__) || defined(__USE_METAL__)
         void Render(float deltaTime);
     #endif
 
@@ -654,10 +661,10 @@ public:
     #endif
 
     // GetWorldMatrix: returns XMMATRIX on DX11/DX12 and Windows Vulkan (DirectXMath available);
-    // returns Matrix4x4 on OpenGL and non-Windows Vulkan (portable stub type).
+    // returns Matrix4x4 on OpenGL, Metal and non-Windows Vulkan (portable stub type).
     #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__) || (defined(__USE_VULKAN__) && defined(PLATFORM_WINDOWS))
         XMMATRIX GetWorldMatrix() const { return m_modelInfo.worldMatrix; }
-    #elif defined(__USE_OPENGL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
+    #elif defined(__USE_OPENGL__) || defined(__USE_METAL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
         Matrix4x4 GetWorldMatrix() const { return m_modelInfo.worldMatrix; }
     #endif
 
@@ -672,7 +679,7 @@ public:
 
     #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__) || (defined(__USE_VULKAN__) && defined(PLATFORM_WINDOWS))
         void SetEnvironmentProperties(float intensity, XMFLOAT3 tint, float mipBias, float fresnel0);
-    #elif defined(__USE_OPENGL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
+    #elif defined(__USE_OPENGL__) || defined(__USE_METAL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
         void SetEnvironmentProperties(float intensity, Vector3 tint, float mipBias, float fresnel0);
     #endif
 

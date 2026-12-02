@@ -48,6 +48,7 @@
 // warning; the OpenGL render frame includes it the same way) — the timing
 // and REC-indicator code below uses screenRecorder unguarded.
 #include "ScreenRecorder.h"
+#include "RecordingGate.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // Externals (same external references as DXRenderFrame.cpp)
@@ -825,6 +826,13 @@ void VulkanRenderer::RenderFrame()
             deltaTime             = std::clamp(deltaTime, 0.001f, 0.1f);
             lastFrameTime         = now;
 
+            // 60 fps recording gate (METAL_DESIGN.md §8): publish this frame's
+            // smoothed delta to the lock-free gate state once per frame.  The
+            // gate maintains the start/stop sustain timers from it; the
+            // CaptureFrame site below consumes a latched stop request.
+            RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
+                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+
             myCamera.UpdateJumpAnimation();
 
             #if defined(_DEBUG)
@@ -1221,7 +1229,19 @@ void VulkanRenderer::RenderFrame()
             //   • m_loaderCommandPool is used concurrently by the loader thread for texture uploads;
             //     Vulkan command pools are not thread-safe, so sharing them across threads without
             //     external synchronisation produces undefined behaviour and validation errors.
-            if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+            // 60 fps recording gate (METAL_DESIGN.md §8): if the render
+            // thread's sustained frame time tripped the stop rule, finalise
+            // the file now instead of capturing another frame — recording
+            // yields, the game never drops a frame for the encoder.  One
+            // StopRecording() per recorder, one-shot log; the menu label
+            // flips back via the main loop's ConsumeStateChanged() poll.
+            if (RecordingGate::ConsumeStopRequest())
+            {
+                if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
+                if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
+            }
+            else if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
             {
                 vkWaitForFences(m_device, 1, &fd.inFlightFence, VK_TRUE, UINT64_MAX);
                 screenRecorder.CaptureFrame(

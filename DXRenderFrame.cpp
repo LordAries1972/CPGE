@@ -39,6 +39,7 @@
 #include "ShaderManager.h"
 #include "MoviePlayer.h"
 #include "ScreenRecorder.h"
+#include "RecordingGate.h"
 
 extern HWND hwnd;
 extern HINSTANCE hInst;
@@ -293,6 +294,13 @@ void DX11Renderer::RenderFrame()
 
             // SAFETY: Clamp delta time to prevent massive jumps during debugging or frame drops
             deltaTime = std::clamp(deltaTime, 0.001f, 0.1f);                              // Min 0.001s (1000 FPS), Max 0.1s (10 FPS)
+
+            // 60 fps recording gate (METAL_DESIGN.md §8): publish this frame's
+            // smoothed delta to the lock-free gate state once per frame.  The
+            // gate maintains the start/stop sustain timers from it; the
+            // CaptureFrame site below consumes a latched stop request.
+            RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
+                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
 
             #ifdef __USE_SCRIPT_MANAGER__
                 scriptManager.Update(deltaTime);
@@ -790,9 +798,24 @@ void DX11Renderer::RenderFrame()
                    debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[RENDERFRAME] Presenting frame to display");
                #endif
                
-               // Capture back-buffer BEFORE Present so the fully-composed frame is recorded
-               screenRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
-                if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
+               // 60 fps recording gate (METAL_DESIGN.md §8): if the render
+               // thread's sustained frame time tripped the stop rule, finalise
+               // the file now instead of capturing another frame — recording
+               // yields, the game never drops a frame for the encoder.  One
+               // StopRecording() per recorder, one-shot log; the menu label
+               // flips back via the main loop's ConsumeStateChanged() poll.
+               if (RecordingGate::ConsumeStopRequest())
+               {
+                   if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
+                   if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                   debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
+               }
+               else
+               {
+                   // Capture back-buffer BEFORE Present so the fully-composed frame is recorded
+                   screenRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
+                    if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
+               }
 
                // Present frame with VSync setting from configuration
                if (m_swapChain) {

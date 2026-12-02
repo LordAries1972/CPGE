@@ -1967,6 +1967,546 @@ void TTSManager::ResetToDefaults() {
     }
 }
 
+#elif defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+// ============================================================================
+// Apple AVSpeechSynthesizer backend (Metal port, 2 Dec 2026)
+//
+// Text-to-speech via the platform AVSpeechSynthesizer, driven through the
+// plain-C wrapper in apple-tts.mm (no Objective-C leaks into this file —
+// the AppleTTS_* functions are declared below and defined there).
+//
+// How it works: Initialize() creates the synthesizer through
+// AppleTTS_Create(this, thunk); the synthesizer's delegate (apple-tts.mm)
+// reports finished/cancelled utterances back through the thunk, which
+// calls OnAppleUtteranceDone. Speech is async: Play() speaks then waits
+// on a condition until the utterance callback arrives (or Stop() is
+// called); PlayAsync() returns immediately and the callback clears the
+// speaking state. Each utterance gets a unique ID ("cpge-tts-<n>") so a
+// late callback for a flushed utterance cannot clear the state of the
+// utterance that replaced it (same guard as the Android backend).
+//
+// Engine -10..+10 rate/pitch map onto AVSpeechUtterance's scales (rate
+// 0.0..1.0, default 0.5; pitchMultiplier 0.5..2.0, default 1.0): rate
+// 0.5 + rate*0.025 (0.25..0.75), pitch 1.0 + pitch*0.05 (clamped
+// 0.5..2.0). Volume 0.0..1.0 is passed per utterance. AVSpeechSynthesizer
+// DOES support pause (unlike Android TTS): Pause / Resume pause and
+// continue the current utterance mid-speech. There is no speaker-channel
+// API: SetSpeakerChannel / SetVoiceQuality store the config and return
+// true with no audible effect.
+//
+// Voices are BCP-47 language tags (e.g. "en-US"): GetAvailableVoices
+// returns the distinct tags AVSpeechSynthesisVoice reports, SetVoiceByName
+// sets the language by tag (rejected when the system has no voice for
+// the tag, so the engine never silently falls back to another language).
+// No Mac exists to hear the result yet — this is compile/link verified
+// only, like the rest of the Metal port.
+// ============================================================================
+
+// The apple-tts.mm C API. Declared here (not in a shared header) so the
+// .mm file stays the only translation unit that includes AVFoundation.
+typedef void (*AppleTTSUtteranceDoneCallback)(void* context, const char* utteranceId);
+extern "C" {
+void* AppleTTS_Create(void* context, AppleTTSUtteranceDoneCallback doneCallback);
+void  AppleTTS_Destroy(void* handle);
+bool  AppleTTS_Speak(void* handle, const char* utf8Text, const char* utteranceId,
+                     float rate, float pitch, float volume, const char* languageTag);
+bool  AppleTTS_Stop(void* handle);
+bool  AppleTTS_Pause(void* handle);
+bool  AppleTTS_Continue(void* handle);
+bool  AppleTTS_IsSpeaking(void* handle);
+bool  AppleTTS_SetLanguage(void* handle, const char* languageTag);
+char** AppleTTS_GetVoiceTags(void* handle, int* outCount);
+void   AppleTTS_FreeVoiceTags(char** tags, int count);
+} // extern "C"
+
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+
+namespace {
+
+// All Apple backend state. Owned through the opaque void*
+// TTSManager::m_apple so AVFoundation never leaks into the header.
+struct TTSApple
+{
+    void* ttsHandle = nullptr;          // AppleTTS* from apple-tts.mm (owned)
+    // Completion of the current utterance: the AVSpeechSynthesizer
+    // delegate reports back through AppleTTSUtteranceDoneThunk, which sets
+    // utteranceDone and notifies doneCv. utteranceSeq numbers utterances;
+    // a callback is ignored unless its ID matches currentUtteranceId (a
+    // flushed utterance's late callback must not clear the utterance that
+    // replaced it).
+    std::atomic<bool> utteranceDone{ false };
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+    uint64_t utteranceSeq = 0;
+    std::string currentUtteranceId;
+    std::string voiceTag = "en-US";     // last voice set (BCP-47 tag)
+};
+
+// The single TTSManager in the engine, for the utterance callback. Set in
+// Initialize(), cleared in CleanUp() (same pattern as eSpeak's g_activeTTS
+// and the Android backend's g_activeTTSAndroid).
+TTSManager* g_activeTTSApple = nullptr;
+
+// Convert a wide string (UTF-32 wchar_t on Apple, like Linux/Android) to
+// UTF-8 for the AppleTTS calls. (Same manual conversion as the eSpeak
+// backend's WideToUtf8; std::wstring_convert is deprecated in C++17.)
+std::string AppleWideToUtf8(const std::wstring& wide)
+{
+    std::string out;
+    out.reserve(wide.size());
+    for (wchar_t wc : wide)
+    {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80)
+            out.push_back(static_cast<char>(cp));
+        else if (cp < 0x800)
+        {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        else if (cp < 0x10000)
+        {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        else
+        {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+// BCP-47 voice tags are ASCII, so a plain widening is enough for the
+// GetVoiceTags results (no general UTF-8 decoding needed here).
+std::wstring AppleUtf8ToWide(const std::string& narrow)
+{
+    std::wstring out;
+    out.reserve(narrow.size());
+    for (char c : narrow)
+        out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Map the engine's -10..+10 rate scale onto AVSpeechUtterance.rate
+// (0.0..1.0, 0.5 = normal).
+float AppleRateToSpeechRate(float rate)
+{
+    const float r = 0.5f + rate * 0.025f;
+    return r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+}
+
+// Map the engine's -10..+10 pitch scale onto
+// AVSpeechUtterance.pitchMultiplier (0.5..2.0, 1.0 = normal).
+float ApplePitchToSpeechPitch(float pitch)
+{
+    const float p = 1.0f + pitch * 0.05f;
+    return p < 0.5f ? 0.5f : (p > 2.0f ? 2.0f : p);
+}
+
+// Stop the synthesizer and wake any Play() waiting on the current
+// utterance. Used by Play/PlayAsync before starting a new utterance,
+// and by Stop() / CleanUp().
+void AppleStopUtterance(TTSApple* at)
+{
+    if (!at)
+        return;
+    if (at->ttsHandle)
+        AppleTTS_Stop(at->ttsHandle);
+    {
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        at->utteranceDone.store(true);
+        at->currentUtteranceId.clear();
+    }
+    at->doneCv.notify_all();
+}
+
+} // namespace
+
+// C thunk from apple-tts.mm's delegate: the utterance finished or was
+// cancelled. Wakes a waiting Play() and clears the speaking state —
+// unless the callback belongs to an utterance that was already flushed
+// by a newer speak (stale IDs are ignored).
+extern "C" void AppleTTSUtteranceDoneThunk(void* context, const char* utteranceId)
+{
+    TTSManager* self = static_cast<TTSManager*>(context);
+    if (!self)
+        return;
+    self->OnAppleUtteranceDone(utteranceId ? std::string(utteranceId) : std::string());
+}
+
+void TTSManager::OnAppleUtteranceDone(const std::string& utteranceId)
+{
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at)
+        return;
+    {
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        // A late callback for an utterance that was flushed by a newer
+        // speak must not clear the newer utterance's state.  An empty ID
+        // (apple-tts.mm could not attribute the callback) means "the
+        // current utterance" and is always honoured.
+        if (!utteranceId.empty() && utteranceId != at->currentUtteranceId)
+            return;
+        at->utteranceDone.store(true);
+        at->currentUtteranceId.clear();
+    }
+    at->doneCv.notify_all();
+    // Only clear the speaking state when this callback ends the utterance
+    // the manager thinks is playing; Stop() may already have moved on.
+    if (m_currentState == TTSPlaybackState::STATE_PLAYING)
+    {
+        m_bSpeaking.store(false);
+        m_currentState = TTSPlaybackState::STATE_STOPPED;
+    }
+}
+
+TTSManager::TTSManager() :
+    m_bIsInitialized(false),
+    m_bHasCleanedUp(false),
+    m_currentState(TTSPlaybackState::STATE_STOPPED),
+    m_bSpeaking(false),
+    m_bStopRequested(false)
+{
+    m_currentConfig = TTSConfiguration();
+}
+
+TTSManager::~TTSManager() {
+    if (!m_bHasCleanedUp) {
+        CleanUp();
+    }
+}
+
+bool TTSManager::Initialize() {
+    ThreadLockHelper lock(threadManager, "tts_init_lock", 5000);
+    if (!lock.IsLocked()) {
+        debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"TTSManager::Initialize() - Failed to acquire initialization lock");
+        return false;
+    }
+    if (m_bIsInitialized) {
+        debug.logDiagLevelMessage(LogLevel::LOG_WARNING, L"TTSManager::Initialize() - Already initialized");
+        return true;
+    }
+    // The synthesizer needs no app object (unlike the Android JNI
+    // backend): AVSpeechSynthesizer is created directly.
+    TTSApple* at = new TTSApple();
+    void* handle = AppleTTS_Create(static_cast<void*>(this), AppleTTSUtteranceDoneThunk);
+    if (!handle)
+    {
+        delete at;
+        debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"TTSManager::Initialize() - AppleTTS_Create failed (no AVSpeechSynthesizer)");
+        m_currentState = TTSPlaybackState::STATE_ERROR;
+        return false;
+    }
+    at->ttsHandle = handle;
+    m_apple = at;
+    g_activeTTSApple = this;
+    m_bIsInitialized = true;
+    m_bHasCleanedUp = false;
+    m_currentState = TTSPlaybackState::STATE_STOPPED;
+    // Apply the stored configuration (defaults on first use). Rate /
+    // pitch / volume are passed per utterance, so there is nothing to
+    // push here; the voice is applied through the language tag.  (The
+    // flags above must be set first: SetVoiceByName refuses to run
+    // before the manager is marked initialised.)
+    if (!m_currentConfig.voiceName.empty())
+        SetVoiceByName(m_currentConfig.voiceName);
+    debug.logLevelMessage(LogLevel::LOG_INFO, L"TTSManager::Initialize() - Apple AVSpeechSynthesizer initialised");
+    return true;
+}
+
+void TTSManager::CleanUp() {
+    ThreadLockHelper lock(threadManager, "tts_cleanup_lock", 5000);
+    if (!m_bHasCleanedUp) {
+        Stop();
+        TTSApple* at = static_cast<TTSApple*>(m_apple);
+        if (at) {
+            if (at->ttsHandle)
+                AppleTTS_Destroy(at->ttsHandle);
+            delete at;
+            m_apple = nullptr;
+        }
+        if (g_activeTTSApple == this)
+            g_activeTTSApple = nullptr;
+    }
+    m_bIsInitialized = false;
+    m_bHasCleanedUp = true;
+    m_currentState = TTSPlaybackState::STATE_STOPPED;
+    m_bSpeaking.store(false);
+    m_bStopRequested.store(false);
+}
+
+bool TTSManager::SetVoiceVolume(float volume) {
+    m_currentConfig.volume = volume < 0.0f ? 0.0f : (volume > 1.0f ? 1.0f : volume);
+    // Volume is passed per utterance in AppleSpeak (there is no
+    // persistent volume setter on AVSpeechSynthesizer); the stored value
+    // is what the next utterance uses.
+    return m_bIsInitialized;
+}
+
+bool TTSManager::SetVoicePitch(float pitch) {
+    m_currentConfig.pitch = pitch < -10.0f ? -10.0f : (pitch > 10.0f ? 10.0f : pitch);
+    // Pitch is passed per utterance in AppleSpeak (see SetVoiceVolume).
+    return m_bIsInitialized;
+}
+
+bool TTSManager::SetVoiceRate(float rate) {
+    m_currentConfig.rate = rate < -10.0f ? -10.0f : (rate > 10.0f ? 10.0f : rate);
+    // Rate is passed per utterance in AppleSpeak (see SetVoiceVolume).
+    return m_bIsInitialized;
+}
+
+bool TTSManager::SetSpeakerChannel(TTSSpeakerChannel channel) {
+    m_currentConfig.channel = channel;
+    // AVSpeechSynthesizer has no speaker-channel API: the setting is
+    // stored for API compatibility and has no audible effect.
+    return m_bIsInitialized;
+}
+
+bool TTSManager::SetVoiceQuality(TTSVoiceQuality quality) {
+    m_currentConfig.quality = quality;
+    // AVSpeechSynthesizer picks its own voice quality; the setting is
+    // stored for API compatibility and has no audible effect.
+    return m_bIsInitialized;
+}
+
+bool TTSManager::SetVoiceByName(const std::wstring& voiceName) {
+    if (!m_bIsInitialized)
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at || !at->ttsHandle)
+        return false;
+    const std::string tag = AppleWideToUtf8(voiceName);
+    // AppleTTS_SetLanguage rejects a tag the system has no voice for,
+    // so a failed call leaves the previous voice in place.
+    if (!AppleTTS_SetLanguage(at->ttsHandle, tag.c_str()))
+        return false;
+    at->voiceTag = tag;
+    m_currentConfig.voiceName = voiceName;
+    return true;
+}
+
+// Speak one utterance through apple-tts.mm. Caller must have stopped any
+// in-flight utterance and cleared utteranceDone. Returns false when the
+// engine is not ready or the call was rejected.
+bool TTSManager::AppleSpeak(const std::string& utf8Text)
+{
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at || !at->ttsHandle)
+        return false;
+    const std::string id = "cpge-tts-" + std::to_string(++at->utteranceSeq);
+    {
+        // Record the ID before speaking: the completion callback could
+        // otherwise arrive before the ID is stored and be ignored as stale.
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        at->currentUtteranceId = id;
+    }
+    const bool ok = AppleTTS_Speak(at->ttsHandle, utf8Text.c_str(), id.c_str(),
+        AppleRateToSpeechRate(m_currentConfig.rate),
+        ApplePitchToSpeechPitch(m_currentConfig.pitch),
+        m_currentConfig.volume, at->voiceTag.c_str());
+    if (!ok) {
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        at->currentUtteranceId.clear();
+        return false;
+    }
+    return true;
+}
+
+bool TTSManager::Play(const std::wstring& text) {
+    if (!m_bIsInitialized || text.empty())
+        return false;
+    ThreadLockHelper lock(threadManager, "tts_play_lock", 5000);
+    if (!lock.IsLocked())
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at)
+        return false;
+    AppleStopUtterance(at);
+    m_bStopRequested.store(false);
+    m_bSpeaking.store(true);
+    m_currentState = TTSPlaybackState::STATE_PLAYING;
+    {
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        at->utteranceDone.store(false);
+    }
+    if (!AppleSpeak(AppleWideToUtf8(text))) {
+        m_bSpeaking.store(false);
+        m_currentState = TTSPlaybackState::STATE_STOPPED;
+        return false;
+    }
+    // Synchronous: wait for the utterance callback (or a Stop request
+    // from another thread). Short waits so a Stop() ends the wait
+    // promptly instead of blocking on the utterance.
+    std::unique_lock<std::mutex> guard(at->doneMutex);
+    while (!at->utteranceDone.load() && !m_bStopRequested.load())
+        at->doneCv.wait_for(guard, std::chrono::milliseconds(20));
+    m_bSpeaking.store(false);
+    m_currentState = TTSPlaybackState::STATE_STOPPED;
+    return true;
+}
+
+bool TTSManager::PlayAsync(const std::wstring& text) {
+    if (!m_bIsInitialized || text.empty())
+        return false;
+    ThreadLockHelper lock(threadManager, "tts_play_lock", 5000);
+    if (!lock.IsLocked())
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at)
+        return false;
+    AppleStopUtterance(at);
+    m_bStopRequested.store(false);
+    m_bSpeaking.store(true);
+    m_currentState = TTSPlaybackState::STATE_PLAYING;
+    {
+        std::lock_guard<std::mutex> guard(at->doneMutex);
+        at->utteranceDone.store(false);
+    }
+    if (!AppleSpeak(AppleWideToUtf8(text))) {
+        m_bSpeaking.store(false);
+        m_currentState = TTSPlaybackState::STATE_STOPPED;
+        return false;
+    }
+    return true;
+}
+
+bool TTSManager::Pause() {
+    if (!m_bIsInitialized || m_currentState != TTSPlaybackState::STATE_PLAYING)
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at || !at->ttsHandle)
+        return false;
+    // AVSpeechSynthesizer pauses mid-utterance (unlike Android TTS);
+    // Resume() continues the same utterance.
+    if (!AppleTTS_Pause(at->ttsHandle))
+        return false;
+    m_currentState = TTSPlaybackState::STATE_PAUSED;
+    return true;
+}
+
+bool TTSManager::Resume() {
+    if (!m_bIsInitialized || m_currentState != TTSPlaybackState::STATE_PAUSED)
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at || !at->ttsHandle)
+        return false;
+    if (!AppleTTS_Continue(at->ttsHandle))
+        return false;
+    m_currentState = TTSPlaybackState::STATE_PLAYING;
+    return true;
+}
+
+bool TTSManager::Stop() {
+    if (!m_bIsInitialized)
+        return false;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    m_bStopRequested.store(true);
+    if (at)
+        AppleStopUtterance(at);
+    m_bSpeaking.store(false);
+    m_currentState = TTSPlaybackState::STATE_STOPPED;
+    return true;
+}
+
+TTSPlaybackState TTSManager::GetPlaybackState() const {
+    return m_currentState;
+}
+
+bool TTSManager::IsPlaying() const {
+    return m_bSpeaking.load() && m_currentState == TTSPlaybackState::STATE_PLAYING;
+}
+
+bool TTSManager::IsPaused() const {
+    return m_currentState == TTSPlaybackState::STATE_PAUSED;
+}
+
+float TTSManager::GetCurrentVolume() const {
+    return m_currentConfig.volume;
+}
+
+float TTSManager::GetCurrentPitch() const {
+    return m_currentConfig.pitch;
+}
+
+float TTSManager::GetCurrentRate() const {
+    return m_currentConfig.rate;
+}
+
+TTSSpeakerChannel TTSManager::GetCurrentChannel() const {
+    return m_currentConfig.channel;
+}
+
+std::vector<std::wstring> TTSManager::GetAvailableVoices() {
+    std::vector<std::wstring> voices;
+    if (!m_bIsInitialized)
+        return voices;
+    TTSApple* at = static_cast<TTSApple*>(m_apple);
+    if (!at || !at->ttsHandle)
+        return voices;
+    int count = 0;
+    char** tags = AppleTTS_GetVoiceTags(at->ttsHandle, &count);
+    if (!tags)
+        return voices;
+    for (int i = 0; i < count; ++i) {
+        if (tags[i])
+            voices.push_back(AppleUtf8ToWide(tags[i]));
+    }
+    AppleTTS_FreeVoiceTags(tags, count);
+    return voices;
+}
+
+std::wstring TTSManager::GetCurrentVoiceName() const {
+    const TTSApple* at = static_cast<const TTSApple*>(m_apple);
+    if (at && !at->voiceTag.empty())
+        return AppleUtf8ToWide(at->voiceTag);
+    return m_currentConfig.voiceName;
+}
+
+bool TTSManager::IsVoiceAvailable(const std::wstring& voiceName) {
+    if (!m_bIsInitialized)
+        return false;
+    const std::vector<std::wstring> voices = GetAvailableVoices();
+    for (const std::wstring& v : voices) {
+        if (v == voiceName)
+            return true;
+    }
+    return false;
+}
+
+void TTSManager::SaveConfiguration(const TTSConfiguration& config) {
+    m_currentConfig = config;
+    if (m_bIsInitialized) {
+        SetVoiceVolume(m_currentConfig.volume);
+        SetVoicePitch(m_currentConfig.pitch);
+        SetVoiceRate(m_currentConfig.rate);
+        if (!m_currentConfig.voiceName.empty())
+            SetVoiceByName(m_currentConfig.voiceName);
+    }
+}
+
+TTSConfiguration TTSManager::LoadConfiguration() {
+    return m_currentConfig;
+}
+
+void TTSManager::ResetToDefaults() {
+    m_currentConfig = TTSConfiguration();
+    m_currentState = TTSPlaybackState::STATE_STOPPED;
+    if (m_bIsInitialized) {
+        SetVoiceVolume(m_currentConfig.volume);
+        SetVoicePitch(m_currentConfig.pitch);
+        SetVoiceRate(m_currentConfig.rate);
+        SetVoiceByName(L"en-US");
+    }
+}
+
 #else
 // ============================================================================
 // Linux eSpeak-ng backend (Phase B)
@@ -2688,3 +3228,4 @@ void TTSManager::ResetToDefaults() {
 }
 
 #endif // !PLATFORM_WINDOWS
+

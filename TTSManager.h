@@ -162,6 +162,19 @@ public:
     void OnAndroidUtteranceDone(const std::string& utteranceId);
 #endif
 
+#if defined(PLATFORM_APPLE)
+    // AVSpeechSynthesizer callback entry point (Metal port, 2 Dec 2026):
+    // called by apple-tts.mm's delegate when an utterance finishes or is
+    // cancelled. Same role as OnAndroidUtteranceDone above — it wakes a
+    // waiting Play() and clears the speaking state. Public only because
+    // the free C thunk in TTSManager.cpp must be able to call it.
+    // utteranceId is empty when apple-tts.mm could not attribute the
+    // callback to an utterance (defensive); an empty ID means "the current
+    // utterance", a non-empty ID that does not match the current utterance
+    // is ignored as stale.
+    void OnAppleUtteranceDone(const std::string& utteranceId);
+#endif
+
 private:
     // Private member variables
     bool m_bIsInitialized;                                                  // Flag indicating if TTS is initialized
@@ -217,6 +230,15 @@ private:
     // the speak helper shared by Play and PlayAsync.
     void* m_android = nullptr;
     bool AndroidSpeak(const std::string& utf8Text);
+#endif
+#if defined(PLATFORM_APPLE)
+    // Apple AVSpeechSynthesizer backend state (opaque; the TTSApple
+    // struct lives in TTSManager.cpp behind this pointer, like m_android
+    // above) and the speak helper shared by Play and PlayAsync.
+    // The AVSpeechSynthesizer itself lives in apple-tts.mm behind the
+    // AppleTTS_* C API.
+    void* m_apple = nullptr;
+    bool AppleSpeak(const std::string& utf8Text);
 #endif
     #if HAS_ESPEAK
     void OnEspeakAudio(const short* wav, int numsamples);

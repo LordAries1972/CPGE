@@ -76,6 +76,38 @@
 # C:\Program Files (x86)\7-Zip), so a default 7-Zip install works even
 # if it is not on PATH. If none is found the script fails with
 # instructions instead of a bare "not found".
+#
+# --- DEPENDENCIES (pinned versions — 2 Dec 2026) ---------------------------
+# This script downloads NOTHING except classes.dex (built by
+# Android/build-dex.sh, same folder). Missing SDK/JDK/NDK pieces are
+# installed by the dependency check in Linux/cmake-build-android.sh
+# (check_android_deps), which is the single source of truth for
+# download URLs. The pins below must be kept in sync with it
+# (variables named in the TO UPDATE notes).
+#
+#   Dependency    Pinned           Where it is used (this script)      TO UPDATE
+#   ------------  ---------------  -----------------------------------  ----------------------------------------
+#   build-tools   34.0.0 (default, BT_VER / BT resolution below;        Bump the 34.0.0 default in BT_VER
+#                 ANDROID_BUILD_   aapt2, zipalign, apksigner, d8     (and BUILD_TOOLS_VERSION /
+#                 TOOLS_VERSION)                                       BUILD_TOOLS_PKG in
+#                                                                      Linux/cmake-build-android.sh).
+#   Android       android-34       PLATFORM_JAR (android.jar for       Change the android-34 default in
+#   platform      (default; newest aapt2 link)                         PLATFORM_JAR (and PLATFORM_API /
+#                 installed as                                     PLATFORM_PKG in
+#                 fallback)                                          Linux/cmake-build-android.sh).
+#   Temurin JDK   17 (major);      JAVAC + KEYTOOL (debug keystore);   Bump JDK_MAJOR / JDK_INSTALL_DIR
+#                 install dir      apksigner reads JAVA_HOME for      below (and JDK_MAJOR /
+#                 jdk-17.0.21.1+2  java; export JAVA_HOME="$JDK"       JDK_INSTALL_DIR in
+#                                                                      Linux/cmake-build-android.sh).
+#   NDK           (newest          llvm-strip, release only (the      No version pinned here: the
+#                 installed)       staged .so is stripped)            dep-check downloads NDK
+#                                                                      <NDK_PKG> (<NDK_VERSION>) —
+#                                                                      see Linux/cmake-build-android.sh.
+#   minSdk /      26 / 34          aapt2 link --min-sdk-version 26     Change the flags below AND
+#   targetSdk                      --target-sdk-version 34 (must      minSdkVersion / targetSdkVersion
+#                                  match the manifest)                in the manifest.
+#   Archiver      (none — any)     zip / 7z / 7za / wzzip staging      Update nothing: resolved by
+#                                  (see the archiver block below)     name, any version works.
 set -euo pipefail
 
 RENDERER="${1:-}"
@@ -97,11 +129,27 @@ REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 # SDK root: ANDROID_HOME first, then ANDROID_SDK_ROOT, then the build
 # machine's install. (The same resolution block lives in build-dex.sh —
 # keep the two in sync.)
-posix_path() {  # posix_path <path> -> POSIX form (no-op without cygpath)
+posix_path() {  # posix_path <path> -> POSIX form (hand-converts drive-letter paths without cygpath)
     if command -v cygpath &>/dev/null; then
         cygpath -u "$1"
     else
-        printf '%s' "$1"
+        # No cygpath (a Git Bash install without it, or a Linux test
+        # harness): a Windows drive-letter path (C:\... or C:/...)
+        # still converts to POSIX form (/c/...), so callers passing
+        # Windows paths (JAVA_HOME, SDK roots) keep working. Anything
+        # else passes through unchanged.
+        # (30 November 2026: same fix as Linux/cmake-build-android.sh —
+        # without it a Windows-style JAVA_HOME was looked up literally
+        # and the JDK in it was never found whenever cygpath was absent.)
+        case "$1" in
+            [A-Za-z]:[\\/]*)
+                local _drive _rest
+                _drive="$(printf '%s' "${1:0:1}" | tr '[:upper:]' '[:lower:]')"
+                _rest="$(printf '%s' "${1:2}" | tr '\\' '/')"
+                printf '/%s%s' "$_drive" "$_rest"
+                ;;
+            *) printf '%s' "$1" ;;
+        esac
     fi
 }
 
@@ -161,27 +209,49 @@ fi
 # JDK: JAVA_HOME first, then the SDK tree's Temurin JDK 17, then java on
 # PATH. (javac + keytool are needed: the dex and the debug keystore.)
 # JAVA_HOME is normalised the same way as the SDK root — it is a
-# Windows-style path on Git Bash too.
+# Windows-style path on Git Bash too. A JRE (no javac) or an older JDK
+# never counts: each candidate is validated the same way (a JDK 17+
+# javac must be in its bin/), mirroring _jdk_from_dir in
+# Linux/cmake-build-android.sh — keep the two in sync.
+JDK_MAJOR="17"
+JDK_INSTALL_DIR="jdk-17.0.21.1+2"
 JDK=""; JAVAC=""; KEYTOOL=""
+# _javac_major <javac> — major version number of a javac binary, or 0.
+_javac_major() {
+    local _v
+    _v="$("$1" -version 2>&1 | grep -oE '[0-9]+' | head -1)"
+    printf '%s' "${_v:-0}"
+}
+# _jdk_from_dir <dir> — set JDK/JAVAC if the dir holds a JDK 17+ javac.
+_jdk_from_dir() {
+    local _javac
+    _javac="$(find_tool "$1/bin" javac || true)"
+    [[ -n "$_javac" ]] || return 1
+    [[ "$(_javac_major "$_javac")" -ge "$JDK_MAJOR" ]] || return 1
+    JDK="$1"; JAVAC="$_javac"
+    return 0
+}
 if [[ -n "${JAVA_HOME:-}" ]]; then
     _jh="$(posix_path "$JAVA_HOME")"
-    _javac="$(find_tool "$_jh/bin" javac || true)"
-    if [[ -n "$_javac" ]]; then JDK="$_jh"; JAVAC="$_javac"; fi
+    if ! _jdk_from_dir "$_jh"; then
+        echo "NOTE: JAVA_HOME ($_jh) has no JDK ${JDK_MAJOR} javac (a JRE, or an older JDK) — trying the next JDK." >&2
+    fi
 fi
 if [[ -z "$JDK" ]]; then
-    _sdk_jdk="$SDK_ROOT/jdk-17.0.21.1+2"
-    _javac="$(find_tool "$_sdk_jdk/bin" javac || true)"
-    if [[ -n "$_javac" ]]; then JDK="$_sdk_jdk"; JAVAC="$_javac"; fi
+    _jdk_from_dir "$SDK_ROOT/$JDK_INSTALL_DIR" || true
 fi
 if [[ -z "$JDK" ]] && command -v javac &>/dev/null; then
-    JDK="$(dirname "$(dirname "$(command -v javac)")")"
-    JAVAC="$(command -v javac)"
+    if [[ "$(_javac_major "$(command -v javac)")" -ge "$JDK_MAJOR" ]]; then
+        JDK="$(dirname "$(dirname "$(command -v javac)")")"
+        JAVAC="$(command -v javac)"
+    fi
 fi
 if [[ -z "$JDK" ]]; then
     echo "ERROR: no JDK found (need javac + keytool for the dex and the debug keystore)." >&2
     echo "  Set JAVA_HOME to a JDK 17 install, e.g.:" >&2
     echo "    export JAVA_HOME=/path/to/jdk-17" >&2
     echo "  Or install one via Android Studio (it bundles a JDK) or Temurin 17." >&2
+    echo "  TO UPDATE: if the JDK install name changed, update JDK_INSTALL_DIR in the DEPENDENCIES section at the top of this script (and in Linux/cmake-build-android.sh)." >&2
     exit 1
 fi
 KEYTOOL="$(find_tool "$JDK/bin" keytool || true)"

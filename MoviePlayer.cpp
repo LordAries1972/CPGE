@@ -3121,6 +3121,20 @@ const uint8_t* MoviePlayer::GetCurrentFrameRGBA(uint32_t& outWidth, uint32_t& ou
     #define HAS_MEDIACODEC 0
 #endif
 
+// Apple AVFoundation backend (Metal port, 2 Dec 2026): the platform media
+// APIs (AVFoundation) are always present on macOS 12 / iOS 15, so there
+// are no headers to probe for — unlike FFmpeg, which is optional on
+// Linux. HAS_AVFOUNDATION is 1 on Apple, 0 everywhere else, and the
+// backend itself lives in apple-movieplayer.mm. The backends are
+// independent: a build can have FFmpeg, MediaCodec, AVFoundation, or
+// none of them. (On Apple, HAS_FFMPEG is 0 and HAS_MEDIACODEC is 0, so
+// AVFoundation is the only playback path there.)
+#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+    #define HAS_AVFOUNDATION 1
+#else
+    #define HAS_AVFOUNDATION 0
+#endif
+
 namespace {
     // One warning per process, however often the subsystem is used
     // (UpdateFrame() and ProcessMovieRequest() are called every frame
@@ -3280,7 +3294,7 @@ bool MoviePlayer::Initialize(std::shared_ptr<Renderer> rendererPtr, ThreadManage
     m_renderer = rendererPtr;
     m_threadManager = threadManager;
     m_isInitialized.store(true);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #else
@@ -3290,7 +3304,7 @@ bool MoviePlayer::Initialize(std::shared_ptr<Renderer> rendererPtr, ThreadManage
 
 void MoviePlayer::RequestMovie(const std::wstring& path, bool holdOpeningFrame)
 {
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
 #endif
     std::lock_guard<std::mutex> lock(m_requestMutex);
@@ -3300,7 +3314,7 @@ void MoviePlayer::RequestMovie(const std::wstring& path, bool holdOpeningFrame)
 
 void MoviePlayer::ProcessMovieRequest()
 {
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
 #endif
     if (m_resumeRequested.exchange(false)) { SeekTo(0.0); Play(); }
@@ -3537,12 +3551,15 @@ bool MoviePlayer::OpenMovie(const std::wstring& filePath)
         Debug::logDiagLevelMessage(LogLevel::LOG_WARNING, L"[MoviePlayer] OpenMovie called before Initialize; ignoring.");
         return false;
     }
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return OpenMovieMediaCodecLocked(filePath);
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return OpenMovieAVFoundationLocked(filePath);
 #else
     // Close any movie already open.
     CloseFFmpegLocked();
@@ -3718,12 +3735,15 @@ bool MoviePlayer::OpenMovie(const std::wstring& filePath)
 bool MoviePlayer::Play()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return PlayMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return PlayAVFoundationLocked();
 #else
     if (!m_ffmpeg)
     {
@@ -3752,12 +3772,15 @@ bool MoviePlayer::Play()
 bool MoviePlayer::Pause()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return PauseMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return PauseAVFoundationLocked();
 #else
     if (!m_isPlaying.load() || m_isPaused.load())
         return false;
@@ -3774,12 +3797,15 @@ bool MoviePlayer::Pause()
 bool MoviePlayer::Stop()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return StopMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return StopAVFoundationLocked();
 #else
     MovieFFmpeg* ff = static_cast<MovieFFmpeg*>(m_ffmpeg);
     if (!ff)
@@ -3813,12 +3839,15 @@ bool MoviePlayer::Stop()
 bool MoviePlayer::Reset()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return ResetMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return ResetAVFoundationLocked();
 #else
     CloseFFmpegLocked();
     return true;
@@ -3828,12 +3857,15 @@ bool MoviePlayer::Reset()
 bool MoviePlayer::SeekTo(double timeInSeconds)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp).
     return SeekToMediaCodecLocked(timeInSeconds);
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm).
+    return SeekToAVFoundationLocked(timeInSeconds);
 #else
     MovieFFmpeg* ff = static_cast<MovieFFmpeg*>(m_ffmpeg);
     if (!ff || !ff->fmt)
@@ -3885,13 +3917,17 @@ bool MoviePlayer::UpdateFrame()
 {
     if (!m_isPlaying.load() || m_isPaused.load())
         return false;
-#if !HAS_FFMPEG && !HAS_MEDIACODEC
+#if !HAS_FFMPEG && !HAS_MEDIACODEC && !HAS_AVFOUNDATION
     LogMoviePlayerUnavailableOnce();
     return false;
 #elif HAS_MEDIACODEC
     // Android MediaCodec backend (android-movieplayer.cpp). It takes the
     // try-lock itself, like the FFmpeg path below.
     return UpdateFrameMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    // Apple AVFoundation backend (apple-movieplayer.mm). It takes the
+    // try-lock itself, like the FFmpeg path below.
+    return UpdateFrameAVFoundationLocked();
 #else
     MovieFFmpeg* ff = static_cast<MovieFFmpeg*>(m_ffmpeg);
     if (!ff)
@@ -3960,6 +3996,8 @@ void MoviePlayer::Cleanup()
     CloseFFmpegLocked();
 #elif HAS_MEDIACODEC
     CloseMediaCodecLocked();
+#elif HAS_AVFOUNDATION
+    CloseAVFoundationLocked();
 #else
     LogMoviePlayerUnavailableOnce();
     m_isInitialized.store(false);

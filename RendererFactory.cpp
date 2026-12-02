@@ -19,6 +19,9 @@
 #if defined(__USE_VULKAN__)
     #include "VULKAN_Renderer.h"
 #endif
+#if defined(__USE_METAL__)
+    #include "METALRenderer.h"
+#endif
 
 std::shared_ptr<Renderer> renderer;
 
@@ -71,6 +74,24 @@ static void ShowUnsupportedRendererMessage(const wchar_t* rendererName)
 }
 
 #endif // PLATFORM_WINDOWS
+
+#if (defined(PLATFORM_APPLE) || defined(PLATFORM_IOS)) && defined(__USE_METAL__)
+// Metal support probe — mirrors IsDX11Supported / IsDX12Supported above.
+// MTLCreateSystemDefaultDevice is the Metal framework's plain-C entry point
+// (Metal/MTLDevice.h); calling it directly keeps this factory free of the
+// metal-cpp headers — and of the metal-cpp *_PRIVATE_IMPLEMENTATION TU,
+// which no file in the tree defines yet (see the gap note in the
+// coordinator's report: the Apple link needs exactly one TU to define
+// NS/CA/MTL/MTLFX_PRIVATE_IMPLEMENTATION, expected home METALRenderer.cpp).
+// A null return means this Mac / iPhone / iPad has no Metal GPU at all.
+// The returned device is the process-wide default device; this probe only
+// null-tests it and never retains or releases it.
+extern "C" void* MTLCreateSystemDefaultDevice();
+static bool IsMetalSupported()
+{
+    return MTLCreateSystemDefaultDevice() != nullptr;
+}
+#endif // Apple + __USE_METAL__
 
 // -----------------------------------------------------------------------
 // Renderer::DrawFilledPolygon - portable scanline fallback
@@ -195,13 +216,37 @@ int CreateRendererInstance()
             return EXIT_FAILURE;
     }
 #elif defined(PLATFORM_APPLE) || defined(PLATFORM_IOS)
-    // macOS / iOS: OpenGL only
+    // macOS / iOS: 0=OpenGL  1=Metal
+    // NOTE on the case number: Renderer.h's instantiation-flow diagram says
+    // "case 4" for Metal, but that contradicts its own runtime table just
+    // above it (0=OpenGL, 1=Metal) and Configuration::ValidateRendererForPlatform(),
+    // which returns 1 for Metal on Apple (Configuration.cpp, Apple arm).
+    // This switch runs on the validated value, so Metal is case 1 here — a
+    // case 4 label would be dead code and Metal would fall into default and
+    // fail.  If the global numbering is ever wanted, Configuration.cpp must
+    // return 4 for Metal on Apple first, and the diagram and this comment
+    // change together.
+    switch (rendererType)
+    {
     #if defined(__USE_OPENGL__)
-        renderer = std::make_shared<OpenGLRenderer>();
-    #else
-        debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[Renderer] OpenGL is required but not compiled in for this Apple platform.");
-        return EXIT_FAILURE;
+        case 0: renderer = std::make_shared<OpenGLRenderer>();  break;
     #endif
+    #if defined(__USE_METAL__)
+        case 1:
+        {
+            if (!IsMetalSupported())
+            {
+                debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[Renderer] Metal is not supported on this system.");
+                return EXIT_FAILURE;
+            }
+            renderer = std::make_shared<MetalRenderer>();
+            break;
+        }
+    #endif
+        default:
+            debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[Renderer] No valid renderer selected for Apple platform.");
+            return EXIT_FAILURE;
+    }
 #else
     debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[Renderer] Unknown platform — no renderer can be selected.");
     return EXIT_FAILURE;
@@ -219,6 +264,8 @@ int CreateRendererInstance()
     debug.logLevelMessage(LogLevel::LOG_INFO, L"[Renderer] DirectX 11 renderer instance successfully initialised.");
 #elif defined(__USE_VULKAN__)
     debug.logLevelMessage(LogLevel::LOG_INFO, L"[Renderer] Vulkan renderer instance successfully initialised.");
+#elif defined(__USE_METAL__)
+    debug.logLevelMessage(LogLevel::LOG_INFO, L"[Renderer] Metal renderer instance successfully initialised.");
 #elif defined(__USE_OPENGL__)
     debug.logLevelMessage(LogLevel::LOG_INFO, L"[Renderer] OpenGL renderer instance successfully initialised.");
 #else

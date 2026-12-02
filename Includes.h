@@ -353,10 +353,13 @@ NOTE:   Becareful to not alter the order of the includes or directive conditiona
     #define PLATFORM_NAME_W L"Linux"
 #elif defined(PLATFORM_ANDROID)
     #define PLATFORM_NAME_W L"Android"
-#elif defined(PLATFORM_APPLE)
-    #define PLATFORM_NAME_W L"macOS"
+// iOS is tested BEFORE PLATFORM_APPLE (Metal §10 item 1): iOS defines
+// PLATFORM_APPLE too, so the Apple arm below would claim "macOS" on iOS
+// if it came first. Windows/Linux/Android arms precede both and are untouched.
 #elif defined(PLATFORM_IOS)
     #define PLATFORM_NAME_W L"iOS"
+#elif defined(PLATFORM_APPLE)
+    #define PLATFORM_NAME_W L"macOS"
 #else
     #define PLATFORM_NAME_W L"Unknown"
 #endif

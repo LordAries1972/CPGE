@@ -43,6 +43,61 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CMAKE_EXE="${CMAKE_EXE:-cmake}"
 
+# --- DEPENDENCIES (pinned versions — 2 Dec 2026) ---------------------------
+# Every dependency this script downloads, with the version pinned, the
+# download URL, where it is used, and what to change when it moves.
+# When a download below fails, the error names the variable here — never
+# a bare curl failure. (Daniel, 2 Dec 2026: scripts must say plainly
+# that the pinned version/URL needs updating and name the variable/line.)
+#
+#   Dependency      Pinned        URL / source                    Used by (this script)         TO UPDATE
+#   --------------  ------------  ----------------------------  ----------------------------  ----------------------------------------
+#   cmake           (none — any)  apt cmake / cmake.org         check_android_deps, configure Update nothing: no version is pinned.
+#   make            (none — any)  apt make / Git Bash bundled   check_android_deps, build     Update nothing: no version is pinned.
+#   curl            (none — any)  apt curl / Git Bash bundled   _download (all downloads)   Update nothing: no version is pinned.
+#   Temurin JDK     17 (major)    api.adoptium.net/v3/binary/   _download_jdk, _jdk_present,  Bump JDK_MAJOR below, rename
+#                   install dir:  latest/<JDK_MAJOR>/ga/<os>/   check_android_deps (exports   JDK_INSTALL_DIR to the new
+#                   jdk-17.0.21.1+2 x64/jdk/hotspot/normal/     JAVA_HOME), install_and_      dir name, re-run the check.
+#                                 eclipse                       package_android (passes it on)
+#   Android NDK     r27c          dl.google.com/android/        _download_ndk, resolve_ndk,  Bump NDK_PKG + NDK_VERSION
+#                   27.2.12479018 repository/android-ndk-       check_android_deps            below, re-run the check.
+#                                 <NDK_PKG>-<os>.zip
+#   cmdline tools   11076708      dl.google.com/android/        check_android_deps (SOFT —    Bump CMDLINE_TOOLS_VERSION
+#                   (SOFT)        repository/commandlinetools-  nothing uses sdkmanager)     below, re-run the check.
+#                                 <win|linux>-<ver>_latest.zip
+#   build-tools     r34 / 34.0.0  dl.google.com/android/        check_android_deps,           Bump BUILD_TOOLS_VERSION
+#                                 repository/<BUILD_TOOLS_PKG>-  _newest_build_tools,          below (and ANDROID_BUILD_
+#                                 <os>.zip                      _build_tools_complete         TOOLS_VERSION in
+#                                                                                             Android/build-dex.sh and
+#                                                                                             Android/package-apk.sh)
+#                                                                                             — and BUILD_TOOLS_PKG
+#                                                                                             when the r-number moves
+#   Android         android-34    dl.google.com/android/        check_android_deps            Bump PLATFORM_API +
+#   platform        (platform-34- repository/platform-34-       (android.jar for aapt2 link)  PLATFORM_PKG below (and the
+#                   ext12_r01.zip) ext12_r01.zip                                        android-34 default in
+#                                                                                             Android/build-dex.sh and
+#                                                                                             Android/package-apk.sh)
+#   platform-tools  (latest)      dl.google.com/android/        check_android_deps (SOFT —    No version pinned: the URL
+#                   (SOFT)        repository/platform-tools-    adb / device install only)   is "latest" by design.
+#                                 latest-<os>.zip
+#   glslangValidator (apt)        apt glslang-tools (Linux)     check_android_deps (SOFT)     Update nothing: distro package.
+#   GLM / miniaudio VENDORED in repo/include/ — never downloaded (see check_android_deps).
+#
+# Install location: downloads go under $SDK_ROOT (ANDROID_HOME, else
+# ANDROID_SDK_ROOT, else ~/workspace/android-sdk on Linux or
+# %LOCALAPPDATA%\Android\Sdk on Windows — see the SDK-root block
+# below). Set ANDROID_HOME to choose the location; the script never
+# prompts for it, so non-interactive builds keep working.
+JDK_MAJOR="17"
+JDK_INSTALL_DIR="jdk-17.0.21.1+2"
+NDK_PKG="android-ndk-r27c"
+NDK_VERSION="27.2.12479018"
+CMDLINE_TOOLS_VERSION="11076708"
+BUILD_TOOLS_VERSION="34.0.0"
+BUILD_TOOLS_PKG="build-tools_r34"
+PLATFORM_API="34"
+PLATFORM_PKG="platform-34-ext12_r01"
+
 # Split the command line into the positional arguments and the optional
 # switches -clean / -warnings / -install / -no-install (any position).
 # Without -clean the existing build tree (objects, CMake cache, binaries) is reused, so only changed sources recompile.
@@ -294,11 +349,28 @@ PYEOF
 # Same helpers as Android/package-apk.sh: posix_path normalises a root
 # with cygpath when it exists (Git Bash/MSYS2/Cygwin; no-op on Linux),
 # find_tool resolves a tool through its plain/.exe/.bat/.cmd names.
-posix_path() {  # posix_path <path> -> POSIX form (no-op without cygpath)
+posix_path() {  # posix_path <path> -> POSIX form (hand-converts drive-letter paths without cygpath)
     if command -v cygpath &>/dev/null; then
         cygpath -u "$1"
     else
-        printf '%s' "$1"
+        # No cygpath (a Git Bash install without it, or a Linux test
+        # harness): a Windows drive-letter path (C:\... or C:/...)
+        # still converts to POSIX form (/c/...), so callers passing
+        # Windows paths (ProgramFiles, JAVA_HOME, SDK/NDK roots) keep
+        # working. Anything else passes through unchanged.
+        # (30 November 2026: without this the JDK auto-find scan looked
+        # for the literal path C:\Program Files and never found a JDK
+        # whenever cygpath was absent — the Windows fixture test failed
+        # with exit 1 for exactly this reason.)
+        case "$1" in
+            [A-Za-z]:[\\/]*)
+                local _drive _rest
+                _drive="$(printf '%s' "${1:0:1}" | tr '[:upper:]' '[:lower:]')"
+                _rest="$(printf '%s' "${1:2}" | tr '\\' '/')"
+                printf '/%s%s' "$_drive" "$_rest"
+                ;;
+            *) printf '%s' "$1" ;;
+        esac
     fi
 }
 
@@ -362,14 +434,15 @@ find_llvm_strip() {
 #
 # Downloads come from dl.google.com (curl — sdkmanager does not work
 # behind this VM's egress proxy, its Java tunnelling fails) and from
-# api.adoptium.net for the Temurin JDK 17. Every URL below was re-verified
-# with curl -I on 26 November 2026 for both Windows and Linux variants:
-# NDK r27c (27.2.12479018, the default), cmdline tools 11076708,
-# build-tools r34, platform android-34 (platform-34-ext12_r01.zip),
-# platform-tools, Temurin 17. NOTE: cmdline tools use the OS token "win"
-# on Windows (commandlinetools-win-...); the 25 November check used
-# "windows" and that URL 404s — fixed 26 November 2026 (see the
-# _cmdline_os helper).
+# api.adoptium.net for the Temurin JDK 17. Pinned versions and URLs live
+# in the DEPENDENCIES section at the top of this script — that is the
+# single source of truth, not this comment. Every URL there was
+# re-verified with curl -I on 2 December 2026 for the Linux variants
+# (NDK, cmdline tools, build-tools, platform, platform-tools, Temurin
+# 17 all return 200; the Adoptium API 307-redirects to the binary).
+# NOTE: cmdline tools use the OS token "win" on Windows
+# (commandlinetools-win-...); the 25 November check used "windows" and
+# that URL 404s — fixed 26 November 2026 (see the _cmdline_os helper).
 # On Windows (Git Bash) the apt steps are skipped — only the SDK/NDK/
 # JDK/tool checks apply — and archives are unpacked with unzip when
 # present, else PowerShell Expand-Archive. The SDK is laid out in the
@@ -390,17 +463,29 @@ _android_os() { _is_windows && echo windows || echo linux; }  # dl.google.com OS
 # (The 25 Nov 2026 check used "windows" here; that URL 404s.)
 _cmdline_os() { _is_windows && echo win || _android_os; }
 
-# _download <url> <dest-file> — curl, failing loudly on HTTP errors.
-# Returns 1 when curl is missing or the download fails.
+# _download <url> <dest-file> [update-hint] — curl, failing loudly on
+# HTTP errors. Returns 1 when curl is missing or the download fails.
+# The optional hint names the pinned variable to update when the URL
+# has moved (see the DEPENDENCIES section at the top of this script) —
+# a failed download is never reported as a bare curl error.
 _download() {
-    local _url="$1" _dest="$2"
+    local _url="$1" _dest="$2" _hint="${3:-}"
     if ! _have_cmd curl; then
         echo "ERROR: curl is required to download dependencies and was not found."
         return 1
     fi
     echo "Dependency check: downloading $(basename "$_dest") from $_url ..."
-    curl -fSL --max-time 1800 "$_url" -o "$_dest" || { echo "ERROR: download failed: $_url"; return 1; }
-    return 0
+    if curl -fSL --max-time 1800 "$_url" -o "$_dest"; then
+        return 0
+    fi
+    echo "ERROR: download failed: $_url"
+    echo "  This URL is pinned in this script — the version may have been withdrawn or the URL moved."
+    if [[ -n "$_hint" ]]; then
+        echo "  TO UPDATE: edit $_hint (see the DEPENDENCIES section at the top of Linux/cmake-build-android.sh), then re-run the build."
+    else
+        echo "  TO UPDATE: check the pinned version/URL in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh, then re-run the build."
+    fi
+    return 1
 }
 
 # _unzip_to <zip> <dir> — unzip when present, else PowerShell
@@ -509,52 +594,110 @@ _apt_install_pkgs() {
 }
 
 # --- JDK 17 (hard) ----------------------------------------------------------
-# Accepts JAVA_HOME first, then any jdk-17* dir in the SDK tree (the
-# Temurin install, jdk-17.0.21.1+2), then javac on PATH (version 17+).
-# Sets JDK_DIR on success. When none is found the Temurin JDK 17 is
-# downloaded (Adoptium API, latest 17 GA) and installed to
-# $SDK_ROOT/jdk-17.0.21.1+2 — the exact name Android/package-apk.sh
-# looks for. The caller exports JAVA_HOME from JDK_DIR: the packaging
-# steps (d8, apksigner) read JAVA_HOME from the environment, not JDK_DIR.
+# Accepts JAVA_HOME first, then any jdk-<JDK_MAJOR>* dir in the SDK tree
+# (the Temurin install, $JDK_INSTALL_DIR), then javac on PATH (version
+# <JDK_MAJOR>+), then the well-known install locations (26 Nov 2026 —
+# the script finds a JDK on the machine instead of asking the user to
+# set JAVA_HOME). Sets JDK_DIR on success. When none is found the
+# Temurin JDK <JDK_MAJOR> is downloaded (Adoptium API, latest
+# <JDK_MAJOR> GA) and installed to $SDK_ROOT/$JDK_INSTALL_DIR — the
+# exact name Android/package-apk.sh looks for. The caller exports
+# JAVA_HOME from JDK_DIR: the packaging steps (d8, apksigner) read
+# JAVA_HOME from the environment, not JDK_DIR.
+# _javac_major <javac> — major version number of a javac binary, or 0.
+_javac_major() {
+    local _v
+    _v="$("$1" -version 2>&1 | grep -oE '[0-9]+' | head -1)"
+    printf '%s' "${_v:-0}"
+}
+
+# _jdk_from_dir <dir> — set JDK_DIR if the dir holds a JDK <JDK_MAJOR>+ javac.
+_jdk_from_dir() {
+    local _javac
+    _javac="$(find_tool "$1/bin" javac || true)"
+    [[ -n "$_javac" ]] || return 1
+    [[ "$(_javac_major "$_javac")" -ge "$JDK_MAJOR" ]] || return 1
+    JDK_DIR="$1"
+    return 0
+}
+
 _jdk_present() {
-    local _j _v
+    local _j _v _base _pf _pf86
     if [[ -n "${JAVA_HOME:-}" ]]; then
         _j="$(posix_path "$JAVA_HOME")"
-        if [[ -x "$_j/bin/javac" ]]; then JDK_DIR="$_j"; return 0; fi
+        _jdk_from_dir "$_j" && return 0
     fi
-    for _j in "${SDK_ROOT}"/jdk-17*/; do
-        [[ -x "${_j}bin/javac" ]] && { JDK_DIR="${_j%/}"; return 0; }
+    for _j in "${SDK_ROOT}"/jdk-${JDK_MAJOR}*/; do
+        [[ -d "$_j" ]] || continue
+        _jdk_from_dir "${_j%/}" && return 0
     done
     if _have_cmd javac; then
-        _v="$(javac -version 2>&1 | grep -oE '[0-9]+' | head -1)"
-        if [[ "${_v:-0}" -ge 17 ]]; then
+        _v="$(_javac_major "$(command -v javac)")"
+        if [[ "$_v" -ge "$JDK_MAJOR" ]]; then
             JDK_DIR="$(dirname "$(dirname "$(command -v javac)")")"
             return 0
         fi
+    fi
+    # Well-known install locations: find a JDK 17+ on the machine
+    # instead of asking the user to set JAVA_HOME by hand (26 Nov 2026).
+    # Every candidate is validated the same way (a JDK 17+ javac must
+    # be in its bin/), so a JRE, an old JDK, or a half-installed dir
+    # never counts. When one is found it is reported — the caller
+    # exports it as JAVA_HOME for the build — and when none is found
+    # the caller downloads Temurin 17, so the build still succeeds.
+    if _is_windows; then
+        _pf="$(posix_path "${ProgramFiles:-C:\\Program Files}")"
+        case "$_pf" in */"Program Files") _pf86="${_pf%/*}/Program Files (x86)";; *) _pf86="";; esac
+        for _base in "$_pf/Java" "$_pf/Eclipse Adoptium" "$_pf/Microsoft" "$_pf/Amazon Corretto" "$_pf/Zulu" "$_pf86/Java"; do
+            [[ -n "$_base" ]] || continue
+            for _j in "$_base"/jdk-*/ "$_base"/zulu-*/; do
+                [[ -d "$_j" ]] || continue
+                if _jdk_from_dir "${_j%/}"; then
+                    echo "Dependency check: found JDK 17 at ${JDK_DIR} — JAVA_HOME set to it for this build."
+                    return 0
+                fi
+            done
+        done
+        # Android Studio's bundled runtime (jbr) is a full JDK in recent versions.
+        if _jdk_from_dir "$_pf/Android/Android Studio/jbr"; then
+            echo "Dependency check: found JDK 17 at ${JDK_DIR} — JAVA_HOME set to it for this build."
+            return 0
+        fi
+    fi
+    if _is_linux; then
+        for _j in /usr/lib/jvm/java-*/; do
+            [[ -d "$_j" ]] || continue
+            if _jdk_from_dir "${_j%/}"; then
+                echo "Dependency check: found JDK 17 at ${JDK_DIR} — JAVA_HOME set to it for this build."
+                return 0
+            fi
+        done
     fi
     return 1
 }
 _download_jdk() {
     local _os _url _tmp _file
     _os="$(_android_os)"
-    _url="https://api.adoptium.net/v3/binary/latest/17/ga/${_os}/x64/jdk/hotspot/normal/eclipse"
+    _url="https://api.adoptium.net/v3/binary/latest/${JDK_MAJOR}/ga/${_os}/x64/jdk/hotspot/normal/eclipse"
     _tmp="$(mktemp -d "${SDK_ROOT}/.cpge-dl-XXXXXX")" || return 1
     if [[ "$_os" == "windows" ]]; then _file="$_tmp/jdk17.zip"; else _file="$_tmp/jdk17.tar.gz"; fi
-    if ! _download "$_url" "$_file"; then rm -rf "$_tmp"; return 1; fi
-    if ! _install_archive "$_file" "${SDK_ROOT}/jdk-17.0.21.1+2"; then rm -rf "$_tmp"; return 1; fi
+    if ! _download "$_url" "$_file" "JDK_MAJOR / JDK_INSTALL_DIR (DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then rm -rf "$_tmp"; return 1; fi
+    if ! _install_archive "$_file" "${SDK_ROOT}/${JDK_INSTALL_DIR}"; then rm -rf "$_tmp"; return 1; fi
     rm -rf "$_tmp"
-    export JAVA_HOME="${SDK_ROOT}/jdk-17.0.21.1+2"
+    export JAVA_HOME="${SDK_ROOT}/${JDK_INSTALL_DIR}"
     return 0
 }
 
 # --- SDK pieces ---------------------------------------------------------------
-# _sdk_download_and_install <url> <destdir> — download + extract into
-# destdir, then return 0 only if destdir is non-empty.
+# _sdk_download_and_install <url> <destdir> [update-hint] — download +
+# extract into destdir, then return 0 only if destdir is non-empty.
+# The hint names the pinned variable to update when the URL has moved.
 _sdk_download_and_install() {
-    local _url="$1" _dest="$2" _tmp _file
+    local _url="$1" _dest="$2" _hint="${3:-}"
+    local _tmp _file
     _tmp="$(mktemp -d "${SDK_ROOT}/.cpge-dl-XXXXXX")" || return 1
     _file="$_tmp/$(basename "$_url")"
-    if ! _download "$_url" "$_file"; then rm -rf "$_tmp"; return 1; fi
+    if ! _download "$_url" "$_file" "$_hint"; then rm -rf "$_tmp"; return 1; fi
     if ! _install_archive "$_file" "$_dest"; then rm -rf "$_tmp"; return 1; fi
     rm -rf "$_tmp"
     [[ -n "$(ls -A "$_dest" 2>/dev/null)" ]]
@@ -672,16 +815,16 @@ resolve_ndk() {
     return 1
 }
 
-# _download_ndk — NDK r27c (27.2.12479018, the default) from
-# dl.google.com, installed to $SDK_ROOT/ndk/27.2.12479018.
+# _download_ndk — NDK <NDK_PKG> (<NDK_VERSION>, the default) from
+# dl.google.com, installed to $SDK_ROOT/ndk/<NDK_VERSION>.
 _download_ndk() {
     local _os _url _tmp _file
     _os="$(_android_os)"
-    _url="https://dl.google.com/android/repository/android-ndk-r27c-${_os}.zip"
+    _url="https://dl.google.com/android/repository/${NDK_PKG}-${_os}.zip"
     _tmp="$(mktemp -d "${SDK_ROOT}/.cpge-dl-XXXXXX")" || return 1
-    _file="$_tmp/android-ndk-r27c-${_os}.zip"
-    if ! _download "$_url" "$_file"; then rm -rf "$_tmp"; return 1; fi
-    if ! _install_archive "$_file" "${SDK_ROOT}/ndk/27.2.12479018"; then rm -rf "$_tmp"; return 1; fi
+    _file="$_tmp/${NDK_PKG}-${_os}.zip"
+    if ! _download "$_url" "$_file" "NDK_PKG / NDK_VERSION (DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then rm -rf "$_tmp"; return 1; fi
+    if ! _install_archive "$_file" "${SDK_ROOT}/ndk/${NDK_VERSION}"; then rm -rf "$_tmp"; return 1; fi
     rm -rf "$_tmp"
     return 0
 }
@@ -734,8 +877,10 @@ check_android_deps() {
         if ! _download_jdk || ! _jdk_present; then
             echo "ERROR: no JDK 17 found and the download failed."
             echo "  Download Temurin 17 from https://adoptium.net/temurin/releases/?version=17"
-            echo "  and set JAVA_HOME to it, e.g.:"
-            echo "    export JAVA_HOME=/path/to/jdk-17"
+            echo "  and install it to ${SDK_ROOT}/${JDK_INSTALL_DIR}, then set JAVA_HOME to it:"
+            echo "    export JAVA_HOME=${SDK_ROOT}/${JDK_INSTALL_DIR}"
+            echo "  (Or install a JDK 17 anywhere and set JAVA_HOME to that folder instead.)"
+            echo "  TO UPDATE: if Adoptium moved the download, bump JDK_MAJOR / JDK_INSTALL_DIR in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh."
             return 1
         fi
         echo "Dependency check: JDK 17 installed: ${JDK_DIR}"
@@ -755,11 +900,12 @@ check_android_deps() {
     # --- SDK: cmdline tools (soft — nothing in the build invokes sdkmanager) ---
     if ! _have_file "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" && ! _have_file "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager.bat"; then
         echo "Dependency check: Android cmdline tools missing — downloading..."
-        if ! _sdk_download_and_install "https://dl.google.com/android/repository/commandlinetools-${_cmdline_os}-11076708_latest.zip" "${SDK_ROOT}/cmdline-tools/latest"; then
+        if ! _sdk_download_and_install "https://dl.google.com/android/repository/commandlinetools-${_cmdline_os}-${CMDLINE_TOOLS_VERSION}_latest.zip" "${SDK_ROOT}/cmdline-tools/latest" "CMDLINE_TOOLS_VERSION (DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then
             echo "WARNING: cmdline tools could not be downloaded — continuing without them (nothing in the build uses sdkmanager)."
             echo "  Install them by hand (Android Studio → SDK Manager → SDK Tools → Android SDK Command-line Tools)"
-            echo "  or download https://dl.google.com/android/repository/commandlinetools-${_cmdline_os}-11076708_latest.zip"
+            echo "  or download https://dl.google.com/android/repository/commandlinetools-${_cmdline_os}-${CMDLINE_TOOLS_VERSION}_latest.zip"
             echo "  and extract it to ${SDK_ROOT}/cmdline-tools/latest"
+            echo "  TO UPDATE: if Google moved the download, bump CMDLINE_TOOLS_VERSION in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh."
         else
             echo "Dependency check: cmdline tools installed."
         fi
@@ -768,7 +914,7 @@ check_android_deps() {
     # --- SDK: platform-tools / adb (soft — only needed to install on a device) ---
     if ! _have_file "${SDK_ROOT}/platform-tools/adb" && ! _have_file "${SDK_ROOT}/platform-tools/adb.exe"; then
         echo "Dependency check: platform-tools (adb) missing — downloading..."
-        if ! _sdk_download_and_install "https://dl.google.com/android/repository/platform-tools-latest-${_os}.zip" "${SDK_ROOT}/platform-tools"; then
+        if ! _sdk_download_and_install "https://dl.google.com/android/repository/platform-tools-latest-${_os}.zip" "${SDK_ROOT}/platform-tools" "platform-tools uses the 'latest' URL by design (no version pinned — DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then
             echo "WARNING: platform-tools (adb) could not be downloaded — device install will need adb by hand."
             echo "  Download https://dl.google.com/android/repository/platform-tools-latest-${_os}.zip"
             echo "  and extract it to ${SDK_ROOT}/platform-tools"
@@ -781,19 +927,20 @@ check_android_deps() {
     _bt="$(_newest_build_tools)"
     if [[ -z "$_bt" ]] || ! _build_tools_complete "$_bt"; then
         echo "Dependency check: build-tools (aapt2/zipalign/apksigner/d8) missing — downloading build-tools r34..."
-        if ! _sdk_download_and_install "https://dl.google.com/android/repository/build-tools_r34-${_os}.zip" "${SDK_ROOT}/build-tools/34.0.0"; then
+        if ! _sdk_download_and_install "https://dl.google.com/android/repository/${BUILD_TOOLS_PKG}-${_os}.zip" "${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}" "BUILD_TOOLS_VERSION / BUILD_TOOLS_PKG (DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then
             echo "ERROR: could not download build-tools r34."
-            echo "  Install them by hand (Android Studio → SDK Manager → SDK Tools → Android SDK Build-Tools 34.0.0)"
-            echo "  or download https://dl.google.com/android/repository/build-tools_r34-${_os}.zip"
-            echo "  and extract it to ${SDK_ROOT}/build-tools/34.0.0"
+            echo "  Install them by hand (Android Studio → SDK Manager → SDK Tools → Android SDK Build-Tools ${BUILD_TOOLS_VERSION})"
+            echo "  or download https://dl.google.com/android/repository/${BUILD_TOOLS_PKG}-${_os}.zip"
+            echo "  and extract it to ${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}"
+            echo "  TO UPDATE: if Google moved the download, bump BUILD_TOOLS_VERSION / BUILD_TOOLS_PKG in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh (and ANDROID_BUILD_TOOLS_VERSION in Android/build-dex.sh and Android/package-apk.sh)."
             return 1
         fi
         _bt="$(_newest_build_tools)"
         if [[ -z "$_bt" ]] || ! _build_tools_complete "$_bt"; then
-            echo "ERROR: build-tools r34 downloaded but aapt2/zipalign/apksigner/d8 still do not resolve in ${SDK_ROOT}/build-tools/34.0.0"
+            echo "ERROR: build-tools r34 downloaded but aapt2/zipalign/apksigner/d8 still do not resolve in ${SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}"
             return 1
         fi
-        echo "Dependency check: build-tools 34.0.0 installed."
+        echo "Dependency check: build-tools ${BUILD_TOOLS_VERSION} installed."
     fi
 
     # --- SDK: platform android-XX (hard) — need android.jar for aapt2 link ---
@@ -802,24 +949,25 @@ check_android_deps() {
         [[ -f "$_pt" ]] && break
     done
     if [[ ! -f "${_pt:-}" ]]; then
-        echo "Dependency check: no Android platform (android.jar) installed — downloading platform android-34..."
-        if ! _sdk_download_and_install "https://dl.google.com/android/repository/platform-34-ext12_r01.zip" "${SDK_ROOT}/platforms/android-34"; then
-            echo "ERROR: could not download platform android-34."
+        echo "Dependency check: no Android platform (android.jar) installed — downloading platform android-${PLATFORM_API}..."
+        if ! _sdk_download_and_install "https://dl.google.com/android/repository/${PLATFORM_PKG}.zip" "${SDK_ROOT}/platforms/android-${PLATFORM_API}" "PLATFORM_API / PLATFORM_PKG (DEPENDENCIES section, top of Linux/cmake-build-android.sh)"; then
+            echo "ERROR: could not download platform android-${PLATFORM_API}."
             echo "  Install it by hand (Android Studio → SDK Manager → SDK Platforms → Android 14.0, API 34)"
-            echo "  or download https://dl.google.com/android/repository/platform-34-ext12_r01.zip"
-            echo "  and extract it to ${SDK_ROOT}/platforms/android-34"
+            echo "  or download https://dl.google.com/android/repository/${PLATFORM_PKG}.zip"
+            echo "  and extract it to ${SDK_ROOT}/platforms/android-${PLATFORM_API}"
+            echo "  TO UPDATE: if Google moved the download, bump PLATFORM_API / PLATFORM_PKG in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh (and the android-34 default in Android/build-dex.sh and Android/package-apk.sh)."
             return 1
         fi
-        [[ -f "${SDK_ROOT}/platforms/android-34/android.jar" ]] || {
-            echo "ERROR: platform android-34 downloaded but android.jar is not in ${SDK_ROOT}/platforms/android-34"
+        [[ -f "${SDK_ROOT}/platforms/android-${PLATFORM_API}/android.jar" ]] || {
+            echo "ERROR: platform android-${PLATFORM_API} downloaded but android.jar is not in ${SDK_ROOT}/platforms/android-${PLATFORM_API}"
             return 1
         }
-        echo "Dependency check: platform android-34 installed."
+        echo "Dependency check: platform android-${PLATFORM_API} installed."
     fi
 
     # --- NDK (hard) — resolve, else download r27c, else fail ---
     if ! resolve_ndk; then
-        echo "Dependency check: Android NDK not found — downloading NDK r27c (27.2.12479018, ~664 MB)..."
+        echo "Dependency check: Android NDK not found — downloading NDK ${NDK_PKG} (${NDK_VERSION}, ~664 MB)..."
         if ! _download_ndk || ! resolve_ndk; then
             echo "ERROR: Android NDK not found and the download failed."
             echo ""
@@ -831,11 +979,12 @@ check_android_deps() {
             echo "Install the NDK via Android Studio:"
             echo "  SDK Manager → SDK Tools → NDK (Side by side)"
             echo "Or download it by hand:"
-            echo "  https://dl.google.com/android/repository/android-ndk-r27c-${_os}.zip"
-            echo "  and extract it to ${SDK_ROOT}/ndk/27.2.12479018"
+            echo "  https://dl.google.com/android/repository/${NDK_PKG}-${_os}.zip"
+            echo "  and extract it to ${SDK_ROOT}/ndk/${NDK_VERSION}"
+            echo "  TO UPDATE: if Google moved the download, bump NDK_PKG / NDK_VERSION in the DEPENDENCIES section at the top of Linux/cmake-build-android.sh."
             return 1
         fi
-        echo "Dependency check: NDK r27c installed."
+        echo "Dependency check: NDK ${NDK_PKG} installed."
     fi
     echo "Android NDK : ${NDK_ROOT}"
 

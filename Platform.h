@@ -18,7 +18,12 @@
 #elif defined(__APPLE__)
     #include <TargetConditionals.h>
     #if TARGET_OS_IPHONE
+        // iOS also defines PLATFORM_APPLE (Metal §10 item 1): code testing
+        // PLATFORM_APPLE alone must cover iOS, not just macOS. iOS is the
+        // narrower target, so it is tested first everywhere (see Includes.h
+        // PLATFORM_NAME_W ordering, which depends on this).
         #define PLATFORM_IOS
+        #define PLATFORM_APPLE
     #else
         #define PLATFORM_MACOS
         #define PLATFORM_APPLE
@@ -44,7 +49,7 @@
     #include <chrono>
     #include <thread>
 
-    using HWND      = void*;                // Linux: X11 Window via (HWND)(uintptr_t)window; Android: ANativeWindow*
+    using HWND      = void*;                // Linux: X11 Window via (HWND)(uintptr_t)window; Android: ANativeWindow*; Apple: NSView*/UIView*/CAMetalLayer*
     using HINSTANCE = void*;
     using HMODULE   = void*;
     using HANDLE    = void*;
@@ -59,7 +64,16 @@
     using WORD      = std::uint16_t;
     using BYTE      = std::uint8_t;
     using FLOAT     = float;
-    using BOOL      = int;
+    // Apple: BOOL is defined by the SDK (objc.h: typedef signed char BOOL)
+    // and every Apple TU includes the ObjC headers, so an int alias here
+    // would clash with the SDK type in every Metal TU. Apple therefore
+    // keeps the SDK's BOOL; no Apple-path engine code depends on BOOL
+    // being int (AppleApp.mm uses it only as the ObjC method/block type,
+    // and every other engine BOOL use is Windows-only). Linux and
+    // Android keep the int alias — their behaviour is unchanged.
+    #if !defined(PLATFORM_APPLE)
+        using BOOL  = int;
+    #endif
     using LONG      = std::int32_t;
     using ULONG     = std::uint32_t;
     using SHORT     = std::int16_t;

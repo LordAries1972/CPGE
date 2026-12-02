@@ -27,8 +27,6 @@ static std::mutex g_instanceMutex;
 // Platform-specific global variables for callbacks
 #if defined(PLATFORM_WINDOWS)
     static KeyboardHandler* g_windowsKeyboardInstance = nullptr;
-#elif defined(PLATFORM_MACOS)
-    static KeyboardHandler* g_macosKeyboardInstance = nullptr;
 #endif
 
 //==============================================================================
@@ -73,9 +71,9 @@ KeyboardHandler::KeyboardHandler() :
        m_rootWindow = 0;                                   // No root window initially
        m_savedHotkeysState = false;                        // No saved hotkey state initially
    #elif defined(PLATFORM_MACOS)
-       m_eventTap = nullptr;                               // No event tap initially
-       m_runLoopSource = nullptr;                          // No run loop source initially
-       g_macosKeyboardInstance = this;                     // Set global instance for callback
+       m_macosInitialized = false;                      // macOS not initialized initially
+       // No event tap: the NSEvent local monitor is installed by AppleApp.mm
+       // (Metal port, 2 Dec 2026) and feeds HandleMacOSKeyEvent().
    #elif defined(PLATFORM_ANDROID)
        m_androidInitialized = false;                      // Android not initialized initially
    #elif defined(PLATFORM_IOS)
@@ -99,8 +97,6 @@ KeyboardHandler::~KeyboardHandler() {
    // Clear global instance pointer
    #if defined(PLATFORM_WINDOWS)
        g_windowsKeyboardInstance = nullptr;                // Clear global Windows instance
-   #elif defined(PLATFORM_MACOS)
-       g_macosKeyboardInstance = nullptr;                  // Clear global macOS instance
    #endif
 
    #if defined(_DEBUG_KEYBOARDHANDLER_) && defined(_DEBUG)
@@ -1169,6 +1165,240 @@ KeyCode KeyboardHandler::PlatformKeyToKeyCode(uint32_t platformKey) const {
                 return KeyCode::KEY_UNKNOWN;                            // Unknown or unmapped key
             }
         }
+    #elif defined(PLATFORM_MACOS)
+        // macOS virtual key code mapping (numeric key codes — no
+        // HIToolbox/Carbon header; values are the Apple kVK_* codes).
+        // Layout note: the key codes follow the ANSI keyboard position,
+        // not the character (0x00 is A on ANSI, 0x0C is Q, etc.).
+        switch (platformKey) {
+            // Alphabet keys (ANSI positions)
+            case 0x00: return KeyCode::KEY_A;
+            case 0x01: return KeyCode::KEY_S;
+            case 0x02: return KeyCode::KEY_D;
+            case 0x03: return KeyCode::KEY_F;
+            case 0x04: return KeyCode::KEY_H;
+            case 0x05: return KeyCode::KEY_G;
+            case 0x06: return KeyCode::KEY_Z;
+            case 0x07: return KeyCode::KEY_X;
+            case 0x08: return KeyCode::KEY_C;
+            case 0x09: return KeyCode::KEY_V;
+            case 0x0B: return KeyCode::KEY_B;
+            case 0x0C: return KeyCode::KEY_Q;
+            case 0x0D: return KeyCode::KEY_W;
+            case 0x0E: return KeyCode::KEY_E;
+            case 0x0F: return KeyCode::KEY_R;
+            case 0x10: return KeyCode::KEY_Y;
+            case 0x11: return KeyCode::KEY_T;
+            case 0x1F: return KeyCode::KEY_O;
+            case 0x20: return KeyCode::KEY_U;
+            case 0x22: return KeyCode::KEY_I;
+            case 0x23: return KeyCode::KEY_P;
+            case 0x25: return KeyCode::KEY_L;
+            case 0x26: return KeyCode::KEY_J;
+            case 0x28: return KeyCode::KEY_K;
+            case 0x2D: return KeyCode::KEY_N;
+            case 0x2E: return KeyCode::KEY_M;
+
+            // Number keys (top row, ANSI positions)
+            case 0x12: return KeyCode::KEY_1;
+            case 0x13: return KeyCode::KEY_2;
+            case 0x14: return KeyCode::KEY_3;
+            case 0x15: return KeyCode::KEY_4;
+            case 0x17: return KeyCode::KEY_5;
+            case 0x16: return KeyCode::KEY_6;
+            case 0x1A: return KeyCode::KEY_7;
+            case 0x1C: return KeyCode::KEY_8;
+            case 0x19: return KeyCode::KEY_9;
+            case 0x1D: return KeyCode::KEY_0;
+
+            // Function keys (F1-F15; F16-F19 have no KeyCode — they fall to default)
+            case 0x7A: return KeyCode::KEY_F1;
+            case 0x78: return KeyCode::KEY_F2;
+            case 0x63: return KeyCode::KEY_F3;
+            case 0x76: return KeyCode::KEY_F4;
+            case 0x60: return KeyCode::KEY_F5;
+            case 0x61: return KeyCode::KEY_F6;
+            case 0x62: return KeyCode::KEY_F7;
+            case 0x64: return KeyCode::KEY_F8;
+            case 0x65: return KeyCode::KEY_F9;
+            case 0x6D: return KeyCode::KEY_F10;
+            case 0x67: return KeyCode::KEY_F11;
+            case 0x6F: return KeyCode::KEY_F12;
+            case 0x69: return KeyCode::KEY_F13;
+            case 0x6B: return KeyCode::KEY_F14;
+            case 0x71: return KeyCode::KEY_F15;
+
+            // Modifier keys (Command = the engine's Win/Command key)
+            case 0x38: return KeyCode::KEY_SHIFT_LEFT;              // Left Shift
+            case 0x3C: return KeyCode::KEY_SHIFT_RIGHT;             // Right Shift
+            case 0x3B: return KeyCode::KEY_CTRL_LEFT;               // Left Control
+            case 0x3E: return KeyCode::KEY_CTRL_RIGHT;              // Right Control
+            case 0x3A: return KeyCode::KEY_ALT_LEFT;                // Left Option
+            case 0x3D: return KeyCode::KEY_ALT_RIGHT;               // Right Option
+            case 0x37: return KeyCode::KEY_WIN_LEFT;                // Left Command
+            case 0x36: return KeyCode::KEY_WIN_RIGHT;               // Right Command (0x36 on full keyboards)
+
+            // Navigation arrow keys
+            case 0x7E: return KeyCode::KEY_ARROW_UP;
+            case 0x7D: return KeyCode::KEY_ARROW_DOWN;
+            case 0x7B: return KeyCode::KEY_ARROW_LEFT;
+            case 0x7C: return KeyCode::KEY_ARROW_RIGHT;
+
+            // Navigation cluster keys
+            case 0x73: return KeyCode::KEY_HOME;
+            case 0x77: return KeyCode::KEY_END;
+            case 0x74: return KeyCode::KEY_PAGE_UP;
+            case 0x79: return KeyCode::KEY_PAGE_DOWN;
+
+            // Special control keys
+            case 0x31: return KeyCode::KEY_SPACE;                   // Space bar
+            case 0x24: return KeyCode::KEY_ENTER;                   // Return
+            case 0x33: return KeyCode::KEY_BACKSPACE;               // Delete (backspace)
+            case 0x75: return KeyCode::KEY_DELETE;                  // Forward Delete
+            case 0x30: return KeyCode::KEY_TAB;                     // Tab
+            case 0x72: return KeyCode::KEY_INSERT;                  // Help / Insert
+            case 0x35: return KeyCode::KEY_ESCAPE;                  // Escape
+
+            // Lock state keys
+            case 0x39: return KeyCode::KEY_CAPS_LOCK;               // Caps Lock
+
+            // Numpad keys
+            case 0x52: return KeyCode::KEY_NUMPAD_0;
+            case 0x53: return KeyCode::KEY_NUMPAD_1;
+            case 0x54: return KeyCode::KEY_NUMPAD_2;
+            case 0x55: return KeyCode::KEY_NUMPAD_3;
+            case 0x56: return KeyCode::KEY_NUMPAD_4;
+            case 0x57: return KeyCode::KEY_NUMPAD_5;
+            case 0x58: return KeyCode::KEY_NUMPAD_6;
+            case 0x59: return KeyCode::KEY_NUMPAD_7;
+            case 0x5B: return KeyCode::KEY_NUMPAD_8;
+            case 0x5C: return KeyCode::KEY_NUMPAD_9;
+            case 0x43: return KeyCode::KEY_NUMPAD_MULTIPLY;         // Keypad *
+            case 0x45: return KeyCode::KEY_NUMPAD_ADD;              // Keypad +
+            case 0x4E: return KeyCode::KEY_NUMPAD_SUBTRACT;         // Keypad -
+            case 0x41: return KeyCode::KEY_NUMPAD_DECIMAL;          // Keypad .
+            case 0x4B: return KeyCode::KEY_NUMPAD_DIVIDE;           // Keypad /
+            case 0x4C: return KeyCode::KEY_NUMPAD_ENTER;            // Keypad Enter
+
+            // Punctuation (ANSI positions)
+            case 0x1B: return KeyCode::KEY_MINUS;                   // - / _
+            case 0x18: return KeyCode::KEY_EQUALS;                  // = / +
+            case 0x21: return KeyCode::KEY_BRACKET_LEFT;            // [ / {
+            case 0x1E: return KeyCode::KEY_BRACKET_RIGHT;           // ] / }
+            case 0x2A: return KeyCode::KEY_BACKSLASH;               // \ / |
+            case 0x29: return KeyCode::KEY_SEMICOLON;               // ; / :
+            case 0x27: return KeyCode::KEY_QUOTE;                   // ' / "
+            case 0x32: return KeyCode::KEY_GRAVE;                   // ` / ~
+            case 0x2B: return KeyCode::KEY_COMMA;                   // , / <
+            case 0x2F: return KeyCode::KEY_PERIOD;                  // . / >
+            case 0x2C: return KeyCode::KEY_SLASH;                   // / / ?
+
+            // Default case for unmapped keys
+            default:
+            {
+                debug.logDiagMessage(LogLevel::LOG_WARNING, L"[KeyboardHandler] Unknown macOS key code: 0x%08X", platformKey);
+                return KeyCode::KEY_UNKNOWN;                            // Unknown or unmapped key
+            }
+        }
+
+    #elif defined(PLATFORM_IOS)
+        // iOS USB HID usage IDs (usage page 0x07 — Keyboard/Keypad).
+        // Letters and digits are contiguous ranges in both enums, so they
+        // map arithmetically; everything else is an explicit case.
+        if (platformKey >= 0x04 && platformKey <= 0x1D)
+            return static_cast<KeyCode>(static_cast<uint32_t>(KeyCode::KEY_A) + (platformKey - 0x04));
+        if (platformKey >= 0x1E && platformKey <= 0x27)
+            return static_cast<KeyCode>(static_cast<uint32_t>(KeyCode::KEY_1) + (platformKey - 0x1E));
+        switch (platformKey) {
+            // Function keys (F1-F12; F13+ have no KeyCode)
+            case 0x3A: return KeyCode::KEY_F1;
+            case 0x3B: return KeyCode::KEY_F2;
+            case 0x3C: return KeyCode::KEY_F3;
+            case 0x3D: return KeyCode::KEY_F4;
+            case 0x3E: return KeyCode::KEY_F5;
+            case 0x3F: return KeyCode::KEY_F6;
+            case 0x40: return KeyCode::KEY_F7;
+            case 0x41: return KeyCode::KEY_F8;
+            case 0x42: return KeyCode::KEY_F9;
+            case 0x43: return KeyCode::KEY_F10;
+            case 0x44: return KeyCode::KEY_F11;
+            case 0x45: return KeyCode::KEY_F12;
+
+            // Modifier keys (GUI = the engine's Win/Command key)
+            case 0xE1: return KeyCode::KEY_SHIFT_LEFT;
+            case 0xE5: return KeyCode::KEY_SHIFT_RIGHT;
+            case 0xE0: return KeyCode::KEY_CTRL_LEFT;
+            case 0xE4: return KeyCode::KEY_CTRL_RIGHT;
+            case 0xE2: return KeyCode::KEY_ALT_LEFT;
+            case 0xE6: return KeyCode::KEY_ALT_RIGHT;
+            case 0xE3: return KeyCode::KEY_WIN_LEFT;
+            case 0xE7: return KeyCode::KEY_WIN_RIGHT;
+
+            // Navigation arrow keys
+            case 0x52: return KeyCode::KEY_ARROW_UP;
+            case 0x51: return KeyCode::KEY_ARROW_DOWN;
+            case 0x50: return KeyCode::KEY_ARROW_LEFT;
+            case 0x4F: return KeyCode::KEY_ARROW_RIGHT;
+
+            // Navigation cluster keys
+            case 0x4A: return KeyCode::KEY_HOME;
+            case 0x4D: return KeyCode::KEY_END;
+            case 0x4B: return KeyCode::KEY_PAGE_UP;
+            case 0x4E: return KeyCode::KEY_PAGE_DOWN;
+            case 0x49: return KeyCode::KEY_INSERT;
+
+            // Special control keys
+            case 0x2C: return KeyCode::KEY_SPACE;
+            case 0x28: return KeyCode::KEY_ENTER;
+            case 0x2A: return KeyCode::KEY_BACKSPACE;
+            case 0x2B: return KeyCode::KEY_TAB;
+            case 0x4C: return KeyCode::KEY_DELETE;
+            case 0x29: return KeyCode::KEY_ESCAPE;
+
+            // Lock state keys
+            case 0x39: return KeyCode::KEY_CAPS_LOCK;
+            case 0x53: return KeyCode::KEY_NUM_LOCK;
+            case 0x47: return KeyCode::KEY_SCROLL_LOCK;
+
+            // Numpad keys
+            case 0x59: return KeyCode::KEY_NUMPAD_1;
+            case 0x5A: return KeyCode::KEY_NUMPAD_2;
+            case 0x5B: return KeyCode::KEY_NUMPAD_3;
+            case 0x5C: return KeyCode::KEY_NUMPAD_4;
+            case 0x5D: return KeyCode::KEY_NUMPAD_5;
+            case 0x5E: return KeyCode::KEY_NUMPAD_6;
+            case 0x5F: return KeyCode::KEY_NUMPAD_7;
+            case 0x60: return KeyCode::KEY_NUMPAD_8;
+            case 0x61: return KeyCode::KEY_NUMPAD_9;
+            case 0x62: return KeyCode::KEY_NUMPAD_0;
+            case 0x55: return KeyCode::KEY_NUMPAD_MULTIPLY;
+            case 0x57: return KeyCode::KEY_NUMPAD_ADD;
+            case 0x56: return KeyCode::KEY_NUMPAD_SUBTRACT;
+            case 0x63: return KeyCode::KEY_NUMPAD_DECIMAL;
+            case 0x54: return KeyCode::KEY_NUMPAD_DIVIDE;
+            case 0x58: return KeyCode::KEY_NUMPAD_ENTER;
+
+            // Punctuation (HID usages)
+            case 0x2D: return KeyCode::KEY_MINUS;
+            case 0x2E: return KeyCode::KEY_EQUALS;
+            case 0x2F: return KeyCode::KEY_BRACKET_LEFT;
+            case 0x30: return KeyCode::KEY_BRACKET_RIGHT;
+            case 0x31: return KeyCode::KEY_BACKSLASH;
+            case 0x33: return KeyCode::KEY_SEMICOLON;
+            case 0x34: return KeyCode::KEY_QUOTE;
+            case 0x35: return KeyCode::KEY_GRAVE;
+            case 0x36: return KeyCode::KEY_COMMA;
+            case 0x37: return KeyCode::KEY_PERIOD;
+            case 0x38: return KeyCode::KEY_SLASH;
+
+            // Default case for unmapped keys
+            default:
+            {
+                debug.logDiagMessage(LogLevel::LOG_WARNING, L"[KeyboardHandler] Unknown iOS HID usage: 0x%08X", platformKey);
+                return KeyCode::KEY_UNKNOWN;                            // Unknown or unmapped key
+            }
+        }
+
     #else
         // Unsupported platform fallback
         debug.logDiagMessage(LogLevel::LOG_WARNING, L"[KeyboardHandler] Unsupported platform for key mapping: 0x%08X", platformKey);
@@ -1427,13 +1657,16 @@ void KeyboardHandler::ProcessKeyboardEvents() {
        }
        
    #elif defined(PLATFORM_MACOS)
-       // macOS event processing is handled by the event tap callback
+       // macOS event processing is handled by AppleApp.mm's NSEvent local
+       // monitor, which feeds HandleMacOSKeyEvent() (Metal port, 2 Dec 2026 —
+       // the CGEventTap backend was removed with it).
        // This function serves as a placeholder for additional processing
        
    #elif defined(PLATFORM_ANDROID) || defined(PLATFORM_IOS)
        // Android input arrives through the app-glue input queue
        // (KeyboardHandler::HandleAndroidInputEvent, fed by main.cpp's glue
-       // onInputEvent callback); iOS input would be handled through UIKit.
+       // onInputEvent callback); iOS input arrives through AppleApp.mm's
+       // UIKeyCommand / GCKeyboard handlers (KeyboardHandler::HandleIOSInputEvent).
        // This function serves as a placeholder for mobile-specific processing
 
    #endif
@@ -1546,6 +1779,45 @@ bool KeyboardHandler::HandleAndroidInputEvent(AInputEvent* event)
     return false;
 }
 #endif // PLATFORM_ANDROID
+
+#if defined(PLATFORM_MACOS)
+// macOS: feed one NSEvent key event from AppleApp.mm's local event monitor.
+// The monitor already mapped NSEvent's modifierFlags to the Apple modifier
+// bits (KeyboardHandler.h: kAppleModifier*).  NSEvent auto-repeat delivers
+// repeated down events; HandleKeyDown counts only fresh presses unless
+// enableKeyRepeat is set.  Returns true when the key code mapped.
+bool KeyboardHandler::HandleMacOSKeyEvent(uint32_t macKeyCode, bool isDown, uint32_t modifierFlags)
+{
+    const KeyCode keyCode = PlatformKeyToKeyCode(macKeyCode);
+    if (keyCode == KeyCode::KEY_UNKNOWN)
+        return false;
+
+    if (isDown)
+        HandleKeyDown(keyCode, modifierFlags);
+    else
+        HandleKeyUp(keyCode, modifierFlags);
+    return true;
+}
+#endif // PLATFORM_MACOS
+
+#if defined(PLATFORM_IOS)
+// iOS: feed one key event from AppleApp.mm (UIKeyCommand for hardware
+// keyboards, GCKeyboard for GameController keyboards).  hidUsage is the USB
+// HID usage ID; modifierFlags uses the Apple modifier bits (KeyboardHandler.h:
+// kAppleModifier*).  Returns true when the usage mapped to a KeyCode.
+bool KeyboardHandler::HandleIOSInputEvent(int32_t hidUsage, bool isDown, uint32_t modifierFlags)
+{
+    const KeyCode keyCode = PlatformKeyToKeyCode(static_cast<uint32_t>(hidUsage));
+    if (keyCode == KeyCode::KEY_UNKNOWN)
+        return false;
+
+    if (isDown)
+        HandleKeyDown(keyCode, modifierFlags);
+    else
+        HandleKeyUp(keyCode, modifierFlags);
+    return true;
+}
+#endif // PLATFORM_IOS
 
 //==============================================================================
 // Private Event Processing Methods Implementation
@@ -1803,36 +2075,22 @@ bool KeyboardHandler::InitializePlatformHooks() {
     }
 
 #elif defined(PLATFORM_MACOS)
-    // Initialize macOS event tap
+    // macOS keyboard input comes from the NSEvent local monitor installed
+    // by AppleApp.mm (Metal port, 2 Dec 2026) — no event tap, no Carbon,
+    // no accessibility / Input Monitoring permission.  This arm only marks
+    // the handler ready; the monitor itself is installed by AppleApp.
     try {
-        // Create event tap for keyboard events
-        CGEventMask eventMask = (1 << kCGEventKeyDown) | (1 << kCGEventKeyUp);
-        m_eventTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
-            kCGEventTapOptionDefault, eventMask, MacOSKeyboardCallback, this);
-
-        if (m_eventTap == nullptr) {
-            debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"Failed to create macOS event tap");
-            return false;                               // Failed to create event tap
-        }
-
-        // Create run loop source
-        m_runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, m_eventTap, 0);
-
-        // Add to current run loop
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), m_runLoopSource, kCFRunLoopCommonModes);
-
-        // Enable event tap
-        CGEventTapEnable(m_eventTap, true);
+        m_macosInitialized = true;
 
 #if defined(_DEBUG_KEYBOARDHANDLER_) && defined(_DEBUG)
-        debug.logLevelMessage(LogLevel::LOG_INFO, L"macOS event tap initialized successfully");
+        debug.logLevelMessage(LogLevel::LOG_INFO, L"macOS keyboard handling initialized (NSEvent monitor in AppleApp)");
 #endif
 
-        return true;                                    // Event tap initialized successfully
+        return true;                                    // macOS initialized
     }
     catch (const std::exception& e) {
-        debug.logDiagMessage(LogLevel::LOG_TERMINATION, L"Exception initializing macOS event tap: %S", e.what());
-        return false;                                   // Failed to initialize event tap
+        debug.logDiagMessage(LogLevel::LOG_TERMINATION, L"Exception initializing macOS keyboard handling: %S", e.what());
+        return false;                                   // Failed to initialize macOS
     }
 
 #elif defined(PLATFORM_ANDROID)
@@ -1906,22 +2164,14 @@ void KeyboardHandler::CleanupPlatformHooks() {
     }
 
 #elif defined(PLATFORM_MACOS)
-    // Clean up macOS event tap
-    if (m_runLoopSource != nullptr) {
-        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), m_runLoopSource, kCFRunLoopCommonModes);
-        CFRelease(m_runLoopSource);
-        m_runLoopSource = nullptr;
-    }
-
-    if (m_eventTap != nullptr) {
-        CGEventTapEnable(m_eventTap, false);            // Disable event tap
-        CFRelease(m_eventTap);
-        m_eventTap = nullptr;
+    // The NSEvent local monitor is removed by AppleApp.mm; here only the
+    // ready flag is cleared (Metal port, 2 Dec 2026 — the CGEventTap
+    // backend was removed with it).
+    m_macosInitialized = false;                         // Clear macOS initialization flag
 
 #if defined(_DEBUG_KEYBOARDHANDLER_) && defined(_DEBUG)
-        debug.logLevelMessage(LogLevel::LOG_INFO, L"macOS event tap cleaned up successfully");
+        debug.logLevelMessage(LogLevel::LOG_INFO, L"macOS keyboard handling cleaned up");
 #endif
-    }
 
 #elif defined(PLATFORM_ANDROID)
     // Clean up Android resources
@@ -2212,47 +2462,6 @@ LRESULT CALLBACK KeyboardHandler::WindowsKeyboardProc(int nCode, WPARAM wParam, 
 
     // Call next hook in chain
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
-}
-#endif
-
-#if defined(PLATFORM_MACOS)
-// macOS event tap callback function
-CGEventRef KeyboardHandler::MacOSKeyboardCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void* refcon) {
-    KeyboardHandler* instance = static_cast<KeyboardHandler*>(refcon);
-
-    if (instance != nullptr) {
-        try {
-            // Get key code from event
-            CGKeyCode keyCode = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
-
-            // Convert to our KeyCode (simplified mapping)
-            KeyCode ourKeyCode = instance->PlatformKeyToKeyCode(static_cast<uint32_t>(keyCode));
-
-            if (ourKeyCode != KeyCode::KEY_UNKNOWN) {
-                // Get modifier flags
-                CGEventFlags flags = CGEventGetFlags(event);
-                uint32_t modifierFlags = 0;
-                if (flags & kCGEventFlagMaskCommand) modifierFlags |= 0x01;
-                if (flags & kCGEventFlagMaskShift) modifierFlags |= 0x02;
-                if (flags & kCGEventFlagMaskAlternate) modifierFlags |= 0x04;
-                if (flags & kCGEventFlagMaskControl) modifierFlags |= 0x08;
-
-                // Handle key events
-                if (type == kCGEventKeyDown) {
-                    instance->HandleKeyDown(ourKeyCode, modifierFlags);
-                }
-                else if (type == kCGEventKeyUp) {
-                    instance->HandleKeyUp(ourKeyCode, modifierFlags);
-                }
-            }
-        }
-        catch (const std::exception& e) {
-            // Log exception but continue processing
-        }
-    }
-
-    // Return original event (don't block)
-    return event;
 }
 #endif
 

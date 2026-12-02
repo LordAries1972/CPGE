@@ -65,6 +65,13 @@ bool Configuration::loadConfig() {
         myConfig.aiRecallRecent = j.value("aiRecallRecent", true);
         myConfig.aiAdaptiveStrategies = j.value("aiAdaptiveStrategies", true);
         myConfig.aiRestartCountdown = j.value("aiRestartCountdown", true);
+        // Recording master enable (Game Play tab, METAL_DESIGN.md §8).
+        // The default is the platform-guarded field default above, so it
+        // applies only when the key is absent — a saved choice is never
+        // overwritten.  NOT part of calculateChecksum() (same rule as the
+        // shadow / vector / AI fields): adding it there would fail validation
+        // on every existing config and reset it.
+        myConfig.enableRecording = j.value("enableRecording", myConfig.enableRecording);
         myConfig.showDebugInfo = j.value("showDebugInfo", false);
         myConfig.buildVersion = j["buildVersion"];
         myConfig.buildSubVersion = j["buildSubVersion"];
@@ -208,6 +215,7 @@ bool Configuration::saveConfig() {
         j["aiRecallRecent"] = myConfig.aiRecallRecent;
         j["aiAdaptiveStrategies"] = myConfig.aiAdaptiveStrategies;
         j["aiRestartCountdown"] = myConfig.aiRestartCountdown;
+        j["enableRecording"] = myConfig.enableRecording;
         j["showDebugInfo"] = myConfig.showDebugInfo;
         j["fov"] = myConfig.fov;
         j["maxPitch"] = myConfig.maxPitch;
@@ -354,8 +362,33 @@ int Configuration::ValidateRendererForPlatform(int type)
         return 0;
     #endif
 #else
-    // iOS / macOS — OpenGL only
-    return 0;
+    // Apple (iOS / macOS): 0=OpenGL  1=Metal
+    // Each case only accepts the type if its backend define is present.
+    switch (type)
+    {
+        case 0:
+#if defined(__USE_OPENGL__)
+            return 0;
+#else
+            break;
+#endif
+        case 1:
+#if defined(__USE_METAL__)
+            return 1;
+#else
+            break;
+#endif
+    }
+    // Fall back to whatever renderer was compiled into this binary (Metal
+    // first on Apple — a Metal build defines __USE_METAL__; an OpenGL-only
+    // Apple build falls back to 0).
+    #if defined(__USE_METAL__)
+        return 1;
+    #elif defined(__USE_OPENGL__)
+        return 0;
+    #else
+        return 0;
+    #endif
 #endif
 }
 

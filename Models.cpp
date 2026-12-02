@@ -2522,10 +2522,10 @@ void Model::Render(ID3D11DeviceContext* deviceContext, float deltaTime)
 
 #endif
 }
-#elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
+#elif defined(__USE_OPENGL__) || defined(__USE_VULKAN__) || defined(__USE_METAL__)
 
 // ============================================================================
-// Model::Render (Vulkan / OpenGL)
+// Model::Render (Vulkan / OpenGL / Metal)
 //
 // Draw calls for these renderers are issued inline from the renderer's
 // RenderGamePlay loop (binding VBOs / VkBuffers per-model, then calling
@@ -2543,11 +2543,11 @@ void Model::Render(float deltaTime)
     m_animationTime += deltaTime;
 
     // fxActive is reset each frame by the renderer before calling Render/RenderGamePlay.
-    // Nothing else to do here; all GPU commands are issued by VulkanRenderer::RenderGamePlay
-    // or the equivalent OpenGL render loop.
+    // Nothing else to do here; all GPU commands are issued by VulkanRenderer::RenderGamePlay,
+    // the equivalent OpenGL render loop, or MetalRenderer::DrawModelsMetal.
 }
 
-#endif // __USE_DIRECTX_11__ || __USE_DIRECTX_12__ || __USE_OPENGL__ || __USE_VULKAN__
+#endif // __USE_DIRECTX_11__ || __USE_DIRECTX_12__ || __USE_OPENGL__ || __USE_VULKAN__ || __USE_METAL__
 
 void Model::DebugInfoForModel() const
 {

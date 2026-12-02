@@ -41,6 +41,7 @@
 #include "ShaderManager.h"
 #include "MoviePlayer.h"
 #include "ScreenRecorder.h"
+#include "RecordingGate.h"
 #include "ThreadManager.h"
 
 extern HWND                  hwnd;
@@ -1046,6 +1047,13 @@ void OpenGLRenderer::RenderFrame()
             float deltaTime = std::clamp(weightedSum / totalWeight, 0.001f, 0.1f);
             lastFrameTime   = now;
 
+            // 60 fps recording gate (METAL_DESIGN.md §8): publish this frame's
+            // smoothed delta to the lock-free gate state once per frame.  The
+            // gate maintains the start/stop sustain timers from it; the
+            // CaptureFrame site below consumes a latched stop request.
+            RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
+                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+
             #if defined(_DEBUG)
                 const bool bCollectTiming = (scene.stSceneType == SceneType::SCENE_GAMETITLE) && IsTimingCaptureActive();
                 const auto timingFrameStart = std::chrono::steady_clock::now();
@@ -1387,9 +1395,25 @@ void OpenGLRenderer::RenderFrame()
             // Runs on every platform (the OpenGL CaptureFrame overload is
             // declared for __USE_OPENGL__ on Windows and Linux); it is a
             // no-op while neither recorder is running.
-            if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
-                screenRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
-            if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
+            //
+            // 60 fps recording gate (METAL_DESIGN.md §8): if the render
+            // thread's sustained frame time tripped the stop rule, finalise
+            // the file now instead of capturing another frame — recording
+            // yields, the game never drops a frame for the encoder.  One
+            // StopRecording() per recorder, one-shot log; the menu label
+            // flips back via the main loop's ConsumeStateChanged() poll.
+            if (RecordingGate::ConsumeStopRequest())
+            {
+                if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
+                if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
+            }
+            else
+            {
+                if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+                    screenRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
+                if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
+            }
 
             PresentPlatformFrame();
 

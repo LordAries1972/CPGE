@@ -194,6 +194,25 @@ wrong — Google names it `commandlinetools-win-...`, not
 `commandlinetools-windows-...` — and cmdline tools are now a soft
 dependency, so a failed download warns and the build continues.)
 
+(26 November 2026: the check also finds a JDK 17+ on its own now —
+it scans the standard Windows install spots (`Program Files\Java`,
+`Eclipse Adoptium`, `Microsoft`, `Amazon Corretto`, `Zulu`, Android
+Studio's `jbr`) and `/usr/lib/jvm` on Linux, validates each one has
+a JDK 17+ `javac`, sets `JAVA_HOME` to it and says so. If none is
+found it downloads Temurin 17; if that fails too, the error names
+the exact path to install to and the exact `export JAVA_HOME=...`
+command. On Windows 10/11 the manual way is Settings → System →
+About → Advanced system settings → Environment Variables → New
+System variable `JAVA_HOME` = the JDK folder, then reopen Git Bash.)
+
+(30 November 2026: `posix_path` in the build scripts no longer depends
+on `cygpath` — when it is absent, a Windows drive-letter path is
+converted to POSIX form by hand, so the scan above finds JDKs on Git
+Bash installs without `cygpath`, and the same fix covers a
+Windows-style `JAVA_HOME` in `build-dex.sh`/`package-apk.sh`. The
+Windows scan fixture that failed on 27 November now passes; a real
+Windows run is still the proof on Daniel's machine.)
+
 `classes.dex` is built automatically, and the APK can be installed on a
 device (25 November 2026): the build pipeline (`Linux/cmake-build-android.sh`)
 now builds `classes.dex` (the Java TTS JNI helper, `Android/build-dex.sh`)

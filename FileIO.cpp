@@ -14,6 +14,9 @@
 #include "AndroidApp.h"                 // GetAssetManager (APK assets, Phase D)
 #include <android/asset_manager.h>      // AAssetManager_open / AAsset_read
 #endif
+#if defined(PLATFORM_APPLE)
+#include "AppleApp.h"                    // GetBundleResourcePath (bundle assets, Metal port)
+#endif
 
 // External reference declarations
 extern ThreadManager threadManager;
@@ -1004,6 +1007,57 @@ static bool ReadAndroidAsset(const std::string& filename, std::vector<uint8_t>& 
 }
 #endif // PLATFORM_ANDROID
 
+#if defined(PLATFORM_APPLE)
+// Read a whole file from the app bundle into `out` (mirrors
+// ReadAndroidAsset above, but the bundle IS on the filesystem: NSBundle
+// only resolves the directory, the read itself is a plain ifstream).
+// `filename` is the engine-relative path (e.g. "Assets/Textures/...");
+// AppleApp::GetBundleResourcePath() is Contents/Resources on macOS and the
+// .app directory on iOS, where Metal/CMakeLists.txt stages the Assets/
+// tree.  Same reject-`/`-and-`..` rule as Android, same contract: false
+// when there is no bundle path yet (before AppleApp::Run) or the file is
+// not in the bundle, so the caller falls back to the filesystem read
+// (writable dir: GameConfig.cfg, saves).  One deliberate difference from
+// Android: a 0-byte file in the bundle reads as success with an empty
+// `out` — that matches the plain-filesystem branch below (opened=true,
+// fileSize 0), whereas Android rejects empty assets because an APK asset
+// of length 0 is never a real asset.  (No Debug logging here: Debug
+// depends on FileIO, so logging from this file would recurse — see the
+// file header.)
+static bool ReadAppleBundleAsset(const std::string& filename, std::vector<uint8_t>& out)
+{
+    if (filename.empty() || filename.front() == '/' || filename.find("..") != std::string::npos)
+        return false;
+    const std::filesystem::path bundlePath = AppleApp::GetBundleResourcePath();
+    if (bundlePath.empty())
+        return false;
+    std::ifstream inFile(bundlePath / filename, std::ios::binary);
+    if (!inFile.is_open())
+        return false;
+    inFile.seekg(0, std::ios::end);
+    const std::streampos endPos = inFile.tellg();
+    if (endPos < 0)
+        return false;
+    const size_t fileSize = static_cast<size_t>(endPos);
+    inFile.seekg(0, std::ios::beg);
+    if (fileSize > 0)
+    {
+        out.resize(fileSize);
+        inFile.read(reinterpret_cast<char*>(out.data()), fileSize);
+        if (!inFile)
+        {
+            out.clear();
+            return false;
+        }
+    }
+    else
+    {
+        out.clear();
+    }
+    return true;
+}
+#endif // PLATFORM_APPLE
+
 // Execute stream read file operation with optional PUNPack decompression
 bool FileIO::ExecuteStreamReadFile(std::shared_ptr<FileIOTaskData> taskData) {
     if (!taskData) {
@@ -1017,6 +1071,19 @@ bool FileIO::ExecuteStreamReadFile(std::shared_ptr<FileIOTaskData> taskData) {
         std::vector<uint8_t> fileData;
         size_t fileSize = 0;
         bool opened = false;
+#if defined(PLATFORM_APPLE)
+        // Apple: bundle assets are tried first (see ReadAppleBundleAsset
+        // above).  A separate #if, NOT an #elif of the Android check —
+        // the two arms are independent and must never shadow each other.
+        // When it succeeds, fileData already holds the bytes and the
+        // filesystem read below is skipped; writable-dir files
+        // (GameConfig.cfg, saves) and absolute paths still go through
+        // the filesystem.
+        if (ReadAppleBundleAsset(taskData->primaryFilename, fileData)) {
+            fileSize = fileData.size();
+            opened = true;
+        }
+#endif
 #if defined(PLATFORM_ANDROID)
         // Android: APK assets are not files on disk — try the asset manager
         // first for relative paths (textures, models, audio, movies).  When

@@ -369,7 +369,7 @@ void GUIManager::CreateConfigWindow()
     // -----------------------------------------------------------------------
     const float CFG_SCROLL_W = 18.0f;   // scrollbar width in pixels
     const std::array<float, 5> tabContentH = {
-        10.0f + 1.0f  * 32.0f,   // Tab 0: debug (1)
+        10.0f + 6.0f  * 32.0f,   // Tab 0: debug + AI label + AI recall + AI adapt + restart countdown + recording (6)
         10.0f + 8.0f  * 32.0f,   // Tab 1: 4 vols + music + TTS + TTSvol + mic (8)
         10.0f + 42.0f * 32.0f,   // Tab 2 (42 = 36 + the six Vector rows: quality / auto target fps / detail distance / shadows / particles / effects; the 36 incl. emission toggle + intensity + MSAA samples): fov/renderer/disp/res/hz/aspect/vsync/aa/msaa/msaasmp/mip/shadows/shq/shspot/shpoint/shdist/refl/reflq/reflstr/reflblur/refllive/reflupd/planar/planarq/planarstr/planardist/planarmax/planarupd/bright/contrast/cull/tripbuf/near/far (33)
         10.0f + 6.0f  * 32.0f,   // Tab 3: zoom/move/maxP/minP/joystick/joystick-rot (6)
@@ -762,6 +762,13 @@ void GUIManager::CreateConfigWindow()
         y += ROW;
         addTogSlider("t0_airun", y, L"15 Second Restart Countdown:", config.myConfig.aiRestartCountdown, false, 0,
             [](bool on) { config.myConfig.aiRestartCountdown = on; });
+        y += ROW;
+        // Video recording master enable (METAL_DESIGN.md §8, 2 Dec 2026):
+        // OFF hides the Game Menu recording entry and makes HOME a no-op;
+        // ON arms the menu / HOME toggle under the 60 fps gate.  Writes
+        // config.myConfig live, persisted by the existing Save path.
+        addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
+            [](bool on) { config.myConfig.enableRecording = on; });
 
     }
 

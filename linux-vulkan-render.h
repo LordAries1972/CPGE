@@ -59,20 +59,24 @@
 //   DrawRectangle(...) / DrawCircle(...) / DrawFilledPolygon(...) / DrawFilledPolygonBatch(...) / DrawCurve(...) — void stubs (Phase C)
 //   PushClipRect(...) / PopClipRect() — void stubs
 //   DrawMyText(...) x2 / DrawMyTextCentered(...) / DrawMyTextWithFont(...) / DrawMyTextStyled(...) — void stubs
-//   DrawTexture(...) / Blit2DObject(...) / Blit2DObjectToSize(...) / Blit2DObjectToSizeWithAlpha(...) / Blit2DObjectAtOffset(...) / Blit2DAtlasTile(...) / Blit2DScrollingObjectToSize(...) / Blit2DCenteredZoom(...) — void stubs / fallbacks
-//   Blit2DColoredPixel(int, int, float, const Vector4&) — no-op stub
+//   DrawTexture(...) / Blit2DObject(...) / Blit2DObjectToSize(...) / Blit2DObjectToSizeWithAlpha(...) / Blit2DObjectAtOffset(...) / Blit2DAtlasTile(...) / Blit2DScrollingObjectToSize(...) / Blit2DCenteredZoom(...) — native Vulkan 2D blits (Phase C, 25 Nov 2026): enqueue to a per-frame queue, replayed inside the pass
+//   Blit2DColoredPixel(int, int, float, const Vector4&) — native Vulkan 2D blit (Phase C)
+//   EnsureLinuxBlitBuffers() / DestroyLinuxBlitBuffers() / EnqueueLinuxBlit(...) — blit queue + per-frame dynamic vertex buffers
+//   ReplayQueued2DBlits(VkCommandBuffer, bool) — draws the queued blits inside the main render pass (Phase C)
 //   RenderBackgroundImage() — comment-only stub
 //   InitPlatformDetails() / InitPlatformWindow(...) — osDetails + XCB window/connection
 //   AppendPlatformSurfaceExtension(...) — VK_KHR_XCB_SURFACE_EXTENSION_NAME
 //   ProbePlatformInstanceExtensions(...) / AppendPlatformDeviceExtensions(...) — no-op
 //   GetPlatformVSyncEnabled() — returns true
-//   HidePlatformMouseCursor() / RestorePlatformDisplayMode() / ReleasePlatformOverlayResources() / ReleasePlatformD2DTextures() / ReleasePlatformD2DTexture(int) / ResetPlatformOverlayTargets() — no-op
+//   HidePlatformMouseCursor() / RestorePlatformDisplayMode() / ReleasePlatformD2DTextures() / ReleasePlatformD2DTexture(int) / ResetPlatformOverlayTargets() — no-op
+//   ReleasePlatformOverlayResources() — destroys the Phase C blit vertex buffers
 //   CreatePlatformOverlayTargets(...) — returns true; CreatePlatformBackgroundTarget(...) / CreatePlatformBackgroundOverlay(...) — no-op
 //   CopyPlatformOverlayToStaging() / CopyPlatformBgOverlayToStaging() — no-op (staging buffer already holds CPU RGBA)
 //   LoadTextureFromFilePlatform(...) — stb_image decode + upload
 //   HasPlatformOverlayTarget() — returns true; BeginPlatformOverlayDraw() — no-op
-//   RenderPlatformOverlay(...) — fxManager.Render2D() + guiManager.Render()
-//   UploadPlatformOverlays(...) / CompositePlatformBackgroundOverlay(...) — no-op
-//   RenderIntroMovie() — staging-buffer movie frame copy
+//   RenderPlatformOverlay(...) — intro movie + GameTitle zoom/strobe + fxManager.Render2D() + guiManager.Render() (Phase C)
+//   UploadPlatformOverlays(...) — UploadOverlayToVulkan + UploadBgOverlayToVulkan (Phase C; was a no-op, so staged movie frames never reached the GPU)
+//   CompositePlatformBackgroundOverlay(...) — no-op
+//   RenderIntroMovie() — UpdateFrame() pump + scaled staging-buffer movie frame copy (Phase C, 25 Nov 2026)
 
 #endif // __USE_VULKAN__

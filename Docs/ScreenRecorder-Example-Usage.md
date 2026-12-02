@@ -513,3 +513,88 @@ recording lands where the app can read it back without storage permissions.
 * The encoder input buffers are assumed tightly packed (stride == width);
   if a device's encoder reports a different stride the frame will be
   mis-aligned (capacity-checked, so it cannot overrun).
+
+## Recording policy — config option, menu toggle, 60 fps gate (2 December 2026)
+
+Recording is a config option on **all** platforms, gated on 60 fps — the
+gate stops recording when the frame budget is missed, and the game never
+drops a frame for the encoder. This replaces the earlier direction (record
+only outside playback); playback state is no longer a refusal condition
+anywhere — frame rate is the only gate.
+
+**Corrections to the old record:** Android does NOT disable recording
+during playback at this HEAD (`SetCaptureEnabled` has zero callers, no
+playback guard anywhere), and **no top-right recording toggle existed on
+any platform** — the menu entry below is NEW shared UI, not an Android
+feature being copied.
+
+- **Config option:** `enableRecording` (`bool`, `MyConfig`,
+  `Configuration.h`). Master enable: when OFF, neither recorder can start
+  and the menu entry is hidden; when ON, the menu/HOME toggle can start
+  `screenRecorder` and `gameplayRecorder` is armed for high-score capture
+  once its start point is wired (that wiring lives in Daniel's unmerged
+  vector code — out of scope for the CPGE base). Defaults, platform-guarded
+  in one place: OFF (`false`) on Android, macOS and iOS; ON (`true`) on
+  Windows and Linux (preserves current behaviour — HOME recording works
+  today). Load with `j.value("enableRecording", <platform default>)` (the
+  default applies only when the key is absent — a saved choice is never
+  overwritten); one save line `j["enableRecording"] =
+  myConfig.enableRecording;`; **NOT in `calculateChecksum()`** (adding a
+  field there would fail validation on every existing config and reset it).
+  `GameConfig.cfg` is never edited by hand — the key appears only after a
+  save.
+- **Game Play tab:** `GUIConfigWindow.cpp` Tab 0, new row after the AI rows
+  — `addTogSlider("t0_rec", y, L"Enable Recording:",
+  config.myConfig.enableRecording, ...)` — writes `myConfig` live,
+  persisted by the existing Save path. The stale `tabContentH[0]` count
+  (said 1 row, tab held 5) was fixed to 6 rows (`10 + 6*32`) in the same
+  change.
+- **Top-right menu toggle:** new button in `CreateGameMenuWindow`
+  (`GUIWindows.cpp`), in the empty slot at y+145 (between GAME PLAY y+100
+  and HIGH SCORES y+190), same button pattern as its neighbours. Dynamic
+  label, computed at menu build and refreshed on state change: config OFF
+  → button hidden; config ON, idle, gate clear → `START RECORDING`;
+  recording → `STOP RECORDING`; config ON, idle, gate blocking →
+  `RECORDING OFF — BELOW 60 FPS` (greyed/disabled, reason in the label).
+  The handler sets `bRecordingToggleRequested` (`main.cpp`) and the main
+  loop performs the start/stop — heavy encoder initialisation stays out of
+  the input handler, the same reason the HOME-key comment gives. HOME keeps
+  working as today; menu and HOME are two entry points to the same toggle.
+- **The 60 fps gate** (`RecordingGate.h`, header-only, no locks, no
+  allocation): the render thread publishes the smoothed frame time once
+  per frame (`RecordingGate::Update`, called from every render-frame file
+  including the new `METAL_RenderFrame.cpp`); budget = `1 /
+  vectorTargetFps` (default 60 → 16.67 ms). Start rule: recording may
+  start only if the smoothed frame time WITHOUT recording has been ≤
+  budget × 0.85 (≈ 14.2 ms at 60 fps) sustained for 1.0 s (the 15% is the
+  recording reserve — readback + conversion + encode headroom). Stop rule:
+  while recording, if the smoothed frame time exceeds budget × 1.04
+  sustained for 0.3 s — the same 1.04 / 0.3 s thresholds `AdaptiveQuality`
+  uses — the gate latches a stop request; the `CaptureFrame` call site
+  consumes it (`ConsumeStopRequest()`), stops the recorder (file finalised
+  normally, a valid .mp4, never partial/corrupt), logs once, and the menu
+  label flips back to `START RECORDING`. Start refusal: one-shot warning,
+  `IsRecording()` stays `false`, no file created. Recording during movie
+  playback or gameplay-playback replay is ALLOWED under the same gate — if
+  movie + recording together exceed the budget, the gate stops the
+  recording; the movie keeps its frames. Both recorders are gated at the
+  same call sites (DX11, DX12, OpenGL, Vulkan render-frame files; Metal
+  from birth). The 15% reserve and the 1.0 s / 0.3 s timings are starting
+  values — confirm, or tune after device measurement.
+- **Apple:** the config option, Game Play row, menu toggle and fps gate
+  all exist on Apple; recording itself is unavailable there until a
+  backend lands (FFmpeg-via-Homebrew on macOS, or AVFoundation /
+  VideoToolbox — a separate design and Daniel's call). `StartRecording`
+  returns `false` on Apple until then. The gate is backend-independent by
+  design, so it is already in place when a backend arrives. No
+  `apple-screenrecorder.*` is created.
+
+**Verification (2 December 2026, static — VM):** config field + load +
+save present, not checksummed; menu labels present with dynamic naming;
+HOME-toggle start gate (`CanStartRecording`) present; runtime gate at
+every `CaptureFrame` call site (DX11, DX12, OpenGL, Vulkan — both
+recorders; Metal has `Update` + `ConsumeStopRequest` but no `CaptureFrame`
+overload yet, with an explicit comment); no `apple-screenrecorder.*`; no
+`AVFoundation`/`VideoToolbox` in recorder files. P1–P4 (starts at 60 fps,
+refuses below it, auto-stops on drop, allowed during playback under the
+gate) need real fps on Daniel's Mac/device — not verifiable on the VM.

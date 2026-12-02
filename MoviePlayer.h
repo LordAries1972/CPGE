@@ -271,6 +271,13 @@ private:
     // movie is open.
     void* m_mediacodec = nullptr;
 
+    // Apple AVFoundation decoder state (Metal port, 2 Dec 2026). Opaque
+    // void* so the AVFoundation headers stay out of this header — the real
+    // struct (MovieAVFoundation) lives in apple-movieplayer.mm and is only
+    // allocated when HAS_AVFOUNDATION is true (Apple). nullptr when no
+    // movie is open.
+    void* m_avfoundation = nullptr;
+
     // FFmpeg backend helpers (MoviePlayer.cpp, Linux/Android only). The
     // FFmpeg state is passed as the opaque void* m_ffmpeg, and decoded
     // frames as void* too, because the real MovieFFmpeg / AVFrame types
@@ -298,6 +305,27 @@ private:
     void PresentVideoFrameMediaCodecLocked(void* mc, const uint8_t* buf, size_t bufSize, double ptsAbsSeconds);
     void DrainAudioBacklogMediaCodecLocked(void* mc);
     void ResampleAndQueueAudioMediaCodecLocked(void* mc, const uint8_t* pcm, size_t byteCount);
+#endif
+
+#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)
+    // Apple AVFoundation backend helpers (apple-movieplayer.mm, Metal
+    // port 2 Dec 2026). The AVFoundation state is the opaque void*
+    // m_avfoundation; samples are passed as void* so this header stays
+    // free of AVFoundation types (same shape as the FFmpeg helper's
+    // void* frame). Caller must hold m_mutex (UpdateFrameAVFoundationLocked
+    // takes the try-lock itself, like UpdateFrame).
+    void CloseAVFoundationLocked();
+    bool OpenMovieAVFoundationLocked(const std::wstring& filePath);
+    bool PlayAVFoundationLocked();
+    bool PauseAVFoundationLocked();
+    bool StopAVFoundationLocked();
+    bool ResetAVFoundationLocked();
+    bool SeekToAVFoundationLocked(double timeInSeconds);
+    bool UpdateFrameAVFoundationLocked();
+    bool DecodeUntilAVFoundationLocked(double mediaTimeRel);
+    void PresentVideoFrameAVFoundationLocked(void* mc, void* sample, double ptsAbsSeconds);
+    void DrainAudioBacklogAVFoundationLocked(void* mc);
+    void QueueAudioAVFoundationLocked(void* mc, const uint8_t* pcm, size_t byteCount);
 #endif
 
     static constexpr const char* MOVIE_MUTEX_LOCK = "movie_mutex";

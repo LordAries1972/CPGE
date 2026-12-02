@@ -395,3 +395,59 @@ in `classes.dex` (built by `scope/apk/build-dex.sh`, packaged by
 `hasCode="false"`). Verification: both Android builds link clean
 (`android-opengl-build-10.log`, `android-vulkan-build-10.log`, exit 0);
 no device exists to hear it, so the speech itself is still untested.
+
+## Apple AVSpeechSynthesizer backend + guard-order fix (2 December 2026)
+
+Apple TTS is a real backend, not a stub (TTS rule, 23 November 2026: use
+TTS where the platform supports it, disable it completely where it does
+not — Apple supports it).
+
+**Guard-order fix (load-bearing for Linux — read before touching the
+chain):** `TTSManager.cpp` has three separate `Initialize()`/method-set
+implementations selected by a top-level `#if/#elif/#else`: Windows SAPI,
+Android JNI, and Linux eSpeak-ng in the bare `#else`. Apple used to fall
+into the `#else` arm — it compiled the eSpeak path with `HAS_ESPEAK == 0`
+and silently reported TTS unavailable. The Apple backend is inserted as
+`#elif defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)` **immediately
+before** the bare `#else` (`TTSManager.cpp:1970`) — nowhere else. The
+`#else` arm after it (line 2510) is still the Linux eSpeak-ng backend,
+untouched. Do **not** restructure the chain into `#elif LINUX / #else`.
+`main.cpp` gates all TTS *use* on `PLATFORM_WINDOWS || PLATFORM_LINUX ||
+PLATFORM_APPLE`, so the Apple backend is actually called. Opaque state
+`void* m_apple` lives in `TTSManager.h` inside the `#else` arm,
+inner-guarded for Apple only; `OnAppleUtteranceDone` is the callback entry
+point, same role as Android's `OnAndroidUtteranceDone`.
+
+**Implementation:** the synthesizer lives in `apple-tts.mm`
+(`AVSpeechSynthesizer`, `AVFoundation`) behind a plain-C API declared in
+`TTSManager.cpp` (not in a shared header, so no Objective-C leaks into
+the C++ files):
+
+```cpp
+void* AppleTTS_Create(void* context, AppleTTSUtteranceDoneCallback doneCallback);
+void  AppleTTS_Destroy(void* handle);
+bool  AppleTTS_Speak(void* handle, const char* utf8Text, const char* utteranceId, ...);
+bool  AppleTTS_Stop(void* handle);
+bool  AppleTTS_Pause(void* handle);
+bool  AppleTTS_Continue(void* handle);
+bool  AppleTTS_IsSpeaking(void* handle);
+bool  AppleTTS_SetLanguage(void* handle, const char* languageTag);
+```
+
+macOS and iOS share the API, differing only in voice selection / audio
+session (`AVAudioSession` on iOS). Speech is async: `Play()` speaks then
+waits on a condition until the utterance callback arrives (or `Stop()` is
+called); `PlayAsync()` returns immediately and the callback clears the
+speaking state. Each utterance gets a unique ID (`cpge-tts-<n>`) so a late
+callback for a flushed utterance cannot clear the state of the utterance
+that replaced it (same guard as the Android backend). Engine -10..+10
+rate/pitch map onto `AVSpeechUtterance` scales (rate 0.0..1.0, default
+0.5; pitchMultiplier 0.5..2.0, default 1.0).
+
+**Verification (2 December 2026):** chain order verified by inspection
+(WINDOWS / ANDROID / APPLE / `#else` Linux eSpeak intact); Linux
+OpenGL + Vulkan debug rebuilds pass with 0 errors, 0 warnings after the
+insert (this VM, g++ 13.3.0), and the Android Vulkan debug rebuild passes
+with 0 errors, 0 warnings (NDK r27c) — the eSpeak path is untouched. The
+speech itself is untested: no Mac/iOS device exists here, so whether
+`AVSpeechSynthesizer` speaks on Apple is still outstanding (Daniel's Mac).

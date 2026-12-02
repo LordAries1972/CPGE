@@ -11,11 +11,15 @@
 #include "SceneManager.h"
 #include "GamePlayer.h"
 #include "Configuration.h"
+#include "ScreenRecorder.h"
+#include "RecordingGate.h"
 
 extern Vector2 myMouseCoords;
 extern SoundManager soundManager;
 extern GamePlayer gamePlayer;
 extern PlayerInfo playerInfo[MAX_PLAYERS]; // Player Info Array
+extern ScreenRecorder screenRecorder;      // Manual session recorder (main.cpp); gameplayRecorder via ScreenRecorder.h
+extern std::atomic<bool> bRecordingToggleRequested; // Set by HOME key / menu; consumed by the main loop (main.cpp)
 
 extern void StopMusicPlayback();
 extern WindowMetrics winMetrics;
@@ -207,6 +211,38 @@ void GUIManager::CreateAlertWindow(const std::wstring& message) {
     alertWindow->isVisible = true;
 }
 
+// Recording menu entry state (METAL_DESIGN.md §8, 2 Dec 2026) — the label is a
+// function of live state, never a fixed string.  Used at menu build and by
+// GUIManager::RefreshGameMenuRecordingButton() whenever recording state changes.
+//   recording                -> STOP RECORDING
+//   idle, 60 fps gate clear  -> START RECORDING
+//   idle, gate blocking      -> RECORDING OFF — BELOW 60 FPS (greyed/disabled;
+//                              the reason is in the label, never a silent no-op)
+// Source of truth: config.myConfig.enableRecording is the persisted master
+// enable (button is not created at all when OFF); IsRecording() is the runtime
+// truth; RecordingGate::CanStartRecording() is the live gate state.  A gate trip
+// changes runtime state only and never writes the config.
+// NOTE: the em-dash is written as \u2014 so the literal is identical on every
+// compiler regardless of the source file's encoding (MSVC without /utf-8).
+static void RecordingButtonState(std::wstring& label, bool& disabled)
+{
+    if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+    {
+        label    = L"STOP RECORDING";
+        disabled = false;
+    }
+    else if (RecordingGate::CanStartRecording())
+    {
+        label    = L"START RECORDING";
+        disabled = false;
+    }
+    else
+    {
+        label    = L"RECORDING OFF \u2014 BELOW 60 FPS";
+        disabled = true;
+    }
+}
+
 void GUIManager::CreateGameMenuWindow(const std::wstring& message) {
     // Use debug output to log function entry
     debug.logDebugMessage(LogLevel::LOG_INFO, L"CreateGameMenuWindow - Creating game menu window with message: %s", message.c_str());
@@ -383,6 +419,83 @@ void GUIManager::CreateGameMenuWindow(const std::wstring& message) {
 
     // Add the gameplay button control to the window
     gameMenuWindow->AddControl(gameplayButton);
+
+    // Add Recording Button control (METAL_DESIGN.md §8, 2 Dec 2026) — new shared
+    // menu entry in the empty slot at y+145, between GAME PLAY (y+100) and
+    // HIGH SCORES (y+190).  Same button pattern as its neighbours
+    // (GAMEMENU_BUTTON_WIDTH, 30 px, same textures, same per-renderer
+    // font-size branches).  Created only when the recording master enable is
+    // ON (config OFF -> the entry is hidden, not shown disabled).
+    // The label is computed from live state at build time (see
+    // RecordingButtonState above) and refreshed by
+    // RefreshGameMenuRecordingButton() whenever recording state changes.
+    // The handler does what HOME does: it only sets bRecordingToggleRequested
+    // and the main loop performs the start/stop — heavy encoder
+    // initialisation stays out of the input handler.
+    if (config.myConfig.enableRecording)
+    {
+        GUIControl recButton;
+        recButton.type = GUIControlType::Button;
+        recButton.id = "gameMenuRecToggle";   // looked up by RefreshGameMenuRecordingButton()
+        recButton.position = Vector2(gameMenuWindow->position.x + 25, gameMenuWindow->position.y + 145);
+        recButton.size = Vector2(GAMEMENU_BUTTON_WIDTH, 30);                                                   // Same size as other buttons
+        recButton.bgColor = MyColor(0, 0, 0, 255);                                                             // Black background
+        recButton.txtColor = MyColor(255, 255, 0, 255);                                                        // Yellow text color
+        recButton.useShadowedText = true;                                                                      // Enable text shadowing
+        recButton.bgTextureId = int(BlitObj2DIndexType::IMG_BUTTON2UP);                                        // Button up texture
+        recButton.bgTextureHoverId = int(BlitObj2DIndexType::IMG_BUTTON2DOWN);                                 // Button hover texture
+        {
+            std::wstring recLabel;
+            bool recDisabled = false;
+            RecordingButtonState(recLabel, recDisabled);
+            recButton.label = recLabel;
+            recButton.isDisabled = recDisabled;   // Button honours isDisabled (greyed + ignores clicks) — see GUIManager.cpp
+        }
+    #if defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
+        recButton.lblFontSize = 13.0f;
+        recButton.bold = true;
+    #elif defined(__USE_DIRECTX_12__)
+        recButton.lblFontSize = 16.0f;
+        recButton.bold = true;
+    #else
+        recButton.lblFontSize = 16.0f;
+    #endif
+        recButton.isVisible = true;                                                                            // Make button visible
+
+        // Fixed onMouseOver handler using weak reference
+        recButton.onMouseOver = [weakGameMenuWindow]()
+        {
+            // Use weak_ptr to avoid circular references and check validity
+            if (auto window = weakGameMenuWindow.lock()) {
+                if (!window->bWindowDestroy) {
+
+                    // Create outline effect for button hover (commented out FX manager call as per original code)
+                    // Vector2 pos = recButton.position;
+                    // Vector2 size = recButton.size;
+                    // XMFLOAT4 yellow(1.0f, 1.0f, 0.0f, 0.7f);
+                    // fxManager.CreateOutlineFX(yellow, pos, size, 1, true, 7, 5);
+                }
+            }
+        }; // End of mouse over handler
+
+        // Request the recording toggle on mouse button release (standard click-complete convention).
+        // The main loop validates config + 60 fps gate before starting; a stop always goes through.
+        recButton.onMouseBtnUp = []()
+        {
+            try {
+                debug.logDebugMessage(LogLevel::LOG_INFO, L"CreateGameMenuWindow - Recording button released, requesting toggle");
+                soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
+                bRecordingToggleRequested.store(true);
+            }
+            catch (const std::exception& e) {
+                debug.logDebugMessage(LogLevel::LOG_ERROR, L"CreateGameMenuWindow - Exception in recording button handler: %s",
+                    std::wstring(e.what(), e.what() + strlen(e.what())).c_str());
+            }
+        }; // End of mouse button up handler
+
+        // Add the recording button control to the window
+        gameMenuWindow->AddControl(recButton);
+    }
 
     // Add Hi-Scores Table Button control with fixed lambda handlers
     GUIControl hiscoresButton;
@@ -638,6 +751,31 @@ void GUIManager::CreateGameMenuWindow(const std::wstring& message) {
     // Log successful completion of game menu window creation
     debug.logDebugMessage(LogLevel::LOG_INFO, L"CreateGameMenuWindow - Game menu window created successfully with %d controls",
         static_cast<int>(gameMenuWindow->controls.size()));
+}
+
+void GUIManager::RefreshGameMenuRecordingButton()
+{
+    // Recompute the Game Menu recording entry's label / disabled state from
+    // live state (METAL_DESIGN.md §8).  Called from the main loop after a
+    // HOME / menu toggle is consumed and after a 60 fps gate stop on the
+    // render thread — always on the main thread, the same thread that owns
+    // all other GUI mutation (button handlers, HandleAllInput), never on
+    // the render thread.  No-op when the menu is not open, or when recording
+    // is disabled in config (the button was never created).
+    std::shared_ptr<GUIWindow> gameMenuWindow = GetWindow(GameMenu_WindowName);
+    if (!gameMenuWindow) return;
+    for (auto& c : gameMenuWindow->controls)
+    {
+        if (c.id == "gameMenuRecToggle")
+        {
+            std::wstring label;
+            bool disabled = false;
+            RecordingButtonState(label, disabled);
+            c.label      = label;
+            c.isDisabled = disabled;
+            break;
+        }
+    }
 }
 
 //-------------------------------------------------------------------------------------------------

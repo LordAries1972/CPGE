@@ -33,8 +33,13 @@
            case 1: renderer = std::make_shared<DX12Renderer>();   break;  // Windows
            case 2: renderer = std::make_shared<OpenGLRenderer>(); break;  // Windows
            case 3: renderer = std::make_shared<VulkanRenderer>(); break;  // Windows
-           case 4: renderer = std::make_shared<MetalRenderer>();  break;  // iOS/macOS
+           case 1: renderer = std::make_shared<MetalRenderer>();  break;  // iOS/macOS
        }
+
+   // NOTE (2 Dec 2026): the Metal case is 1, not 4 — the runtime table
+   // above (iOS/macOS 1=Metal), Configuration::ValidateRendererForPlatform()
+   // (returns 1 for Metal on Apple) and RendererFactory.cpp (case 1, gated
+   // by IsMetalSupported()) all agree on 1; the diagram previously said 4.
 
    -------------------------------------------------------------------------------
    CLASS RELATIONSHIP DIAGRAM:
@@ -663,7 +668,7 @@ public:
     // Linux/Android until the native Vulkan 2D blits land (Phase C); the base
     // still declares them pure virtual for every renderer so shared callers
     // (FXManager) compile unchanged on all platforms.
-    #if defined(_WIN64) || defined(_WIN32) || defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
+    #if defined(_WIN64) || defined(_WIN32) || defined(__USE_OPENGL__) || defined(__USE_VULKAN__) || defined(__USE_METAL__)
         virtual void Blit2DWrappedObjectAtOffset(BlitObj2DIndexType iIndex, int iBlitX, int iBlitY, int iXOffset, int iYOffset, int iTileSizeX, int iTileSizeY) = 0;
         // Blit a 2D image with a centered zoom crop: crops (zoomFactor*100)% in from each edge and scales the result to fill destW x destH.
         // zoomFactor 0.0 = full image; 0.75 = maximum zoom (centre 25% of image area stretched to full dest size).
@@ -683,7 +688,7 @@ public:
     #endif
     #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__) || (defined(__USE_VULKAN__) && defined(PLATFORM_WINDOWS))
         virtual void Blit2DColoredPixel(int x, int y, float pixelSize, XMFLOAT4 color) = 0;
-    #elif defined(__USE_OPENGL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
+    #elif defined(__USE_OPENGL__) || defined(__USE_METAL__) || (defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS))
         virtual void Blit2DColoredPixel(int x, int y, float pixelSize, const Vector4& color) = 0;
     #endif
 

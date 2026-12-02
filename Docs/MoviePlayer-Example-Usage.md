@@ -211,3 +211,68 @@ smooth-pattern downscale scores mean 0.504, max 4).
 * The `MaxOutputFrames` resampler contract: the caller must size its
   buffer to `ceil(inFrames / ratio) + 2`; if the buffer fills first, the
   tail of that chunk is dropped (a caller sizing bug, never a crash).
+
+## Apple AVFoundation backend (2 December 2026)
+
+Movie playback on Apple uses `AVFoundation`, in `apple-movieplayer.mm`
+(2 December 2026) — the Apple equivalent of `android-movieplayer.cpp`,
+mirroring it wherever the two overlap: same wall-clock master, same
+resume anchor, same one-frame pending model, same miniaudio ring, so the
+engine sees one behaviour on every platform. Only the decoder differs.
+
+**How it works:** `OpenMovieAVFoundationLocked()` builds an
+`AVAssetReader` over the file (filesystem path first, then the app bundle)
+with a 32BGRA video output and a 16-bit 44.1 kHz stereo PCM audio output.
+`AVAssetReader` decodes on demand: `UpdateFrameAVFoundationLocked()`
+pulls samples only until the media time (resume anchor + wall-clock
+elapsed, like the Android backend), holds one video frame decoded ahead
+of its PTS as the pending frame, and drains audio into the shared
+`Miniaudio::Stream` ring. The helpers are declared in `MoviePlayer.h`
+under `#if defined(PLATFORM_IOS) || defined(PLATFORM_MACOS)` (opaque
+`void* m_avfoundation` state, same shape as the FFmpeg `void*` frame —
+no AVFoundation types in the header) and dispatched from
+`MoviePlayer.cpp` when `HAS_AVFOUNDATION` is 1.
+
+**Pixel format — read before touching the present path:** the reader
+delivers 32BGRA; the Metal overlay texture is RGBA8Unorm and
+`MetalRenderer::RenderIntroMovie` copies the shared frame as-is, so
+`PresentVideoFrameAVFoundationLocked` swizzles BGRA → RGBA while copying
+into `m_cpuFrameBuffer`. The Apple backend is therefore the only backend
+that delivers true RGBA through `GetCurrentFrameRGBA()` (FFmpeg and
+MediaCodec deliver BGRA into the same buffer on their platforms). The
+swizzle costs one pass over the frame, once per presented frame.
+
+**Seeking:** `AVAssetReader` cannot seek. `SeekTo()` and `Stop()`
+recreate the reader with a `timeRange` starting at the target — the
+documented AVFoundation pattern; the reader is cheap to rebuild (no
+re-parse of the whole file — the asset stays open).
+
+**Audio:** the audio output settings request Linear PCM 16-bit 44.1 kHz
+stereo, so AVFoundation does the resample + downmix and the samples
+arriving here are already in the ring's format — no manual resampler
+(unlike the Android backend, whose decoder output needs resampling).
+When the engine disables movie audio (`m_enableAudio`) or the file has no
+audio track, no audio output is added and playback is video-only.
+
+**Memory management:** compiled WITHOUT ARC (`Metal/CMakeLists.txt` sets
+no `-fobjc-arc`), so every alloc/init/new/copy is balanced with an
+explicit release, `CMSampleBufferRef`s are CFRetained/CFReleased, and
+every entry point wraps its body in an `@autoreleasepool` (the engine
+thread has no pool of its own). `AVAssetReader` is NOT thread-safe across
+calls, so all reader access happens under `MoviePlayer::m_mutex`, exactly
+like the other backends (`UpdateFrame` takes the try-lock itself).
+
+**Guard notes:** the Apple arm in `MoviePlayer::Reset()` is macOS-only
+(`#elif defined(PLATFORM_MACOS)` — pre-existing scaffolding, not added by
+this change): iOS falls to the `#else` "Unsupported platform" arm there.
+The AVFoundation APIs used here (`AVAssetReader`,
+`AVAssetReaderTrackOutput` and the keys) predate the macOS 12 / iOS 15
+deployment floor by years. Do NOT add MTL4-only or macOS 26-only APIs to
+this file.
+
+**Verification (2 December 2026):** not yet verified on a Mac — no
+macOS/iOS build has compiled, so no movie has played on Apple. Linux
+OpenGL + Vulkan debug rebuilds pass with 0 errors, 0 warnings after the
+shared-file touches (this VM, g++ 13.3.0); Android Vulkan debug rebuild
+passes with 0 errors, 0 warnings (NDK r27c). First Apple playback needs
+Daniel's Mac.

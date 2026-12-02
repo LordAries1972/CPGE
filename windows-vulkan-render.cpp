@@ -1417,6 +1417,14 @@ void VulkanRenderer::UploadPlatformOverlays(VkCommandBuffer cmd)
     UploadBgOverlayToVulkan(cmd);
 }
 
+// Phase C native Vulkan 2D blits: Windows draws its blits through D2D into
+// the overlay targets, so there is no queued Vulkan blit to replay here.
+// (The Linux body in linux-vulkan-render.cpp draws the queued quads.)
+void VulkanRenderer::ReplayQueued2DBlits(VkCommandBuffer cmd, bool background)
+{
+    (void)cmd; (void)background;
+}
+
 void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
 {
     if (m_d2dRenderTarget) {

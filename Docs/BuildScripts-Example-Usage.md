@@ -182,3 +182,128 @@ when it exits.
   unverified — no device in this VM.
 - `bash -n` clean on `reset.sh`, `cmake-build.sh` and
   `cmake-build-android.sh`. Full record: `scope/RESET_VERIFICATION.md`.
+
+## Metal build scripts — macOS and iOS (2 December 2026)
+
+All scripts for macOS and all related platforms live in `Metal/`, per
+Daniel's instruction (2 December 2026). The full step-by-step guide is
+`Docs/building-macos-system.md` — this section is the summary for the
+build-scripts doc.
+
+- `Metal/cmake-build-macos.sh` — macOS build (Metal only).
+  `Metal/cmake-build-macos.sh [debug|release] [-clean] [-warnings]
+  [-install] [-no-install]`. Steps: (0) `check_metal_deps` before CMake,
+  debug and release alike; (1) configure with `Metal/CMakeLists.txt`
+  (`-DRENDERER:STRING=METAL`, `CMAKE_OSX_SYSROOT=macosx`,
+  `CMAKE_OSX_DEPLOYMENT_TARGET=12.0`); (2) `cmake --build … --parallel`;
+  (3) install to the repo root, so the `.app` sits where `Assets/` lives;
+  (4) clean-release-only reset (`bash Linux/reset.sh`, fails the build if
+  it fails); (5) install/run on success, like the Android
+  install-to-device offer — an interactive build offers to install the
+  `.app` (copy to `/Applications`) or run it in place; `-install`
+  installs without prompting, `-no-install` skips; non-interactive runs
+  skip with a note; declining or a failed install never fails the build.
+- `Metal/cmake-build-ios.sh` — iOS build.
+  `Metal/cmake-build-ios.sh <device|simulator> [debug|release] [-clean]
+  [-warnings] [-install] [-no-install]`. Same shape, with
+  `CMAKE_OSX_SYSROOT=iphoneos` (device) or `iphonesimulator` (simulator),
+  `CMAKE_SYSTEM_NAME=iOS` (via `Metal/toolchain-apple.cmake`), bundle
+  identifier, `Info.plist`, `DEVELOPMENT_TEAM` / signing identity for
+  device builds (unsigned simulator builds need none), `Assets/` staged
+  into the `.app` bundle (`rsync -a --delete --exclude AIHistory`), and
+  the `.metallib` bundled into `Resources/`. Device install after a
+  successful build: devices listed from `xcrun devicectl list devices`,
+  picked by number (`xcrun devicectl device install app --device <UDID>
+  <app>`, `ios-deploy` as fallback); simulator via `xcrun simctl install
+  booted <app>`. Same `-install` / `-no-install` flags, same
+  never-fails-the-build rule.
+- `Metal/check_metal_deps.sh` — shared dependency check, sourced by both
+  drivers, before CMake for debug and release alike (the dependency rule,
+  25 November 2026). Mirrors `check_android_deps` in behaviour, with the
+  addition Daniel demanded for this workstream: **the scripts ask where a
+  missing tool should be installed, before choosing any path** — via
+  `_ask_install_path()`, which prints what is missing, proposes a default,
+  and prompts (Enter = accept, or type another path); non-interactive runs
+  use the default and print it. Xcode itself cannot be downloaded by a
+  script (App Store / Apple Developer download, Apple ID + licence
+  acceptance) — the check prints the exact steps and asks for the path
+  once installed. HARD deps (Xcode, Command Line Tools, `xcrun`/`metal`,
+  CMake ≥ 3.20, signing identity for device builds) stop the build before
+  CMake when missing and unobtainable; simulator runtimes are SOFT for a
+  macOS-only build. Nothing in the check downloads an SDK — SDKs ship
+  inside Xcode. **Metal Toolchain (Xcode 26+):** Xcode 26 moved the Metal
+  compiler into a separate downloadable component — `xcrun --find metal`
+  succeeds while `metal --version` fails with "cannot execute tool 'metal'
+  due to missing Metal Toolchain", so the check runs `xcrun -sdk <sdk>
+  metal --version` to prove the compiler actually executes, and offers
+  the download (`xcodebuild -downloadComponent MetalToolchain`) — asking
+  which Xcode it goes into when more than one exists, since the component
+  installs inside Xcode's own Components directory and there is no free
+  choice of path. The toolchain is HARD when `.metal` shaders exist under
+  `Assets/Shaders/` (compilation fails without it), otherwise a warning —
+  the engine falls back to runtime MSL compile (`newLibraryWithSource:`).
+- `Metal/cmake-build-metal.bat` — Windows host: shader + syntax
+  **workstation, not a build host** (revised verdict, 2 December 2026).
+  `Metal\cmake-build-metal.bat [shaders] [syntax] [convert] [all] [help]`.
+  It compiles `.metal` → `.air` → `.metallib` with Apple's Metal
+  Developer Tools for Windows (free, Apple developer account; version 4.0
+  current at research time), converts DXIL/HLSL with the Metal Shader
+  Converter if installed, and syntax-checks C++ files that do **not**
+  include the metal-cpp headers with a Windows Clang if installed — files
+  that include metal-cpp headers are refused with the exact reason (the
+  vendored headers need `<objc/runtime.h>` +
+  `<CoreFoundation/CoreFoundation.h>`, which do not exist on Windows).
+  It explicitly refuses to produce a binary — it cannot link, bundle,
+  sign, notarise, run, or install a macOS/iOS app — and prints the
+  supported routes (a real Mac, a rented Mac, GitHub Actions macOS
+  runners, the Linux osxcross route, Mac Remote Developer Tools driving a
+  real Mac). It must not patch `Includes.h`, must not bump `Version.id`,
+  and must not claim a build succeeded. **Not executed on the Linux VM**
+  (no `cmd.exe` here) — the `.bat` is read-through-verified only
+  (all labels present, `call :label` / `exit /b` balanced); Daniel's
+  Windows machine runs it.
+- `Metal/check_linux_host.sh` — Linux host check (created 2 December
+  2026; was a design proposal in the file plan, now a real script). It
+  detects `osxcross` + packaged SDK, `spirv-cross`, and
+  `glslangValidator`, offers to install the apt packages, and asks Daniel
+  where to put the osxcross toolchain before choosing a path. It never
+  downloads Xcode or an SDK itself — the SDK comes from Daniel's Apple ID
+  download, and the script only points at the packaged result.
+- `Metal/CMakeLists.txt` — the Apple CMake file (`RENDERER` cache, only
+  `METAL` accepted; `__USE_METAL__` via `target_compile_definitions`;
+  `MACOSX_BUNDLE`; framework links; shader step; vendored-GLM check).
+  Its include path is `${SRC_DIR}`, `${SRC_DIR}/include`,
+  `${SRC_DIR}/nlohmann`, `${SRC_DIR}/Metal` — it must **never** add
+  `Metal/vendor` (host-only headers; on a Mac the real Xcode SDK headers
+  are used instead, and the host shims would shadow them).
+- `Metal/toolchain-apple.cmake` — Apple toolchain file: locates Xcode,
+  sets the deployment floor (**macOS 12.0 / iOS 15.0**, decision taken on
+  Daniel's behalf 2 December 2026 — Daniel can overturn it at review;
+  non-MTL4 APIs only, so the Intel-Mac build stays meaningful) and the
+  per-arch default (`arm64`), then delegates to CMake's built-in Apple
+  support. The floor lives in the toolchain file AND in
+  `Metal/CMakeLists.txt` AND in the two drivers — the three must be kept
+  in sync by hand (the Android `minSdk 26` vs `android-24` drift trap).
+
+**Dependency sections + TO UPDATE notes (Daniel, 2 December 2026):** every
+script the Metal pile touched carries a `DEPENDENCY SECTION` at the top
+(pinned version / URL / where used / exactly what to change when it moves)
+and every download failure names the variable/line to change — see
+`Docs/building-macos-system.md`, "Updating dependencies (2 December
+2026)", for the per-dependency instructions.
+
+**Verification (2 December 2026):** `bash -n` clean on all eight scripts
+the pile touched or created (`Metal/check_metal_deps.sh`,
+`Metal/check_linux_host.sh`, `Metal/cmake-build-macos.sh`,
+`Metal/cmake-build-ios.sh`, `Linux/cmake-build-android.sh`,
+`Linux/cmake-build.sh`, `Android/build-dex.sh`,
+`Android/package-apk.sh`, plus `Linux/reset.sh`). The `.bat` is
+read-through-verified only (see above). `_ask_install_path()` stdout
+leak fixed 2 December 2026: its informational lines went to stdout, so
+the `$(...)` capture at the CMake-install call site swallowed them into
+the prefix variable — they now go to stderr (same pattern as
+`_pick_xcode_for_toolchain`), verified by a harness run of the
+CMake-install path (captured prefix exactly `/usr/local`, non-interactive
+run); the identical copy in `Metal/check_linux_host.sh` had the same leak
+and was fixed the same way. No macOS/iOS build has run — that needs
+Daniel's Mac + Xcode.

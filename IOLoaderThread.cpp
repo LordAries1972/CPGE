@@ -29,6 +29,8 @@
     #include "OpenGLRenderer.h"
 #elif defined(__USE_VULKAN__)
     #include "VULKAN_Renderer.h"
+#elif defined(__USE_METAL__)
+    #include "METALRenderer.h"
 #endif
 
 /* ----------------------------------------------------------------
@@ -129,11 +131,14 @@ extern std::wstring     baseDir;
      DX12   : defined in DX12Renderer.cpp -- no redefinition needed.
      OpenGL : defined in OpenGLRenderer.cpp -- no redefinition needed.
      Vulkan : defined here (matches original old VULKAN_IOStreamThread.cpp).
+     Metal  : defined here (matches Vulkan; METALRenderer.h declares it).
 ---------------------------------------------------------------- */
 #if defined(__USE_DIRECTX_11__)
     std::mutex DX11Renderer::s_loaderMutex;
 #elif defined(__USE_VULKAN__)
     std::mutex VulkanRenderer::s_loaderMutex;
+#elif defined(__USE_METAL__)
+    std::mutex MetalRenderer::s_loaderMutex;
 #endif
 
 // Forward Declarations
@@ -185,6 +190,8 @@ static bool LoadMusicFile(const std::wstring& assetsRelativeName)
     void OpenGLRenderer::LoaderTaskThread()
 #elif defined(__USE_VULKAN__)
     void VulkanRenderer::LoaderTaskThread()
+#elif defined(__USE_METAL__)
+    void MetalRenderer::LoaderTaskThread()
 #endif
 
 {

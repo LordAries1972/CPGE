@@ -660,6 +660,8 @@ void GUIWindow::HandleMouseMove(const Vector2& mousePosition, const std::unorder
 
             case GUIControlType::Button:
             {
+                // Locked by a parent option: no hover highlight, no hover callback
+                if (control.isDisabled) { control.isHovered = false; break; }
                 if (isMouseOver)
                 {
                    if (control.onMouseOver) control.onMouseOver();
@@ -799,6 +801,9 @@ int GUIWindow::FindPressTarget(const Vector2& mousePosition) const {
             case GUIControlType::ToggleSlider:
                 if (c.isDisabled) continue;                 // locked by parent option
                 break;
+            case GUIControlType::Button:
+                if (c.isDisabled) continue;                 // locked by parent option (e.g. Game Menu recording entry below 60 fps)
+                break;
             default:
                 break;
         }
@@ -902,6 +907,7 @@ void GUIWindow::HandleMouseClick(const Vector2& mousePosition, bool& isLeftClick
 
         case GUIControlType::Button:
         {
+            if (control.isDisabled) { control.isPressed = false; break; }   // locked by parent option — never fires
             if (isMouseOver && isLeftClick) {
                 if (!control.isPressed) {
                     // Guard: skip if another control already claimed this click this frame,
@@ -1426,6 +1432,10 @@ void GUIWindow::Render() {
                     }
                     r->DrawMyTextCentered(control.label, control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
+                    // Locked by a parent option: dim the whole button so it reads as unavailable
+                    if (control.isDisabled) {
+                        r->DrawRectangle(control.position, control.size, fc(MyColor(18, 18, 24, 170)), true);
+                    }
                     break;
                 }
                 if (control.bgTextureId != -1)
@@ -1452,6 +1462,10 @@ void GUIWindow::Render() {
                     }
                     r->DrawMyTextCentered(control.label, control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
+                    // Locked by a parent option: dim the whole button so it reads as unavailable
+                    if (control.isDisabled) {
+                        r->DrawRectangle(control.position, control.size, fc(MyColor(18, 18, 24, 170)), true);
+                    }
                     break;
                 }
                 else
@@ -1467,6 +1481,10 @@ void GUIWindow::Render() {
                     }
                     r->DrawMyTextCentered(control.label, control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
+                }
+                // Locked by a parent option: dim the whole button so it reads as unavailable
+                if (control.isDisabled) {
+                    r->DrawRectangle(control.position, control.size, fc(MyColor(18, 18, 24, 170)), true);
                 }
                 break;
             }
