@@ -1,35 +1,45 @@
 # Cross Platform Gaming Engine (CPGE)
 
-Welcome to the Cross Platform Gaming Engine (CPGE) repository which was originally co-founded & designed by Daniel J. Hobson of Melbourne, Australia 2023-2026!
+Welcome to the Cross Platform Gaming Engine (CPGE) repository which was originally co-founded & designed by Daniel J. Hobson of Melbourne, Australia 2023-2027!
 
 ## Introduction
 
 CPGE is a powerful and flexible gaming engine designed to work across multiple platforms. It aims to provide an easy-to-use C++ Class Modules interface for game developers while maintaining high performance and scalability. You can now also use CPGE as an AI/SI framework to build your own game.
 
-The idea of this is to give the developer a great starting frame-work to use with a game or system that they want to develop and the objective of this is to make it work across all platforms (Yes a big project!).  To use this successfully, you will need a very good understanding on C/C++ & low level programming, especially on the targeted O/S you want to develop it for as some things can vary from each OS and Renderer Platform.
+The idea of this is to give the developer a great starting frame-work to use with a game or system that they want to develop and the objective of this is to make it work across all platforms (Yes a big project!).  To use this successfully, you will need a very good understanding on C/C++ & low level programming, especially on the targeted O/S you want to develop it for as some things can vary from each OS and Renderer Platform and AI Prompting for those who want to vibe code.
 
 ## Phase 2 Vector Gaming Release
 
-The upcoming CPGE Phase 2 release brings the new vector gaming system and **36 playable game demonstrations** into one Windows build. The games demonstrate the engine in action through playable examples.
+The upcoming CPGE Phase 2 release (Not AI Vibed) brings the new vector gaming system and **41 playable game demonstrations / aim is 50 ** into one Windows build, Linux and Android Platforms. 
+
+The games demonstrate the engine in action through playable examples and is strictly only a show-case example set; the games that are used within the system, some of them of based
+copyrightable by their legal rights, so please respect this and ensure that you do not use it for a selling platform and not just that, you be hearing from me also!
 
 The vector release is pending merge into [CPGE Phase 2 on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase2).
 
 | Platform | Vector release status | Rendering backends |
 | --- | --- | --- |
 | Windows 10 and 11 (64-bit) | Supported release platform | DirectX 11, DirectX 12, OpenGL and Vulkan |
-| Linux | Coming soon | To be confirmed for the vector release |
-| macOS | Coming soon | To be confirmed for the vector release |
+| Linux | Now Working | Confirmed Working! |
+| Android | Now Working | Confirmed Working |
+| macOS | Coming soon | Sorry, this comes later, plus need hardware for this; plus your support for donations to get this would be very helpful - Thank you! |
 
 ### Vector system and game catalogue
 
-The vector gaming system is designed to work across CPGE’s supported Windows rendering back-ends. The 36 different playable games which all showcase 
-how the vector system can be used in a working game engine.
+The vector gaming system is designed to work across CPGE’s supported multi-backend rendering systems and currently, we have 41 different playable games which all showcase 
+how the vector system can be used in a working game engine environment.
 
-The detailed vector module and API inventory, the 36 game titles, and game-specific credits will be added after review of the per-merge source.
+The detailed vector module and API inventory, the 41 game titles, and game-specific credits have been added to the given contributors (sadly to say, not enough! - I guess
+people want their hands out, take and do not give a flying f**k about others - do that and I will remove the project, change the copyrights and I will come after you!
+Show some appreciation, give ya thanks and contribute to the project as its a free endeavor; but never be scared to have your pitch my friends!  Not a threat! a mutual fact!
+Lame Ass and dirty grubby users can go f* themselves, too many of this lately, I will track you down and open a legal suite; just try me and I better not find any new game out 
+there without my rights, notice intro video and giving claims to my engine on their credits page.  Its not a hard ask for a free hard worked engine for now almost over 4 years, 
+so do not be slack and give the respect to the contributors of CPGE gaming engine where it belongs and help us make it grow; thank you everyone for the respect and appreciation!
+Sorry everyone; it had to be said and is done, so lets move on right!
 
 ### Demo use and credits
 
-**The 36 games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundle.**
+**The current 41 games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundles.**
 
 Some demonstrations are inspired by existing games. Credit belongs to the original creators, developers, publishers, and other applicable rights holders. Third-party game names, artwork, audio, trademarks, and other materials remain the property of their respective owners. Attribution does not grant permission to use or redistribute third-party material.
 
@@ -37,7 +47,7 @@ Some demonstrations are inspired by existing games. Credit belongs to the origin
 >
 > Judge the demos by what they show about the engine in play. Rendering benchmarks and comparisons are outside their scope. Graphics modellers and game teams are responsible for creating their assets, shaping the visual style, and polishing the final presentation for their own projects.
 
-CPGE was originally co-founded and designed by Daniel J. Hobson of Ultimanium Designs. Thanks to the contributors, testers, and players who help develop and test the engine.
+CPGE was originally co-founded and base systems from ground up were designed by Daniel J. Hobson of Ultimanium Designs. Thanks to the contributors, testers, and players who help develop and test the engine.
 
 ## Important Links
 
@@ -48,6 +58,9 @@ CPGE was originally co-founded and designed by Daniel J. Hobson of Ultimanium De
 👉 [Blender Modelling System v4.3 - v5.2](https://www.blender.org/download/)
 
 > **Website status:** The Ultimanium Designs website (`ultimanium.com`) is temporarily offline while we look for a new hosting provider. Links to the site, including the recorded demos and donations page, are currently unavailable. For CPGE source and contributions, use [CPGE Phase 2 on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase2).
+
+The vector demo system before this Christmas of 2026, will be released, merged which then supports full 60 fps vectoring systems within the CPGE Project System under any platform!
+All I can say, have fun playing them and a Merry Christmas to you, your loved ones and family; God bless everyone and may 2027 be as hopeful as it can be!
 
 ## History Related Links
 
@@ -93,7 +106,10 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Randomizer (RNG System) & 
 - Custom Windows and Controls. 
 
-Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Windows 10 SP1 / 11 64bit Operating Systems.  Please note that Win32 is not supported (Well not by me anyways)!
+- Android Replication to the phone or tables can now be made!  Minimum API is SDK 34! (Will write soon a requisite page just for this; build scripts and installer is available on windows platform using the Android Studio system.  Read more and I will link the page as soon as I can for this.
+
+- Linux Platform is also now working with the same as above, tested on Ubuntu 26 only for now!
+Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Linux Platform; as explained below with the android, a single documentation will come very soon explaining all the details on how to get this working on a Linux Platform.
 
 - We are now using scenes which consist of all models (including textures, bumps etc), Camera and lighting within a 3D Project.  For you to use this successfully, consider using a 3D Modeller package that can export GLTF 2.0 or FBX 7+ formats (Legacy Direct.x exports/importing will too come regardless of redundancy, but primarily for DX11 users).  
 
@@ -105,12 +121,20 @@ I, myself, uses Blender v4.3 and above which is also free to use.  You can find 
 ## Demos
 Recorded demos will be available again once the website returns.
 
-## Known Issues 25th June, 2026:
+## Known Issues 2nd December, 2026:
 These are the following known issues and will be resolved as humanly possible.
 
-1) Window Resizing (On Windows, now forbidden - What Resolution set in config.cfg is go!).  To change this, you must go to the SCENE_GAMETITLE and visit the configuration system.  AT ALL COST! DO NOT Alter the GameConfig.cfg file manually as its checksum protected!  ANTI-CHEAT Protection! - PUNPACK will be enforced on this file as well very soon so its fully encrypted!
+1) OpenGL system is probably at the moment the least optimized for all platforms; not knowining, but OpenGL for Phones/Tablets/ for both Android and iPhones
+seems to be redundant now.  iPhones and all iOS type platforms will support the METAL render which will be next after this years end.  So if using Windows
+system, please use either DX11, DX12 or Vulkan as OpenGL will be worked on, but the least supported platform (meaning, we will optimize it as much
+as we can; but after that, it will be there for you if you need it; a contributor should be here who wants to manage this personally themselves
+and to support the older systems.
 
-2) Full Screen Exclusive modes causing all sorts of mayhem at the moment, from readings and analysis, this is due to the push of win messages and causing things to be out of sync, resulting crashing problems - I am currently investigating this issue!
+2) Metal Platform for the latest MacOS systems will be developed in 2027 and ensuring also the system can work on iPhone, iOS or TABLETS :)
+
+3) Depending on your system and how old it maybe, select in the system options on Video and drop your FOV - For some games, it does
+   depend on the 60 degree angle, but used wisely, and depending game, it can help optimization and there are AUTO settings, so give
+   them a try for better performance gaming.
 
 ## Getting Started
 
