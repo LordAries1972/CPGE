@@ -97,19 +97,23 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Pack/Unpacking routines (Will add more various encryption systems when I come too this (Expected on Phase 3-4 of development), 
 - Math Precalculation system,
 - Networking, 
-- Game AI,
-- Model Lighting and Emissions are fully working, including shadowing!
+- Game AI (Proven with Major updates to the Vector system and is working like an AI system),
+- Model / Vector Lighting and Emissions are fully working, including shadowing!
 - Script Manager allow users to program the system via scripting,
-- Screen and Audio Recording (dumps to recording.mp4)
+- Screen and Audio Recording (dumps to recording.mp4) (Currently not available on Android - Seems to be really slowing performance down; like hmmm!)
 - Scene Management & caching,
 - Full Working Vectoring system and supports 3D as well as 2D,
 - Randomizer (RNG System) & 
 - Custom Windows and Controls. 
 
-- Android Replication to the phone or tables can now be made!  Minimum API is SDK 34! (Will write soon a requisite page just for this; build scripts and installer is available on windows platform using the Android Studio system.  Read more and I will link the page as soon as I can for this.
+- Android Phone/Tablet system can now be made to these respective devices!  Minimum API is SDK 34! (Will write soon a requisite page just for this; build
+- scripts and installer is available on windows platform using the Android Studio system).  Read more and I will link the page as soon as I humanly
+- can for this.  Yes, the build scripts also work on Linux platform, but make sure you have all the requisites right before packaging to an APK as
+- building an APK is a time consuming process like 10-15 mins on average (That is on windows 11, but yeah my system is sh!t).
 
 - Linux Platform is also now working with the same as above, tested on Ubuntu 26 only for now!
-Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Linux Platform; as explained below with the android, a single documentation will come very soon explaining all the details on how to get this working on a Linux Platform.
+Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Linux Platform; as explained above with the android, a single
+documentation will come very soon explaining all the details on how to get this working on a Linux Platform.
 
 - We are now using scenes which consist of all models (including textures, bumps etc), Camera and lighting within a 3D Project.  For you to use this successfully, consider using a 3D Modeller package that can export GLTF 2.0 or FBX 7+ formats (Legacy Direct.x exports/importing will too come regardless of redundancy, but primarily for DX11 users).  
 
