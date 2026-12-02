@@ -1,3 +1,9 @@
+<!-- CPGE-added note (2 Dec 2026) — the rest of this file is upstream Apple metal-cpp material, do not rewrite it.
+     The Apple SDK headers metal-cpp includes (<objc/...>, <CoreFoundation/...>, ...) do not exist on Windows or plain Linux.
+     CPGE vendors the smallest set that makes this tree parse on a host in Metal/vendor/ — see Metal/vendor/README-CPGE.md
+     for sources, versions, licences, include flags, and limits. On a Mac, or under osxcross with a packaged SDK, the real
+     Xcode SDK headers are used instead and Metal/vendor/ must NOT be on the include path. -->
+
 ## About
 
 **metal-cpp** is a low overhead and header only C++ interface for Metal that helps developers add Metal functionality to graphics applications that are written in C++ (such as game engines). **metal-cpp** removes the need to create a shim and allows developers to call Metal functions directly from anywhere in their existing C++ code.
