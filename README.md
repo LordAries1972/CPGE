@@ -42,27 +42,30 @@ record a build history file as well and can be found here below:-
 With our First Release, you can now create a full working 2D game using the 2D / 3D Rendering system via DirectX 11, DirectX12, OpenGL & Vulkan under the Windows Platform.  (Other OS's will be introduced at a later time).
 
 - CMAKE & VS2022 compiling are currently supported, other compiler support will soon come.
-- Game Configuration Management, 
-- Multiple Render Support Pipelines (DirectX11, DirectX12, OpenGL, Vulkan (DirectX11, DirectX12, Vulkan & OpenGL confirmed working)),
+- Game Configuration Management with OS platform and Render engine differentiation, 
+- Multiple Render Support Pipelines (DirectX11, DirectX12, OpenGL, Vulkan (DirectX11, DirectX12, Linux, Android, Vulkan & OpenGL confirmed working and for their appropriate systems respectively)),
 - Various Debug and Console options (F8 Key) / debug.h
 - In System Configuration Window (Allows you to modify startup/runtime options),
 - Music & Sounds Management System, 
 - Faders, 2D Partical Explosion, 3D Starfield, 3D Warp Tunnel, Various Text Scrollers, Parallax Scroller
 - File Loader System & FileIO Management system, 
 - Threading and Thread Safety Management, 
-- Mouse input, Joystick/Gamepad & Keyboard, 
-- Player Management, 
+- Mouse input, Joystick / Gamepad & Keyboard, 
+- Player Management (Demonstrated in the Vector Gaming System Release (Coming very soon!)), 
 - Pack/Unpacking routines, 
 - Math Precalculation system,
+- Physics System that uses real time physics for models and vectors.
 - Networking, 
-- Game AI,
-- Script Manager allow users to program the system via scripting,
+- Game AI with SIALS implementation,
+- Script Manager allow users to program the system via scripting (Early stages - Use at your own risk for the moment!),
 - Screen and Audio Recording (dumps to recording.mp4)
-- Scene Management & cacheing,
-- Randomizer (RNG System) & 
-- Custom Windows and Controls. 
+- Scene Management & caching,
+- Vector System for all platforms (yes! Windows, Linux, Android, Apple and mobile devices)
+- Lighting, Shadowing, Emissions and Reflections for both Vectors and 3D model systems.
+- Randomize Engine (RNG System) & 
+- Custom Windows, Vector Windows and respective GUI Controls. 
 
-Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Windows 10 SP1 / 11 64bit Operating Systems.
+Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Windows 10 SP1 / 11 64bit, Linux and Android (MacOS has also been implemented, but I cannot test it live atm as I do not have the hardware for it - so a tester for this platform would be most welcomed!) Operating Systems.
 
 - We are now using scenes which consist of all models (including textures, bumps etc), Camera and lighting within a 3D Project.  For you to use this successfully, consider using a 3D Modeller package that can export GLTF/GLB 2.0 & FBX formats.  I, myself, uses Blender v4.3 and above which is also free to use.  You can find it under the 'Important Links' section above.  I will add other supportive formats later when the overall system is functioning as it should.
 
@@ -72,7 +75,7 @@ Basically everything you need to create a standard 2D & 3D Based Looking Gaming 
 ## Demos
 Demo Recordings can now be found on our website on the below link, please do not use a VPN accessing this site or you will be blocked.
 
-👉 Recorded Demos on our website → [CPGE Demos](https://www.ultimanium.com/index.php?action=cpge-demos)
+👉 Recorded Demos on our website → [CPGE Demos](https://www.ultimanium.com/index.php?action=cpge-demos) - Temporarily down, looking for new reliable and affordable hosting service.
 
 ## Known Issues 17th June, 2026:
 These are the following known issues and will be resolved as humanly possible.
