@@ -470,6 +470,20 @@ protected:
     void* m_depthTexture = nullptr;                 // MTL::Texture* (Depth32Float, shared)
     void* m_msaaColorTexture = nullptr;             // MTL::Texture* (MSAA resolve source, null when 1x)
 
+    // ---- Render Angle (RenderAngle.h).  macOS only in practice (iOS latches 0).  With an angle latched,
+    // m_renderTargetWidth / Height and iOrigWidth / iOrigHeight describe the CANVAS (portrait at 90 / 270); the main
+    // pass renders into m_angleCanvas and EncodeRenderAngle() rotates it into the drawable before present.
+    int      m_angle        = 0;                    // latched in Initialize(): 0..3
+    uint32_t m_anglePhysW   = 0;                    // real drawable size
+    uint32_t m_anglePhysH   = 0;
+    void*    m_angleCanvas  = nullptr;              // MTL::Texture* BGRA8, RenderTarget | ShaderRead
+    void*    m_anglePipeline = nullptr;             // MTL::RenderPipelineState* rotate copy
+    void ApplyRenderAngleSize(uint32_t physW, uint32_t physH);   // physical -> m_renderTargetWidth / iOrig (canvas)
+    bool CreateRenderAngleResources();                            // canvas (+ pipeline once); end of CreateDepthResources
+    void EncodeRenderAngle(void* commandBuffer, void* drawableTexture);   // canvas -> drawable, rotated
+    void ReleaseRenderAngleResources();                           // Cleanup()
+    void ApplyRenderAngleChange();                                // LIVE change (Video tab preview): rebuild canvas / depth / overlays for the new angle
+
     // --- Overlay CPU buffers ------------------------------------------------------
     std::vector<uint8_t> m_overlayCpu;              // RGBA8, m_renderTargetWidth x Height
     std::vector<uint8_t> m_bgOverlayCpu;            // RGBA8 background overlay

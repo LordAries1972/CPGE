@@ -59,6 +59,10 @@ extern HINSTANCE             hInst;
 extern SystemUtils           sysUtils;
 extern WindowMetrics         winMetrics;
 extern ConsoleWindow         consoleWindow;
+#elif defined(PLATFORM_ANDROID)
+    #include "WinSystem.h"                       // WindowMetrics: updated when the screen is rotated
+    #include "AndroidApp.h"                      // SetFrameRate: the screen mode chosen in Settings
+    extern WindowMetrics     winMetrics;
 #endif
 // screenRecorder is declared on every platform (the Linux stub logs a
 // warning; the OpenGL render frame declares it the same way) — the timing
@@ -817,12 +821,51 @@ void VulkanRenderer::RenderFrame()
             // This waits only for unused time since the preceding frame, never another
             // full interval after rendering. Native present/fence waits remain authoritative.
             static FramePacer framePacer;
-            framePacer.Wait(config.myConfig.vectorTargetFps);
+            // Stage timing for the profiler: each stageLap() adds the time since the previous one to a slot.
+            RenderStageTimes stageTimes;
+            auto stageMark = std::chrono::steady_clock::now();
+            auto stageLap = [&stageMark](float& slot)
+            {
+                const auto t = std::chrono::steady_clock::now();
+                slot += std::chrono::duration<float, std::milli>(t - stageMark).count();
+                stageMark = t;
+            };
+            #if defined(PLATFORM_ANDROID)
+                // Phones: the frame rate is the screen mode picked in Settings > Video (a rate the display really has).
+                const int pacingFps = config.myConfig.refreshRate;
+                {
+                    static int appliedHz = 0;
+                    if (appliedHz != pacingFps) { appliedHz = pacingFps; AndroidApp::SetFrameRate(static_cast<float>(pacingFps)); }
+                }
+            #else
+                const int pacingFps = config.myConfig.vectorTargetFps;
+            #endif
+            framePacer.Wait(pacingFps);
+            stageLap(stageTimes.pace);
+
+            #if defined(PLATFORM_ANDROID)
+            // Screen rotation: the activity is not recreated (configChanges), the surface just changes size.  It is checked a few
+            // times a second here, on the render thread between frames, so the swap chain is never rebuilt under a frame.
+            {
+                static uint32_t framesSinceCheck = 0;
+                if (++framesSinceCheck >= 10)
+                {
+                    framesSinceCheck = 0;
+                    int w = 0, h = 0;
+                    if (QueryWindowExtent(w, h) && (w != iOrigWidth || h != iOrigHeight))
+                    {
+                        winMetrics.width = winMetrics.clientWidth = w;
+                        winMetrics.height = winMetrics.clientHeight = h;
+                        RebuildForSize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+                    }
+                }
+            }
+            #endif
 
             // ---- Delta time ----
             auto   now            = std::chrono::steady_clock::now();
             float  rawDelta       = std::chrono::duration<float>(now - lastFrameTime).count();
-            float  deltaTime      = m_deltaTimeSmoothing.ProcessDelta(rawDelta, static_cast<float>((std::clamp)(config.myConfig.vectorTargetFps, 20, 240)));
+            float  deltaTime      = m_deltaTimeSmoothing.ProcessDelta(rawDelta, static_cast<float>((std::clamp)(pacingFps, 20, 240)));
             deltaTime             = std::clamp(deltaTime, 0.001f, 0.1f);
             lastFrameTime         = now;
 
@@ -830,8 +873,12 @@ void VulkanRenderer::RenderFrame()
             // smoothed delta to the lock-free gate state once per frame.  The
             // gate maintains the start/stop sustain timers from it; the
             // CaptureFrame site below consumes a latched stop request.
+            // Only the MANUAL recorder (screenRecorder: HOME / Game Menu) is
+            // gated in this project: gameplayRecorder is the automatic
+            // high-score archive (ArcadeReplay.inl), which must cover the whole
+            // run however heavy the game is, so it never trips the stop rule.
             RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
-                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+                                  screenRecorder.IsRecording());
 
             myCamera.UpdateJumpAnimation();
 
@@ -873,6 +920,8 @@ void VulkanRenderer::RenderFrame()
                 }
             #endif
 
+            stageLap(stageTimes.fence);
+
             // Free descriptor sets deferred from the previous use of this frame slot
             if (!fd.pendingFreeSets.empty()) {
                 vkFreeDescriptorSets(m_device, m_descriptorPool,
@@ -880,6 +929,9 @@ void VulkanRenderer::RenderFrame()
                     fd.pendingFreeSets.data());
                 fd.pendingFreeSets.clear();
             }
+
+            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
+            RenderAngle::SetShown(m_angle);                                // the angle on screen now: the pointer mapping follows it
 
             uint32_t imageIndex = 0;
             VkResult acquireResult = vkAcquireNextImageKHR(
@@ -889,8 +941,7 @@ void VulkanRenderer::RenderFrame()
             if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR ||
                 acquireResult == VK_ERROR_SURFACE_LOST_KHR) {
                 if (!threadManager.threadVars.bIsResizing.load())
-                    RecreateSwapChain(static_cast<uint32_t>(m_renderTargetWidth),
-                                      static_cast<uint32_t>(m_renderTargetHeight));
+                    RecreateSwapChain(PresentWidthVK(), PresentHeightVK());       // physical size (Render Angle swaps the canvas)
                 threadManager.threadVars.bIsRendering.store(false);
 #ifdef RENDERER_IS_THREAD
                 continue;
@@ -909,6 +960,8 @@ void VulkanRenderer::RenderFrame()
             m_currentImageIndex = imageIndex;
             vkResetFences(m_device, 1, &fd.inFlightFence);
 
+            stageLap(stageTimes.acquire);
+
             // ---- Begin command buffer ----
             VkCommandBuffer cmd = fd.commandBuffer;
             vkResetCommandBuffer(cmd, 0);
@@ -926,6 +979,7 @@ void VulkanRenderer::RenderFrame()
             #endif
 
             // ---- Upload 2D overlay (Windows: D2D, Linux/Android: CPU buffer) ----
+            stageLap(stageTimes.record);
             BeginPlatformOverlayDraw();
 
             // Render background image to the D2D overlay (or CPU buffer on Linux/Android)
@@ -933,9 +987,11 @@ void VulkanRenderer::RenderFrame()
 
             // Scene-specific D2D overlay content
             RenderPlatformOverlay(cmd);
+            stageLap(stageTimes.overlay);
 
             // Upload overlay textures to GPU (if dirty)
             UploadPlatformOverlays(cmd);
+            stageLap(stageTimes.upload);
 
             #if defined(_DEBUG)
                 if (bCollectTiming)
@@ -1116,8 +1172,20 @@ void VulkanRenderer::RenderFrame()
             // Compositing AFTER RenderGamePlay guarantees all UI elements appear on top of 3D
             // geometry.  The background image (IMG_GAMEINTRO1) is handled separately above via a
             // dedicated GPU-texture blit that executes before 3D.
-            if (m_2dPipeline != VK_NULL_HANDLE && m_overlayTexture.isValid) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, Main2DPipeline());
+            // Linux / Android only put movie frames in this layer: blending it while empty costs a full screen of fill every frame.
+            #if defined(PLATFORM_WINDOWS)
+                const bool compositeOverlay = true;
+            #else
+                const bool compositeOverlay = m_overlayHasMovie;
+            #endif
+            VkPipeline overlayPipeline = Main2DPipeline();
+            #if defined(PLATFORM_WINDOWS)
+                // GPU 2D shapes (a heavy vector game, see BeginGpu2D) go UNDER the Direct2D layer, which then
+                // holds only text, GUI, cursor and the like and is blended as premultiplied alpha.
+                if (Replay2DQueue(cmd, 1, m_overlayWidth, m_overlayHeight)) overlayPipeline = Premul2DPipeline();
+            #endif
+            if (compositeOverlay && m_2dPipeline != VK_NULL_HANDLE && m_overlayTexture.isValid) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlayPipeline);
 
                 VkDescriptorSetAllocateInfo dsai{};
                 dsai.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1172,7 +1240,9 @@ void VulkanRenderer::RenderFrame()
             try { fxManager.Render(); } catch (...) {} // intentional silent swallow (per-frame path)
 
             vkCmdEndRenderPass(cmd);
+            RecordRenderAngle(cmd, imageIndex);                         // Render Angle: canvas -> swapchain image, rotated (no-op at 0 deg)
             vkEndCommandBuffer(cmd);
+            stageLap(stageTimes.record);
 
             #if defined(_DEBUG)
                 if (bCollectTiming)
@@ -1207,6 +1277,7 @@ void VulkanRenderer::RenderFrame()
                 std::lock_guard<std::mutex> qlock(m_queueMutex);
                 vkQueueSubmit(m_graphicsQueue, 1, &submit, fd.inFlightFence);
             }
+            stageLap(stageTimes.submit);
 
             #if defined(_DEBUG)
                 if (bCollectTiming)
@@ -1220,46 +1291,46 @@ void VulkanRenderer::RenderFrame()
 #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
             // Screen recording: capture the swap chain image before handing it to the WSI.
             // (Windows MF path and Linux/Android FFmpeg path share this call site.)
-            // We wait for the render fence so the GPU has finished writing the image.
-            // The fence is intentionally NOT reset here — it stays signalled until the
-            // start of the next iteration for this slot where vkResetFences() resets it.
+            // Linux / Android capture asynchronously: the copy waits on and re-signals the present semaphore, so
+            // the CPU does not wait.  Windows still reads back at once, so there it waits for the render fence first
+            // (the fence is NOT reset here: it stays signalled until this slot's next iteration resets it).
             //
             // m_commandPool is used (NOT m_loaderCommandPool) because:
             //   • m_commandPool belongs exclusively to the render thread — no race with the loader.
             //   • m_loaderCommandPool is used concurrently by the loader thread for texture uploads;
             //     Vulkan command pools are not thread-safe, so sharing them across threads without
             //     external synchronisation produces undefined behaviour and validation errors.
-            // 60 fps recording gate (METAL_DESIGN.md §8): if the render
-            // thread's sustained frame time tripped the stop rule, finalise
-            // the file now instead of capturing another frame — recording
-            // yields, the game never drops a frame for the encoder.  One
-            // StopRecording() per recorder, one-shot log; the menu label
-            // flips back via the main loop's ConsumeStateChanged() poll.
-            if (RecordingGate::ConsumeStopRequest())
+            // 60 fps recording gate (METAL_DESIGN.md §8): if the render thread's sustained
+            // frame time tripped the stop rule, finalise the MANUAL recording now (a valid
+            // file, one-shot log; the menu label flips back via the main loop's
+            // ConsumeStateChanged() poll).  The high-score archive (gameplayRecorder) is
+            // deliberately left running - see RecordingGate::Update above.
+            if (RecordingGate::ConsumeStopRequest() && screenRecorder.IsRecording())
             {
-                if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
-                if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                screenRecorder.StopRecording();
                 debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
             }
-            else if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+            if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
             {
-                vkWaitForFences(m_device, 1, &fd.inFlightFence, VK_TRUE, UINT64_MAX);
+                #if defined(PLATFORM_WINDOWS)
+                    vkWaitForFences(m_device, 1, &fd.inFlightFence, VK_TRUE, UINT64_MAX);
+                #endif
                 screenRecorder.CaptureFrame(
                     m_device, m_physicalDevice,
                     m_commandPool, m_graphicsQueue,
                     m_swapchainImages[imageIndex],
                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                     m_swapchainFormat,
-                    m_swapchainExtent.width, m_swapchainExtent.height,
-                    &m_queueMutex);
+                    m_anglePresentExtent.width, m_anglePresentExtent.height,   // real swapchain size (Render Angle)
+                    &m_queueMutex, signalSems[0], m_graphicsQueueFamily);
                 if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(
                     m_device, m_physicalDevice,
                     m_commandPool, m_graphicsQueue,
                     m_swapchainImages[imageIndex],
                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                     m_swapchainFormat,
-                    m_swapchainExtent.width, m_swapchainExtent.height,
-                    &m_queueMutex);
+                    m_anglePresentExtent.width, m_anglePresentExtent.height,   // real swapchain size (Render Angle)
+                    &m_queueMutex, signalSems[0], m_graphicsQueueFamily);
             }
 #endif
 
@@ -1278,13 +1349,21 @@ void VulkanRenderer::RenderFrame()
                 present.pImageIndices      = &imageIndex;
                 presentResult = vkQueuePresentKHR(m_presentQueue, &present);
             }
+            stageLap(stageTimes.present);
+            m_stageTimes = stageTimes;
 
+            // Android: SUBOPTIMAL is permanent because the swapchain asks the compositor to rotate (see
+            // CreateSwapChain); recreating on it would rebuild the swapchain every frame.
+            #if defined(PLATFORM_ANDROID)
+                const bool rebuildForSuboptimal = false;
+            #else
+                const bool rebuildForSuboptimal = (presentResult == VK_SUBOPTIMAL_KHR);
+            #endif
             if (presentResult == VK_ERROR_OUT_OF_DATE_KHR ||
-                presentResult == VK_SUBOPTIMAL_KHR          ||
+                rebuildForSuboptimal                      ||
                 presentResult == VK_ERROR_SURFACE_LOST_KHR) {
                 if (!threadManager.threadVars.bIsResizing.load())
-                    RecreateSwapChain(static_cast<uint32_t>(m_renderTargetWidth),
-                                      static_cast<uint32_t>(m_renderTargetHeight));
+                    RecreateSwapChain(PresentWidthVK(), PresentHeightVK());       // physical size (Render Angle swaps the canvas)
             }
 
             #if defined(_DEBUG)
@@ -1315,7 +1394,9 @@ void VulkanRenderer::RenderFrame()
     }
     catch (const std::exception& e)
     {
-        debug.logLevelMessage(LogLevel::LOG_ERROR,
+        // LOG_ERROR raises the fatal error dialog.  A frame that was already in flight when the window began closing can fail
+        // (typically "surface lost"); that is expected during shutdown, so it is only noted in the log.
+        debug.logLevelMessage(threadManager.threadVars.bIsShuttingDown.load() ? LogLevel::LOG_INFO : LogLevel::LOG_ERROR,
             L"[VulkanRenderer::RenderFrame] Exception: " +
             std::wstring(e.what(), e.what() + std::strlen(e.what())));
         threadManager.threadVars.bIsRendering.store(false);

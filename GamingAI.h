@@ -330,9 +330,9 @@ enum class AIGameEnd : uint8_t { Reset, GameOver, Complete, Quit, Abort, SceneCh
 #undef None
 #define CPGE_NONE_SUSPENDED
 #endif
-// NOTE: X11 defines None as a macro (0L); it is suspended above while
-// this enum is declared, then restored below so X11 code (e.g.
-// glXMakeCurrent(..., None, ...)) keeps working.
+// NOTE: X11 defines None as a macro (0L). It is suspended here, before the first
+// enum that uses None as an enumerator, and restored once at the end of this
+// header so X11 code (e.g. glXMakeCurrent(..., None, ...)) keeps working.
 enum class AIGameCommand : uint8_t { None, Pause, Resume, Restart, Aggression };
 struct AIGameStrategy {
     float aggression = 0.5f, predictionSeconds = 0.0f, preferredRange = 14.0f;
@@ -363,15 +363,14 @@ struct AIDemoWatchdog {
     uint32_t strikes = 0;
     bool anchored = false;
 };
-#ifdef None
-#pragma push_macro("None")
-#undef None
-#define CPGE_NONE_SUSPENDED
-#endif
-// NOTE: X11 defines None as a macro (0L); it is suspended above while
-// this enum is declared, then restored below so X11 code (e.g.
-// glXMakeCurrent(..., None, ...)) keeps working.
-enum class AIDemoUnstick : uint8_t { None, Refresh, Probe };
+// DEMO LOITER WATCH.  The stall watchdog above only notices an actor that has not travelled 2 units; an actor that shuffles between two goals, orbits a room, or keeps rejecting goals while
+// staying inside a small area makes "movement" yet achieves nothing.  This second, wider watch (state for GamingAI::ObserveDemoLoiter) measures the same facts over a longer window.
+struct AIDemoLoiter {
+    float time = 0, anchorX = 0, anchorY = 0;
+    int score = -1, lives = -1, wave = -1, directives = 0;
+    bool anchored = false;
+};
+enum class AIDemoUnstick : uint8_t { None, Refresh, Probe, Reposition };      // Reposition: the last resort - put the actor on a fresh free spot (a game with no such move treats it as a Probe)
 struct AIGameFrame {
     int scene = -1, player = 1, score = 0, lives = 0, wave = 1, mode = 0, floor = -1, area = -1;
     int weapon = -1, ammo = -1, hostiles = -1;
@@ -388,6 +387,18 @@ struct AIListenerReply {
     uint64_t sequence = 0;
     bool acknowledged = false, direct = false;
     AIGameStrategy strategy;
+};
+// A bounded, immutable advice snapshot published by the background analyzer.
+// Game adapters copy this value on their thread; no worker-owned containers or
+// pointers cross the boundary.
+struct AITacticalAdvice {
+    uint64_t version = 0;
+    float aggression = 0.5f;
+    float avoidance = 0.5f;
+    float predictionSeconds = 0.0f;
+    float preferredRange = 14.0f;
+    float confidence = 0.0f;
+    bool ready = false;
 };
 struct AIGameFlow {
     bool hold = false, restart = false, cancel = false;
@@ -428,14 +439,6 @@ struct AINavigationMemory {
     int count = 0, next = 0, failures = 0;
     float lastX = 0, lastY = 0, stalled = 0, sampleTime = 0;
 };
-#ifdef None
-#pragma push_macro("None")
-#undef None
-#define CPGE_NONE_SUSPENDED
-#endif
-// NOTE: X11 defines None as a macro (0L); it is suspended above while
-// this enum is declared, then restored below so X11 code (e.g.
-// glXMakeCurrent(..., None, ...)) keeps working.
 enum class AIInventoryOperation : uint8_t { None, Open, Use, Equip, Drop, Close };
 enum class AIInventoryKind : uint8_t { Equipment, Recovery, Resource, Weapon, Ammo, Key };
 struct AIInventoryItem {
@@ -460,6 +463,25 @@ struct AIDemoGoal {
     float x = 0, y = 0;
     AIDemoGoalKind kind = AIDemoGoalKind::Explore;
     bool visible = false, sameArea = true, available = true;
+    float value = 0;                     // how much the actor NEEDS this goal, 0..1 (a medkit when hurt, ammunition when low, armour when unarmoured ...): survival pick-ups are weighed by it
+    float danger = 0;                    // Master-AI threat score for enemy goals; higher means kill this first
+};
+// Facts supplied by a game adapter for one live hostile.  The adapter does
+// not choose a target; it reports bounded combat facts and GamingAI ranks the
+// danger consistently for every demo-mode game.
+struct AIDemoEnemyFact {
+    float distance = 0, weaponRange = 0, damage = 0, attackCooldown = 1.0f;
+    float healthFraction = 1.0f, closingSpeed = 0;
+    bool visible = false, sameArea = true, boss = false, objective = false;
+};
+// Compact, value-only combat intent shared by demo adapters.  Games provide
+// observable facts; the Master AI owns the priority between completing the
+// objective, taking a shot, evading danger, and using a survival pickup.
+struct AIDemoCombatDecision {
+    bool engage = false;
+    bool evade = false;
+    bool useItem = false;
+    float threat = 0.0f;
 };
 struct AIDemoPlan {
     uint64_t goal = 0;
@@ -478,18 +500,150 @@ struct AIGroundVehicleState {
     bool tracked = false, artillery = false, visible = false;
 };
 
+// ---- VEHICLE INTELLIGENCE (Racing rivals, Street Race oncoming traffic, Street Thug traffic / police / autopilot cars).
+// NAVIGATION says where a vehicle must go (waypoints, racing line, lane); INTELLIGENCE decides how it gets there through the traffic around it:
+//   Observe -> Understand -> Predict -> Evaluate -> Decide -> Execute -> Reassess.
+// GamingAI::PlanVehicle is a PURE function of (memory, facts, profile): the game reports facts in a road-aligned frame (lat = lateral position, RIGHT of the vehicle's travel direction is +; along = distance
+// ahead of the vehicle, speed = velocity component along the vehicle's travel direction, negative when the other vehicle is oncoming) and executes the returned order through its normal vehicle
+// controls and physics - the brain never moves a vehicle itself.  No allocation, no globals touched (except the optional debug switch), so it is safe to call from worker threads when each
+// vehicle owns its memory and the neighbour list is an immutable snapshot.
+constexpr int kAIVehicleMaxNeighbours = 16, kAIVehicleMaxCandidates = 30, kAIVehicleFailSlots = 6, kAIVehicleStages = 8;
+enum class AIDriverType : uint8_t { DefensiveCivilian, ExperiencedCivilian, InexperiencedCivilian, AggressiveRacer, ProfessionalRacer, OpportunisticRacer, DefensiveRacer, RecklessRacer };
+// Driver character.  All fields 0..1 except reaction (seconds) and decisionRate (tactical decisions per second).  Difficulty scales competence (reaction, awareness, experience, decision speed), never speed.
+struct AIDriverProfile {
+    float aggression = 0.5f, patience = 0.5f, reaction = 0.35f, riskTolerance = 0.4f, overtakeConfidence = 0.5f, defensive = 0.5f;
+    float brakingConfidence = 0.8f, awareness = 0.7f, experience = 0.7f, decisionRate = 12.0f, recovery = 0.6f;
+};
+enum class AIManoeuvre : uint8_t { Cruise, Follow, Brake, EmergencyBrake, LaneShift, Overtake, Yield, Wait, Reverse, Recover };
+enum class AIOvertakePhase : uint8_t { None, Opportunity, Preparation, Commitment, Execution, Return, Complete };
+enum class AIVehicleReject : uint8_t { None, Collision, Physics, Boundary, Oncoming, Reserved, Count };
+// The physical capabilities the manoeuvres are judged against (real values from the vehicle's own physics model).
+struct AIVehicleBody {
+    float length = 4.5f, width = 1.8f;
+    float accel = 5.0f, brake = 9.0f;         // m/s^2 actually available (brake already includes tyre grip and surface)
+    float latRate = 4.0f;                     // fastest realistic sideways slide at the current speed (m/s)
+    float grip = 1.0f, damage = 0.0f;         // tyre grip coefficient, 0..1 damage (a damaged car brakes worse)
+};
+struct AIVehicleNeighbour {
+    float along = 0, lat = 0, latVel = 0, speed = 0, length = 4.5f, width = 1.8f;   // along: centre-to-centre, + ahead / - behind
+    int id = -1;
+    bool oncoming = false, stationary = false, stuck = false;
+    bool claimed = false; float claimLat = 0;                                         // the lateral position it has RESERVED (its committed manoeuvre target)
+    float priority = 0;                                                               // deadlock priority (waiting time + id tie-break), higher goes first
+};
+struct AIVehicleFacts {
+    int id = 0; float time = 0, dt = 0.016f;
+    AIVehicleBody body;
+    float lat = 0, latVel = 0, speed = 0;
+    float minLat = -6, maxLat = 6;            // physical corridor for the vehicle CENTRE (road edge / barrier minus half width)
+    float legalMinLat = -6, legalMaxLat = 6;  // corridor the vehicle normally keeps to; beyond it is the OPPOSING side
+    float desiredLat = 0, desiredSpeed = 20;  // what the navigation / racing line wants right now
+    float cornerK = 0;                        // 0..1 how tight the road ahead is: limits lateral deviation
+    float rearClear = 0;                      // free metres behind (for reversing)
+    float facingError = 0;                    // radians the vehicle points away from its travel direction
+    float lod = 0;                            // 0 important / near the player .. 1 distant: lowers the decision rate
+    bool racing = false, allowOpposing = false, mayReverse = true, grace = false;     // grace: a standing start / launch, where the field is meant to be packed
+    bool inContact = false, legitimateStop = false;                                   // touching another vehicle now; stopped on purpose (red light, bus stop)
+    const AIVehicleNeighbour* neighbours = nullptr; int count = 0;
+};
+struct AIVehicleDebug {
+    float ttc = 1.0e9f, bestScore = 0, confidence = 0;
+    uint8_t candidates = 0, viable = 0; uint16_t rejected[static_cast<int>(AIVehicleReject::Count)] = {};
+    uint32_t evaluations = 0, emergencies = 0, recoveries = 0;                      // full tactical evaluations run, emergency events, completed recoveries (processing-cost accounting)
+};
+struct AIVehicleOrder {
+    float targetLat = 0, targetSpeed = 0;     // lateral position to steer for and the speed to hold (negative while reversing)
+    AIManoeuvre manoeuvre = AIManoeuvre::Cruise; AIOvertakePhase overtake = AIOvertakePhase::None;
+    uint8_t stage = 0;                        // 0 free .. 8 (progressive recovery stage)
+    bool reverse = false, emergency = false, yield = false, replan = false, resetAllowed = false;
+    float confidence = 1.0f, ttc = 1.0e9f;
+};
+struct AIVehicleMemory {
+    bool started = false, emergency = false, forceThink = false;
+    float thinkT = 0, commitT = 0, cooldownT = 0, targetLat = 0, targetSpeed = 0, outLat = 0, outSpeed = 0;
+    AIManoeuvre manoeuvre = AIManoeuvre::Cruise; AIOvertakePhase overtake = AIOvertakePhase::None; int overtakeLead = -1;
+    uint8_t stage = 0; float stuckT = 0, movingT = 0, reverseT = 0, reverseCool = 0, reverseSide = 1.0f, yieldT = 0, lastDir = 0, flipT = 0; int flips = 0, reversals = 0;
+    float failLat[kAIVehicleFailSlots] = {}, failUntil[kAIVehicleFailSlots] = {}; int failNext = 0;
+    float winLat = 0, winUntil = 0, logT = 0;
+    float confidence = 1.0f; bool resetAllowed = false, replan = false, yieldNow = false;
+    AIVehicleDebug dbg;
+};
+struct AIVehicleDeadlockEntry { int id = 0; float waited = 0, escapeSpace = 0, rightOfWay = 0, urgency = 0; bool canReverse = false; };
+struct AIVehicleScenarioResult { const wchar_t* name = L""; bool passed = false; int collisions = 0; float resolveTime = 0, minGap = 0; uint32_t evaluations = 0, failedManoeuvres = 0; };
+
 enum class AIBoardGoal : uint8_t { Develop, KingSafety, Initiative, Endgame };
 struct AIBoardPlan {
     uint64_t request = 0, position = 0;
     int scene = 33, iq = 100, moveNumber = 1, purpose = 0;
     AIBoardGoal goal = AIBoardGoal::Develop;
     bool acknowledged = false, demo = false;
+    float humanCaptureRate = 0.25f, humanCentreRate = 0.5f;   // what the history has LEARNED about the human's habits (how often they capture / play toward the centre); Go's policy reads them
 };
 struct AIBoardCandidate {
     int from = -1, to = -1, promotion = 0, piece = 0, captured = 0;
     uint32_t flags = 0;                 // 1 capture, 2 check, 4 promotion, 8 castle
     float centre = 0;
     bool development = false;
+};
+// ---- GO (Ctrl+Alt+F6).  The game reports rule FACTS about one candidate stone (what it captures, how many liberties it leaves, whether it rescues or endangers a group, whether it
+// fills an own eye, where it sits); GamingAI owns the POLICY that turns the facts into a priority (ScoreGoMove) and decides when to pass (ShouldPassGo).  The game's Monte-Carlo
+// tree search uses the priority as its prior, so the strategy, the learned human profile and the opponent's character all act through this one class. ----
+constexpr int kBoardSceneGo = 39;                       // the scene id of Go (the chess scenes are 33..35)
+struct AIGoStyle { int aggr = 50, posi = 50, tact = 50, endg = 50, risk = 50; };      // the opponent's character (the same five numbers as the chess roster)
+struct AIGoMoveFacts {
+    int   point = -1, size = 19;                        // board index (y * size + x), board size
+    int   captured = 0;                                 // enemy stones this move captures
+    int   libertiesAfter = 0;                           // liberties of the placed stone's group afterwards
+    int   ownSaved = 0;                                 // own stones of a group in atari that this move rescues
+    int   enemyAtari = 0;                               // enemy stones this move leaves in atari
+    int   connects = 0;                                 // own groups it touches
+    int   lineFromEdge = 1;                             // 1 = edge line, 2 = second line, 3 = third ...
+    int   nearOwn = 0, nearEnemy = 0, emptyAround = 0;  // stones / empty points within two cells
+    float centre = 0.0f;                                // 0 at the corner .. 1 at the middle
+    bool  starPoint = false, fillsOwnEye = false, selfAtari = false, koTake = false, isPass = false;
+};
+// ---- HEARTS / RICKETY KATE (Ctrl+Alt+F7).  The game owns the rules (dealing, legal plays, tricks, scoring); GamingAI owns the POLICY: which legal card an opponent plays (ChooseHeartsCard) and
+// which three cards it passes (ChooseHeartsPass).  Cards are ids 0..51 = suit * 13 + rank (suits: 0 clubs, 1 diamonds, 2 spades, 3 hearts; rank 0 = two .. 12 = ace).  Every heart is one
+// point and the queen of spades (Rickety Kate, id 36) is thirteen.  Difficulty 0 EASY .. 3 EXPERT: weaker levels add noise and ignore which cards are gone, EXPERT counts cards. ----
+constexpr int kHeartsScene = 40;                        // the scene id of Hearts
+constexpr int kHeartsQueenSpades = 36;                  // Rickety Kate
+constexpr int kHeartsJackHearts  = 48;                  // Jack of Hearts (3 * 13 + 9): worth 5 points instead of 1, so a hand holds 12 + 5 + 13 = 30
+struct AIHeartsFacts {
+    int      hand[18] = {};                             // the cards held (ids)
+    int      handN = 0;
+    uint32_t legalMask = 0;                             // bit i = hand[i] may be played now (the game's rules; never empty)
+    int      trick[6] = {};                             // the cards already on the table this trick, in play order
+    int      trickN = 0;
+    int      playersLeft = 0;                           // players still to act after this one in the trick
+    int      ledSuit = -1;                              // -1 when this player leads
+    int      pointsOnTable = 0;                         // penalty points already in the trick
+    int      myScore = 0, bestOpponentScore = 0;        // running game scores (101 eliminates)
+    uint64_t playedMask = 0;                            // bit c = card c was already played this hand (card counting for the stronger levels)
+    bool     heartsBroken = false, firstTrick = false;
+    int      difficulty = 1;                            // 0 EASY, 1 NORMAL, 2 HARD, 3 EXPERT
+    float    noise = 0.0f;                              // a random number 0..1 from the caller (keeps the policy deterministic and allocation free)
+};
+struct AIHeartsPassFacts {
+    int hand[18] = {};
+    int handN = 0, difficulty = 1, myScore = 0;
+    float noise[18] = {};                               // one random number 0..1 per card, from the caller
+};
+// ---- BACKGAMMON (Ctrl+Alt+F8).  The game owns the rules (dice, legal steps, the must-play-both-dice rule, hitting, the bar, bearing off, gammons); GamingAI owns the POLICY: which of the
+// legal whole-turn plays a computer player makes (ChooseBackgammonTurn) and which single step the hint suggests.  The game lists every distinct position a legal turn can end in and the
+// policy scores each resulting position (race, hits, blots, made points, primes, the bar).  Positions use the board's absolute numbering: pt[1..24] > 0 = White checkers (they move 24 -> 1 and
+// bear off past 1), < 0 = Black checkers (they move 1 -> 24 and bear off past 24).  Difficulty 0 EASY .. 3 EXPERT: weaker levels add noise and ignore exposed blots. ----
+constexpr int kBackgammonScene = 41;                    // the scene id of Backgammon
+struct AIBgPosition {
+    int8_t pt[26] = {};                                 // index 1..24 used: +n = n White checkers, -n = n Black checkers
+    int8_t bar[2] = {};                                 // checkers on the bar: [0] White, [1] Black
+    int8_t off[2] = {};                                 // checkers borne off: [0] White, [1] Black
+};
+struct AIBackgammonFacts {
+    const AIBgPosition* cand = nullptr;                 // the positions the legal plays lead to (the game's rules; never empty when called)
+    int      candN = 0;
+    int      side = 0;                                  // who is choosing: 0 White, 1 Black
+    int      difficulty = 1;                            // 0 EASY, 1 NORMAL, 2 HARD, 3 EXPERT
+    float    noise = 0.0f;                              // a random number 0..1 from the caller (keeps the policy deterministic and allocation free)
 };
 struct AIBoardStatus {
     AIBoardPlan plan;
@@ -498,6 +652,260 @@ struct AIBoardStatus {
     int score = 0, depth = 0;
     bool ready = false, accepted = false, human = false, applied = false;
 };
+
+// ---- DOMINION (RTS) MASTER AI STRATEGY.  The game owns the rules (buildings, units, costs, fog); GamingAI owns the POLICY: which building the enemy commander builds next, when it
+// invests in its CITY (economy: extractors, refineries, supply depots, city halls), its ARSENAL (army production: barracks, factories, airfields, academies, armory ...) or its DEFENCES, and
+// WHEN it attacks the player.  PlanRtsStrategy is a PURE function of the facts: the game reports counts and power figures about once a second and carries out the plan.
+// The ids mirror the game's building enum (main.cpp static_asserts the count and the new entries).
+enum AIRtsB : int { kAiRtsFortress = 0, kAiRtsExtractor, kAiRtsBarracks, kAiRtsFactory, kAiRtsAirfield, kAiRtsTurret, kAiRtsRepair, kAiRtsRefinery, kAiRtsSensor, kAiRtsAABattery, kAiRtsBunker,
+                    kAiRtsMissile, kAiRtsHospital, kAiRtsHelipad, kAiRtsHangar, kAiRtsTech, kAiRtsWall, kAiRtsDepot, kAiRtsAcademy, kAiRtsArmory, kAiRtsWatch, kAiRtsCityHall,
+                    kAiRtsPower, kAiRtsDroneHub, kAiRtsShield, kAiRtsSiegeWorks,
+                    kAiRtsSilo, kAiRtsPillbox, kAiRtsHowitzer, kAiRtsSam, kAiRtsTesla, kAiRtsLaser, kAiRtsSpecOps, kAiRtsMechBay, kAiRtsAirbase, kAiRtsTrade, kAiRtsFoundry, kAiRtsFusion, kAiRtsBCount };
+struct AIRtsFacts {
+    int   level = 1, difficulty = 1, style = 1;             // difficulty 0 easy .. 3 brutal; style 0 BUILDER (economy + defence), 1 BALANCED, 2 RUSHER (army + early strikes)
+    int   have[kAiRtsBCount] = {}, building[kAiRtsBCount] = {};      // finished / under construction, per building kind
+    bool  unlocked[kAiRtsBCount] = {}, affordable[kAiRtsBCount] = {}, blocked[kAiRtsBCount] = {};   // prerequisite stands / the stockpile pays for it / no site could be found a moment ago
+    int   freeMines = 0;                                    // mining spots still free near the base (caps the extractor target)
+    int   unitsTotal = 0, unitCap = 80, armyUnits = 0;
+    float armyPower = 0.0f;                                 // the combined strength of the fighting units
+    float enemyPower = 0.0f;                                // what the AI believes the player fields (seen units, remembered, with a floor that grows with the level)
+    float enemyDefensePower = 0.0f;                          // remembered strength of visible defences around the player's fortress
+    float enemyAirShare = 0.0f;                             // 0..1: how much of that is aircraft
+    float gold = 0.0f, copper = 0.0f, silver = 0.0f;
+    float sinceAttack = 0.0f;                               // seconds since the last wave left
+    float enemyFortHp = 1.0f, ownFortHp = 1.0f;             // fortress health fractions (0..1)
+    bool  underThreat = false;                              // player units are near the AI base
+    float time = 0.0f;                                      // seconds this level has run (strategic weapons are held back early on)
+    bool  playerFound = false;                              // the commander has located the player's base (no wave marches before that)
+    int   wavesSent = 0;                                    // attack waves already launched this level
+    bool  siloNeedsWarhead = false;                         // a finished NUCLEAR SILO stands empty and idle
+};
+struct AIRtsPlan {
+    int   build = -1;                                       // the building kind to start now (-1 = nothing: saving up, busy or nothing is needed)
+    int   focus = 0;                                        // 0 city, 1 arsenal, 2 defences (what the commander is investing in)
+    bool  saving = false;                                   // the wanted building is not affordable yet: wait rather than spend on something else
+    bool  attack = false;                                   // launch a wave now
+    float attackFraction = 1.0f;                            // share of the army that goes (the rest stays home)
+    bool  recall = false;                                   // pull idle units back to defend
+    float antiAir = 0.15f;                                  // 0..1: how much of the next production should be anti-aircraft
+    bool  reserve = false;                                  // saving for the nuclear programme: most producers should hold back so the stockpile can grow
+    int   wantScouts = 1;                                   // scouts that should be out (several while the player is still hidden)
+    bool  press = false;                                    // survivors of earlier waves keep driving at the player's keep instead of standing idle
+};
+// DOMINION RECONNAISSANCE.  The map is cut into 8 x 8 sectors; the core picks which one a scout should search next.
+struct AIRtsScoutFacts {
+    float homeX = 0.0f, homeZ = 0.0f, mapSize = 128.0f;     // the commander's keep, and the square map's edge length in tiles
+    float unitX = 0.0f, unitZ = 0.0f;                       // the scout asking
+    uint64_t searched = 0, claimed = 0;                     // sectors already looked at / being searched by another scout
+};
+// DOMINION NUCLEAR STRIKE.  The game lists what a warhead could hit: the enemy's assets with a POSITIVE value, the commander's own with a NEGATIVE one.  PlanRtsNuke (pure, allocation-free) picks
+// the centre that destroys the most net value, and says whether to fire now.  Fixed capacity: the game stops adding entries when the list is full.
+constexpr int kAiRtsNukeMax = 160;
+struct AIRtsNukeMark { float x = 0.0f, z = 0.0f, value = 0.0f; };
+struct AIRtsNukeFacts {
+    int level = 1, difficulty = 1, count = 0;
+    float time = 0.0f, radius = 10.0f;                      // seconds this level has run; the warhead's blast radius in tiles
+    AIRtsNukeMark mark[kAiRtsNukeMax];
+};
+struct AIRtsNukePlan { bool launch = false; float x = 0.0f, z = 0.0f, score = 0.0f; };
+struct AIRtsProductionFacts {
+    int producer = -1;                                      // AIRtsB id of the completed building asking what to train
+    int wantScouts = 1;
+    int workers = 0, armyUnits = 0, scouts = 0;
+    bool hasTech = false, hasPower = false;
+    float antiAir = 0.15f, enemyDefensePower = 0.0f, rollA = 0.0f, rollB = 0.0f; // visible base defences inform siege production; supplied rolls keep the policy pure
+};
+// ---- STREET THUG POLICE (Ctrl+Alt+F4).  The game reports FACTS (what the thug did, where the thug and each unit are); GamingAI owns the policy: how much heat a crime earns, how many
+// units answer, what each unit is ordered to do, and how the department LEARNS the thug's habits (the way he runs, how fast, how often he got away) so later pursuits cut him off. ----
+enum class AICrime : uint8_t { Shot, Assault, Kill, CarTheft, HitRun, CopHit, CopKill, BreakIn, Robbery, Alarm, Explosion };
+enum class AIPoliceRole : uint8_t { Pursue, Intercept, Block, Flank, Ram, Surround, Search, Hold };
+struct AIPoliceFacts {
+    float px = 0, py = 0, pvx = 0, pvy = 0, speed = 0;      // the thug (ground plane) and his speed
+    bool inVehicle = false, visible = false, inBuilding = false;
+    int wanted = 0, level = 1;
+    float aggression = 1.0f;                                  // the player's police-aggression setting (0.6 - 1.5)
+    float sinceSeen = 0, lastX = 0, lastY = 0;                // seconds since a unit last saw him and where
+    float alarmAge = 0;
+};
+struct AIPoliceUnit { float x = 0, y = 0, vx = 0, vy = 0; bool car = true; int slot = 0, squad = 1; };
+struct AIPoliceOrder { AIPoliceRole role = AIPoliceRole::Pursue; float targetX = 0, targetY = 0, speedScale = 1.0f, reaction = 0.5f; bool ram = false, shoot = false; };
+struct AIPoliceMemory {                                     // what the department has learned in this session
+    float headX = 0, headY = 1, avgSpeed = 0, cunning = 0;  // the thug's smoothed escape heading, his usual speed, how sharp the force has become (0 - 1)
+    int losses = 0, encounters = 0;
+};
+
+// A DRIVER'S RECOVERY MEMORY: when a car is wedged it can try one of three manoeuvres - 0 BACK UP straight first, 1 swing forward with the wheel hard over, 2 back up with the wheel hard over.
+// Each attempt is scored (did the car get rolling again?) and the running value of each manoeuvre is learned, so the drivers settle on what works (backing up first is the prior).
+// THE MASTER AI'S PROBLEM SOLVER.  A bot that is commanding a move but whose actor is not getting anywhere (a wall, a prop, a corner, a crowd) has a PROBLEM; this works out a SOLUTION instead of pressing
+// on: it watches the progress of the actor, and when it has stalled for a second it tries one of four fixes - sidestep left, sidestep right, back off, or a detour toward a point off to one side - for
+// about 0.9 s, then judges whether the actor got free.  The success rate of each fix is LEARNED (a running value per fix, epsilon-greedy, shared by every game), and after six failed attempts in a
+// row the problem is declared unsolvable (`abandon`: the caller should drop that goal and plan another) with a cool-down before it starts again.
+enum class AIFix : uint8_t { Direct = 0, SideLeft, SideRight, BackOff, Detour };
+// THE GOAL SOLVER (one level above the movement solver): a bot that is working through a task but whose PROGRESS SIGNATURE has stopped changing (completed items, distance records, sustained lock work ...) has
+// a problem with the TASK itself.  After eight seconds of nothing it picks a different STRATEGY - re-plan the route, EXPLORE somewhere new, take a VEHICLE, FIGHT whatever is in the way, or RECOVER
+// (heal / lie low) - and holds it for ten seconds.  If the signature moves, that strategy is credited, otherwise it is blamed and a different one is tried next (never the same one twice running).  The
+// value of each strategy is learned (running average, epsilon-greedy) and shared by every game that uses it.
+enum class AIGoalFix : uint8_t { None = 0, Reroute, Explore, Vehicle, Fight, Recover };
+struct AIGoalMemory { float value[5] = { 0.60f, 0.50f, 0.50f, 0.50f, 0.40f }; int tries[5] = { 0, 0, 0, 0, 0 }, wins[5] = { 0, 0, 0, 0, 0 }; };
+struct AIGoalWatch { long sig = -1; float stallT = 0, fixT = 0; AIGoalFix fix = AIGoalFix::None; int lastFix = -1, fails = 0; bool fresh = false; };
+// Progress is a high-water mark: pacing, losing cash and restarting an interaction
+// must not reward a recovery. Reset this transient state when the mission changes.
+struct AIMissionProgress {
+    long signature = 0;
+    int completed = -1;
+    float bestDistance = 1.0e9f, bestWork = 0;
+};
+struct AIMissionNavigation {
+    AINavigationMemory trail;
+    std::array<float, 16> value{};
+    float sampleT = 0, startX = 0, startY = 0, holdT = 0;
+    int action = -1;
+};
+struct AIStreetAvoidanceMemory { float side = 0, clearTime = 0; };
+// STREET THUG - THE LOOP GUARD (attract mode).  Whatever the cause (goals that flip, an unreachable target, a wedge, an in-and-out-of-doors cycle), a bot that stays in one small area
+// without achieving anything must be got out of it.  The game reports where he is and what counts as progress; GuardStreetLoop decides when he is looping and escalates: break out to a
+// far place and leave the job alone for a while, then (in a car) get out, and as the last resort move him somewhere else.  Fixed memory, no allocation.
+struct AIStreetLoopFacts {
+    float x = 0, z = 0, dt = 0;
+    uint32_t area = 0;                          // changes when he goes in / out of a building, floor or car
+    long progress = 0;                          // changes only when something was achieved (job step, score step)
+    bool indoors = false, inCar = false;
+    bool working = false;                       // holding on an item or shooting: standing still is expected
+    bool arrived = false;                       // reached the break-out destination
+};
+struct AIStreetLoopMemory {
+    static constexpr int Samples = 96;          // one position a second
+    std::array<float, Samples> x{}, z{};
+    std::array<uint8_t, Samples> busy{};
+    std::array<float, 6> changeAt{};            // when the last area changes happened
+    int count = 0, next = 0, changeNext = 0, changes = 0, strikes = 0;
+    float clock = 0, sampleT = 0, breakT = 0, shelveT = 0, calmT = 0, centreX = 0, centreZ = 0;
+    uint32_t area = 0;
+    long progress = 0;
+    bool primed = false;
+};
+struct AIStreetLoopOrder {
+    bool breakOut = false;                      // head for a far destination, ignoring the job and other detours
+    bool fresh = false;                         // a new break-out starts this frame: choose a new destination
+    bool shelve = false;                        // leave the current job target alone for now
+    bool leaveCar = false;                      // the car is part of the problem: stop and get out
+    bool relocate = false;                      // last resort: put him somewhere else (or out of the building)
+    int strikes = 0;
+    float centreX = 0, centreZ = 0;             // the middle of the loop being escaped
+};
+// STREET THUG - FINISH WHAT YOU START (attract mode, indoors).  Once he is working on an item he stays on it until it is done, and once he has begun an objective in a building he
+// neither wanders off to other things nor leaves until it is complete.  Both lapse only if the work stops making progress, so an impossible task cannot trap him.
+struct AIStreetWorkFacts {
+    float dt = 0;
+    bool inBuilding = false;
+    bool objectiveHere = false;                 // an unfinished objective that is done in this building
+    int objective = -1, have = 0;               // which one, and how much of it is done
+    float work = 0;                             // seconds of work on the current item
+    bool atItem = false;                        // something workable is within reach
+};
+struct AIStreetWorkMemory { int objective = -1, have = 0; float work = 0, itemIdle = 0, idle = 0; bool started = false; };
+struct AIStreetWorkOrder {
+    bool holdItem = false;                      // stand and keep working (shoot back if need be, but do not move)
+    bool finishHere = false;                    // stay on this objective: no detours, no leaving
+};
+// May a car leave junction (ix, iz) towards direction exit (0 +x, 1 +z, 2 -x, 3 -z)?  Supplied by the game for SelectStreetRouteExit.
+using AIStreetExitTest = bool (*)(const void* context, int ix, int iz, int exit);
+// STREET THUG - DELIVERY WATCHDOG: the best distance to the garage so far and how long since it improved.
+struct AIStreetDeliveryMemory { float best = 1.0e9f, idle = 0; int rescues = 0; };
+// Is the straight walk from the actor to (x, z) clear?  Supplied by the game for SelectStreetPathPoint.
+using AIStreetSegmentTest = bool (*)(const void* context, float x, float z);
+struct AIStreetShop { int building = -1; float x = 0, z = 0; };
+struct AIStreetSupplyMemory { int target = -1; float nextVisit = 12; bool serviced = false; };
+struct AIStreetSupplyFacts {
+    float x = 0, z = 0, time = 0;
+    int cash = 0, upgrade = -1, upgradeCost = 0, ammoWeapon = -1, ammo = 0, pack = 1;
+    bool insideShop = false, threatened = false, delivery = false, needsGun = false;
+};
+struct AIStreetSupplyOrder { int building = -1, buyWeapon = -1, buyAmmo = -1; bool leave = false; };
+// SAFEHOUSE VISITS (Street Thug): the facts the policy needs - how hurt the thug is, his armour, whether his current gun is short of ammunition, his cash, the police situation and the distance
+// (metres) to the nearest safehouse.  The order says whether to walk to it now (goTo) and whether to use it this instant (useNow).
+struct AIStreetSafehouseFacts {
+    float hpFrac = 1.0f, armor = 0.0f, distance = 1.0e9f, policeSeeT = 0.0f;
+    int cash = 0, wanted = 0;
+    bool hunted = false, inVehicle = false, recovering = false, ammoLow = false;
+};
+struct AIStreetSafehouseOrder { bool goTo = false, useNow = false; };
+// GANG vs POLICE (Street Thug, outdoors): a gang member whom a policeman can see runs from him, breaks the line of sight by getting behind cover, and then keeps still for a while; the police,
+// in turn, chase a gang member they can see.  The game supplies the sightlines (is a cop looking at him, which candidate spots are hidden from that cop); the policy lives here.
+struct AIStreetGangFacts {
+    bool copSees = false;                       // a policeman has a clear line to him
+    float copDist = 1.0e9f, awayX = 0.0f, awayZ = 0.0f;       // distance to that cop and the unit direction AWAY from him
+    float selfX = 0.0f, selfZ = 0.0f, hideX = 0.0f, hideZ = 0.0f, holdT = 0.0f, dt = 0.0f;
+    bool hasHide = false;                       // a hiding spot has been chosen (hideX, hideZ)
+};
+enum class AIStreetGangAct : uint8_t { None, Flee, Hold };
+// THE MASTER AI'S PRIORITIES ON THE STREET (Street Thug): 1 = the current task (the job objective, including its car / escape steps), 2 = the police (avoid them) and the safehouse, 3 = everything
+// else (shopping, then free-roam wandering).  PlanStreetPriority picks which of these the bot heads for this frame.
+enum class AIStreetGoal : uint8_t { Objective, Safehouse, Evade, Shopping, Wander };
+struct AIStreetPriorityFacts {
+    bool haveObjective = false;            // the live objective has somewhere to go (a car, a job door, the escape point)
+    bool hunted = false, safehouseWanted = false, shoppingWanted = false, vehicleAvailable = false;
+    float hpFrac = 1.0f, safehouseDist = 1.0e9f; int cash = 0;
+};
+// THE MASTER AI'S STREET TACTICS (Street Thug, on foot): against guards, gang members and police the thug does not just walk through fire.  He weighs the fight (can he kill them before they kill
+// him?), then EVADES to ground none of them can see, or REPOSITIONS to a spot that sees one target from a good range while the others cannot see it, and ATTACKS from there.  The game supplies
+// facts (the hostiles, line-of-sight flags, candidate spots with their exposure); every decision and the commitment timers live in GamingAI.
+enum class AIStreetTacticMode : uint8_t { None, Evade, Reposition, Attack };
+struct AIStreetTacticThreat { int id = -1; float x = 0, z = 0, range = 8, dps = 5, hp = 50; bool sees = false, los = false, cop = false, boss = false; };       // los: a clear shot line between him and the thug
+struct AIStreetTacticFacts { float x = 0, z = 0, hp = 100, maxHp = 100, weaponRange = 8, weaponDps = 10, dt = 0; bool hasAmmo = true, melee = false; };
+struct AIStreetTacticSpot { float x = 0, z = 0; bool clear = false, seesTarget = false; int exposure = 0; };       // exposure: how many hostiles have a line to this spot
+struct AIStreetTacticMemory { AIStreetTacticMode mode = AIStreetTacticMode::None; int targetId = -1; float modeT = 0, spotT = 0, spotX = 0, spotZ = 0; bool haveSpot = false; };
+struct AIStreetTacticOrder { AIStreetTacticMode mode = AIStreetTacticMode::None; int target = -1; bool fire = false, sprint = false, wantSpots = false, haveGoal = false; float goalX = 0, goalZ = 0, centerX = 0, centerZ = 0; };
+struct AIStreetGangOrder { AIStreetGangAct act = AIStreetGangAct::None; float goalX = 0, goalZ = 0, speedK = 1.0f, holdT = 0.0f; bool pickHide = false, clearHide = false; };
+struct AIStreetVehicleTask
+{
+    bool delivery = false, markedVehicle = false, hunted = false, escapeObjective = false;
+    bool inVehicle = false;
+    int vehicle = -1;
+    float dt = 0;
+    float distance = 0, completionRadius = 8;
+    float damage = 0;                           // the car's damage, 0 (new) .. 1 (wrecked): smoke starts at 0.5, fire at 0.78, then the burn eats what is left
+};
+// Vehicle transitions need hysteresis: without it, a recently exited nearby car can
+// immediately win the next on-foot plan and cause an endless enter/exit cycle.
+struct AIStreetVehicleMemory
+{
+    float enterLock = 0, rideHold = 0;
+    int vehicle = -1;
+    bool wasInVehicle = false;
+};
+struct AIStreetVehicleOrder
+{
+    bool escape = false, recoverMarked = false, stop = false, allowEnter = true, allowExit = true;
+    bool abandon = false;                       // the car is too damaged to keep driving: stop and get out before it explodes
+    float pace = 1.3f;
+};
+struct AIStreetRampFacts
+{
+    float directDistance = 0, policeDistance = 1.0e9f, dt = 0;
+    bool hunted = false, onFreeway = false, hasTarget = false;
+};
+struct AIStreetRampCandidate
+{
+    float junctionX = 0, junctionZ = 0, groundX = 0, groundZ = 0;
+    float toRamp = 0, goalDistance = 0, policeDistance = 1.0e9f;
+    bool clear = false;
+    bool entry = true;      // the game's rules let a ground car CLIMB this ramp (only some ramps are entrances; every ramp can be used to come down)
+};
+struct AIStreetRampMemory { int candidate = -1; float hold = 0; bool onFreeway = false; };
+struct AIStreetRampOrder { int candidate = -1; bool useRamp = false; };
+struct AIStreetEdgeFacts
+{
+    float x = 0, z = 0, vx = 0, vz = 0, forwardX = 0, forwardZ = 1;
+    float goalX = 0, goalZ = 0, mapSize = 0, dt = 0;
+    int direction = 0; bool driving = false, oppositeClear = false;
+};
+struct AIStreetEdgeMemory { float hold = 0, targetX = 0, targetZ = 0; int direction = 0; bool active = false; };
+struct AIStreetEdgeOrder { float targetX = 0, targetZ = 0; int direction = 0; bool turnAround = false; };
+struct AIProblemMemory { float value[4] = { 0.55f, 0.55f, 0.65f, 0.60f }; int tries[4] = { 0, 0, 0, 0 }, wins[4] = { 0, 0, 0, 0 }; };
+struct AIStall { bool init = false; float ax = 0, ay = 0, aT = 0, stallT = 0, fixT = 0, sx = 0, sy = 0, dx = 0, dy = 0, cooldown = 0; AIFix fix = AIFix::Direct; int attempts = 0; };
+struct AIMoveAdvice { bool override = false, abandon = false; float mx = 0, my = 0; AIFix fix = AIFix::Direct; };
+struct AIUnstickMemory { float value[3] = { 0.70f, 0.40f, 0.55f }; int tries[3] = { 0, 0, 0 }, wins[3] = { 0, 0, 0 }; };
 
 // ================================================================================================
 //  SPACE DOGFIGHT POLICY (System Explorer).  Value-only: the game adapter measures the target in the pilot's LOCAL frame (x right, y up, z forward) and executes the returned stick orders.
@@ -591,6 +999,31 @@ struct AISpaceMemory {
     std::array<int, 6> rejId{}; std::array<uint8_t, 6> rejKind{}; std::array<float, 6> rejUntil{}; int nextRej = 0;
     uint32_t decisions = 0, stalls = 0;
 };
+// ---- FACTION POLITICS (System Explorer galaxy) ----
+// The galaxy's powers each hold one of eight political STANCES.  The game (the adapter) reports FACTS - how many systems each faction holds, how many lanes join each pair of territories, what ships did
+// to each other - and GamingAI owns the policy: how relations drift, which stance a faction adopts, who allies with whom, who fights whom, and how a border system's influence erodes or recovers.
+// Everything is a fixed-size array (no allocation) and every query is O(1); the step runs once every few seconds, not per frame.
+enum class AIFactionStance : uint8_t { Anarchy = 0, Hostile, Deceiving, Neutral, Welcoming, Friendly, Curious, War };
+constexpr int kAIFactionMax = 16;
+struct AIFactionWorld {
+    float rel[kAIFactionMax][kAIFactionMax] = {};        // rel[a][b]: how faction a feels about b (-100 hated .. +100 devoted); not necessarily mutual
+    float base[kAIFactionMax][kAIFactionMax] = {};       // the long-term feeling rel drifts back toward (history and temperament)
+    float aggression[kAIFactionMax] = {}, deceit[kAIFactionMax] = {}, curiosity[kAIFactionMax] = {};     // 0..1 temperament traits
+    float chaos[kAIFactionMax] = {}, chaosBase[kAIFactionMax] = {};   // 0..1 instability (rises when territory is lost, settles back to its base); above 0.62 the faction is in ANARCHY
+    float power[kAIFactionMax] = {};                     // territory held (system count)
+    float holdT[kAIFactionMax] = {}, warT[kAIFactionMax] = {};    // seconds before the stance may change again / how long the current war has lasted
+    AIFactionStance stance[kAIFactionMax] = {};
+    int8_t ally[kAIFactionMax] = {}, foe[kAIFactionMax] = {};     // the current ally / main enemy (-1 none)
+    float calmT = 0;                                     // seconds of opening calm left: while positive every faction is NEUTRAL, nobody fights and no quarrel is declared (relations still evolve underneath)
+    int count = 0; uint32_t rng = 1;
+};
+// What the game measured about one border system (an owned system next to a hostile territory): used by TerritoryDelta.
+struct AITerritoryFacts {
+    int owner = 0, attacker = 0;                         // the faction holding the system / the neighbouring faction pressing hardest
+    float influence = 70.0f;                             // the owner's grip on the system, 0..100
+    int attackerLinks = 0, attackerAllyLinks = 0, ownerLinks = 0, ownerAllyLinks = 0;     // linked systems held by the attacker / its ally / the owner / its ally
+    int danger = 0;                                      // the system's danger level 0..5
+};
 struct AISpaceOrders {
     AISpaceMode mode = AISpaceMode::Patrol; AISpaceReason reason = AISpaceReason::Idle;
     int targetContact = -1;                    // index into the contact array to fight / evade (Engage, Evade)
@@ -599,6 +1032,1420 @@ struct AISpaceOrders {
     float threat = 0, strength = 1, fightRatio = 0;
 };
 
+//==============================================================================
+// Strategic Intelligence and Adaptive Learning System (SIALS) - Phase 1
+//
+// A game-independent strategic layer that sits ABOVE the existing GamingAI planners
+// (PlanStreetTactics, PlanMissionMove, PlanSpaceMission ...). Those planners keep
+// executing individual actions; this layer decides WHICH objective the agent is
+// pursuing, validates incoming instructions, suspends / resumes / retries work and
+// explains every decision.
+//
+// Phase 1 contents:
+//   - AI instruction processing (validate, acknowledge, reject, defer, suspend,
+//     cancel, complete, resume)
+//   - hierarchical objective -> task decomposition (fixed capacity, no allocation)
+//   - 11-state task lifecycle with resume data (progress, step, executed time)
+//   - weighted utility scoring with priority bands, aging (anti-starvation),
+//     commitment thresholds, minimum execution time and switch hysteresis
+//   - retry / cooldown / replanning handling
+//   - event driven re-evaluation plus a configurable evaluation interval
+//   - [MasterAI] diagnostics through debug.logLevelMessage and a decision explainer
+//
+// Games own one AIStrategyManager per agent. A game supplies only facts
+// (StratContext flags and normalised values), instructions and task specs, and it
+// executes the resulting StratDecision with its existing movement / combat code.
+// Game-specific tuning lives in StratConfig presets, never in the core logic.
+//
+// Threading: every public method takes one internal mutex. Critical sections are
+// bounded by the fixed capacities below (8 objectives x 8 steps), i.e. a few
+// microseconds, so any thread may submit instructions while the owner updates.
+//==============================================================================
+constexpr int kStratMaxObjectives = 8;                  // live + recently ended objectives held per agent
+constexpr int kStratMaxSteps = 8;                       // tasks (steps) per objective
+constexpr int kStratMaxDeps = 4;                        // objective dependencies per instruction
+constexpr int kStratEndedRing = 32;                     // remembered outcomes, used to resolve dependencies
+
+// Condition bits shared by every game. Games add their own from StratFlag::GameBase upwards.
+namespace StratFlag {
+    constexpr uint32_t Incapacitated = 1u << 0;         // the agent can no longer act
+    constexpr uint32_t InCombat = 1u << 1;
+    constexpr uint32_t InPursuit = 1u << 2;             // police / enemy pursuit active
+    constexpr uint32_t AtDestination = 1u << 3;
+    constexpr uint32_t ResourcesReady = 1u << 4;
+    constexpr uint32_t ObjectiveDone = 1u << 5;
+    constexpr uint32_t PursuitCleared = 1u << 6;
+    constexpr uint32_t InVehicle = 1u << 7;
+    constexpr uint32_t GameBase = 1u << 16;             // first bit free for game specific conditions
+}
+
+enum class StratGame : uint8_t { Generic, StreetThug, SoldierOn, SpaceExplorer, NeonArena };
+// Priority categories: Critical = survival / mandatory interruption ... Background = learning, upkeep.
+enum class StratPriority : uint8_t { Background = 0, Low, Medium, High, VeryHigh, Critical };
+enum class StratSource : uint8_t { Script, Mission, JobManager, Dialogue, Player, Squad, Environment, Agent, MasterAI, Count };
+enum class StratTaskState : uint8_t { Pending, Ready, Evaluating, Executing, Blocked, Interrupted, Suspended, Completed, Failed, Cancelled, Replanning };
+enum class StratAck : uint8_t { Accepted, Deferred, Rejected };
+enum class StratReject : uint8_t { None, Invalid, Duplicate, CapacityFull, UnknownDependency, DependencyFailed, TooManySteps, NoSteps, Unauthorised };
+enum class StratEnd : uint8_t { None, Completed, Expired, ConditionFailed, TimedOut, RetryLimit, DependencyFailed, BlockedTimeout, Cancelled, Unrecoverable };
+// Why the current objective is the current objective (changes only when the selection changes).
+enum class StratReason : uint8_t { Idle, OnlyCandidate, HighestScore, Preempted, Resumed, ObjectiveComplete, TaskFailedRetry };
+// Why a better-scoring candidate did NOT take over (None when nothing is being held back).
+enum class StratHold : uint8_t { None, NonInterruptible, MinExecuteTime, SwitchCooldown, Hysteresis, CriticalActive };
+
+//------------------------------------------------------------------------------
+// SIALS Phase 2 - threat assessment, personality and failure analysis types
+//------------------------------------------------------------------------------
+constexpr int kStratMaxThreats = 16;                    // hostile / neutral entities assessed per call
+constexpr int kStratFailureKinds = 11;                  // StratFailure categories (without None)
+constexpr int kStratPenalties = 16;                     // temporarily discouraged (objective kind, task kind) pairs
+constexpr int kStratFailureHistory = 8;                 // recent failure records kept for diagnostics / learning
+
+enum class StratEntityClass : uint8_t { Hostile, Neutral, Friendly };
+// What the agent should do about the current threat picture. Advisory: the game's own systems execute it.
+enum class StratResponse : uint8_t { Monitor, Defend, Engage, RequestAssistance, ChangeTarget, Disengage, Relocate, Retreat, SuspendObjective };
+enum class StratFailure : uint8_t { None, NoMovement, RepeatedNavigation, RepeatedCollision, RepeatedAction, ObjectiveTimeout, InvalidTarget, UnavailableResources, ConflictingInstructions, Unreachable, ExcessiveInterruption, StateLoop };
+// Suggested recovery; the adapter maps it onto its existing stall / unstick / route code.
+enum class StratRecovery : uint8_t { None, Repath, Unstick, BackOff, AlternativeAction, Replan, ChooseNewTarget, Replenish, HoldCommitment, BreakLoop };
+// Telemetry the game reports so failures can be recognised (movement is read from StratContext).
+enum class StratEventKind : uint8_t { NavigationRequest, Collision, ActionFailed, ActionSucceeded, InvalidTarget, ResourceUnavailable, Unreachable, StateTransition };
+enum class StratArchetype : uint8_t { Balanced, Reckless, Cautious, Opportunistic, Disciplined, Defensive, Aggressive, Inexperienced, Adaptive };
+
+// Thirteen behavioural traits, 0..1. They bias strategy scoring and threat responses; core intelligence stays intact
+// because every trait is clamped to 0.05..0.95 and its effect is bounded.
+struct StratPersonality {
+    float aggression = 0.5f, caution = 0.5f, confidence = 0.5f, patience = 0.5f, riskTolerance = 0.5f, loyalty = 0.5f, persistence = 0.5f;
+    float curiosity = 0.5f, discipline = 0.5f, selfPreservation = 0.5f, resourceConservation = 0.5f, adaptability = 0.5f, cooperation = 0.5f;
+    void Clamp();
+    static StratPersonality Preset(StratArchetype archetype);
+    // A preset with a small deterministic per-agent variation (amount 0..0.2) so a crowd does not behave identically.
+    static StratPersonality Varied(StratArchetype archetype, uint32_t seed, float amount = 0.08f);
+};
+
+// Scoring modifiers derived once from the personality (see AIStrategyManager::SetPersonality).
+struct StratMods { float riskShift = 0, survivalMul = 1, costMul = 1, rewardMul = 1, commitMul = 1; int retryBonus = 0; };
+
+// One perceived entity, as filled in by the game from what the agent legitimately knows. All 0..1 values are abstract
+// gameplay attributes, not engine specifics.
+struct StratThreatEntity {
+    int id = -1;
+    StratEntityClass cls = StratEntityClass::Hostile;   // friendly and neutral entities are protected: never a target, never a threat
+    uint8_t hostility = 3;                              // 0 none, 1 potential, 2 suspicious, 3 active hostile, 4 critical combat threat
+    bool engaged = false;                               // currently fighting the agent
+    bool eligible = true;                               // the game's combat rules allow targeting it
+    bool elite = false;                                 // boss / elite classification
+    float difficulty = 0.3f;                            // game defined enemy difficulty
+    float recentDamage = 0;                             // damage it recently dealt to the agent
+    float missionImportance = 0;                        // scripted importance of this entity to the mission
+    float vulnerability = 0.5f;                         // how exposed the agent is to it (range, line of sight, weapon match)
+    float confidence = 1.0f;                            // observation confidence
+    float distance = 0.5f;                              // 0 adjacent .. 1 far; only a minor factor, never "nearest wins"
+    float x = 0, y = 0, z = 0;
+};
+struct StratThreatRecord { int id = -1; float score = 0; int level = 0; bool eligible = false, isTarget = false; };
+struct StratThreatAgent { float health = 1, resources = 1, objectiveImportance = 0; bool objectiveInterruptible = true, alliesNearby = false; };
+struct StratThreatReport {
+    bool valid = false;
+    int overallLevel = 0;                               // 0 none, 1 potential, 2 suspicious, 3 active hostile, 4 critical combat threat, 5 survival emergency
+    float overallThreat = 0;                            // 0..1 combined danger
+    int hostileCount = 0;
+    int targetId = -1; float targetScore = 0; int targetLevel = 0; bool targetChanged = false;
+    StratResponse response = StratResponse::Monitor;
+    bool suspendObjective = false;                      // advisory: the current objective should be put on hold
+    bool anyEngaged = false;
+};
+struct StratThreatConfig {
+    float wHostility = 0.25f, wEngaged = 0.15f, wDifficulty = 0.15f, wDamage = 0.15f, wElite = 0.10f, wMission = 0.10f, wVulnerability = 0.10f, wProximity = 0.05f;
+    float levelCut[4] = { 0.20f, 0.35f, 0.50f, 0.70f }; // score needed for level 1..4 (hostility can raise a level, never lower it)
+    float targetMinHold = 2.0f;                         // seconds a target is kept before a better one may replace it
+    float switchMargin = 0.15f;                         // score lead a challenger needs
+    float emergencyHealth = 0.25f;                      // below this health an active threat is a survival emergency (level 5)
+    float confidenceMin = 0.20f;                        // below this an observation is too uncertain to target
+    float engageThreshold = 0.20f;                      // advantage needed before engaging is justified
+    float responseHold = 1.5f;                          // seconds a response is kept unless the threat escalates
+    float staleTime = 2.0f;                             // a threat report older than this no longer feeds the strategy
+    uint8_t targetPolicy = 0;                           // target selection: 0 balanced (highest threat), 1 weakest first, 2 strongest first, 3 closest first, 4 mission first
+};
+
+// Evaluates hostile entities, keeps a committed combat target and recommends a response. Usable on its own or through
+// AIStrategyManager::AssessThreats. Not thread safe by itself (the manager serialises access).
+class StratThreatAssessment {
+public:
+    StratThreatAssessment() { Reset(); }
+    void Reset();
+    StratThreatReport Assess(const StratThreatEntity* entities, int count, const StratThreatAgent& agent, const StratPersonality& personality, const StratThreatConfig& config, float now);
+    int GetRecords(StratThreatRecord* out, int capacity) const;
+    static float ScoreEntity(const StratThreatEntity& entity, const StratThreatConfig& config);
+private:
+    StratThreatRecord m_records[kStratMaxThreats];
+    int m_count = 0, m_target = -1, m_lastLevel = 0;
+    float m_targetSince = -1000.0f, m_responseSince = -1000.0f;
+    StratResponse m_response = StratResponse::Monitor;
+};
+
+// One recognised failure, kept in a short history for diagnostics and (later) the learning system.
+struct StratFailureRecord {
+    uint32_t objectiveId = 0; StratFailure kind = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    int objectiveKind = -1, taskKind = -1, step = -1;
+    uint32_t flags = 0; float threat = 0, health = 1, time = 0; bool escalated = false;
+};
+
+// A condition over the context flags: all `set` bits on, all `clear` bits off, and (when `any` is
+// non zero) at least one `any` bit on. An empty condition is "met" as a precondition and "not
+// defined" as a completion / failure condition.
+struct StratCondition {
+    uint32_t set = 0, clear = 0, any = 0;
+    bool Defined() const { return (set | clear | any) != 0; }
+    bool Met(uint32_t flags) const { return (flags & set) == set && (flags & clear) == 0 && (any == 0 || (flags & any) != 0); }
+};
+
+// The blackboard snapshot the game hands to Update(). Phase 1 carries the core facts; later phases
+// (environment, threats, memory) extend it without changing the manager's interface.
+struct StratContext {
+    uint32_t flags = 0;                                 // StratFlag bits + game bits
+    float threat = 0;                                   // 0..1 overall danger around the agent
+    float health = 1;                                   // 0..1
+    float resources = 1;                                // 0..1 ammo / fuel / supplies available
+    bool hasPosition = false;                           // x / z valid (used by the no-movement failure check)
+    bool expectMoving = false;                          // the current task should be moving the agent
+    float x = 0, z = 0;                                 // agent position in game units
+};
+
+// One executable step of an objective (the "task"). `kind` is game defined; the game maps it to
+// its own behaviour (travel, interact, flee, shoot ...).
+struct StratTaskSpec {
+    int kind = 0;
+    bool hasTarget = false;                             // false: the step uses the instruction's target
+    int targetEntity = -1; float x = 0, y = 0, z = 0;
+    StratPriority minPriority = StratPriority::Background;  // raises this step above the instruction priority (e.g. a flee step)
+    float estTime = 10.0f;                              // expected seconds to finish
+    float resourceCost = 0;                             // 0..1 of the agent's resources this step consumes
+    float exposure = 0.3f;                              // 0..1 how exposed to threats the step leaves the agent
+    float survivalBenefit = 0;                          // 0..1 how much the step improves survival under threat
+    float successProb = 0.8f;                           // 0..1 baseline chance of success
+    float timeout = 0;                                  // seconds of execution before the step counts as failed (0 = none)
+    StratCondition pre, done, fail;
+};
+
+// An instruction as received from a script, mission, job manager, dialogue, player, squad,
+// environment trigger, another agent or the Master AI itself.
+struct StratInstruction {
+    uint32_t id = 0;                                    // 0 = assigned automatically
+    StratSource source = StratSource::Script;
+    StratPriority priority = StratPriority::Medium;
+    int objectiveKind = 0;                              // game defined
+    bool hasTarget = false;
+    int targetEntity = -1; float x = 0, y = 0, z = 0;
+    StratCondition pre, done, fail;                     // objective level conditions
+    float lifetime = 0;                                 // seconds until the instruction expires (0 = never)
+    float requiredResource = 0;                         // 0..1 minimum resources needed to start / continue
+    uint32_t dependsOn[kStratMaxDeps] = { 0, 0, 0, 0 };
+    uint8_t dependCount = 0;
+    uint32_t permittedActions = 0xFFFFFFFFu;            // bit (kind & 31) per allowed task kind
+    float riskTolerance = 0.5f;                         // 0..1
+    bool interruptible = true;
+    float importance = 0.5f, urgency = 0.3f, reward = 0.5f;  // 0..1
+    float authority = -1.0f;                            // 0..1, <0 = default for the source
+    float blockTimeout = -1.0f;                         // seconds blocked before failing (<0 = config default, 0 = wait forever)
+    uint32_t teamKey = 0;                               // Phase 6: with a team attached, only one member may hold an objective with this key (0 = none)
+};
+
+struct StratVerdict { StratAck ack = StratAck::Rejected; StratReject reason = StratReject::None; uint32_t id = 0; };
+
+// The result the game executes. `revision` increases whenever the selected objective, step or
+// state changes, so an adapter can cheaply detect a new order.
+struct StratDecision {
+    uint32_t objectiveId = 0;                           // 0 = nothing to do
+    int objectiveKind = -1, taskKind = -1, step = -1;
+    StratTaskState state = StratTaskState::Pending;
+    StratPriority priority = StratPriority::Background;
+    float score = 0, confidence = 0, progress = 0;
+    bool hasTarget = false; int targetEntity = -1; float x = 0, y = 0, z = 0;
+    StratReason reason = StratReason::Idle;
+    StratHold hold = StratHold::None;
+    uint32_t interruptedId = 0;                         // the objective that was suspended by the last switch
+    uint32_t revision = 0;
+    bool changed = false;                               // true only on the Update() that changed the selection
+    int liveObjectives = 0;
+    // Phase 2: threat picture and failure / recovery hint (the hint stays for StratConfig::recoveryHold seconds).
+    int threatLevel = 0; StratResponse response = StratResponse::Monitor; int threatTarget = -1;
+    StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None; uint32_t failureObjectiveId = 0; bool escalated = false;
+};
+
+struct StratStats {
+    uint32_t evaluations = 0, switches = 0, preemptions = 0, interrupts = 0, resumes = 0, retries = 0;
+    uint32_t completed = 0, failed = 0, cancelled = 0, rejected = 0;
+    uint32_t deferred = 0, replans = 0; float throttle = 1.0f;       // Phase 7: evaluations deferred by a shared budget, alternative plans taken, adaptive throttle factor
+    float lastEvalMicros = 0, avgEvalMicros = 0, maxEvalMicros = 0;
+};
+
+// All tunables. Weights are on normalised 0..1 inputs. Presets per game: AIStrategyManager::DefaultConfig.
+struct StratConfig {
+    float wImportance = 0.20f, wUrgency = 0.20f, wSuccess = 0.15f, wReward = 0.15f, wSurvival = 0.15f;   // positive terms
+    float wCost = 0.10f, wRisk = 0.15f, wTime = 0.05f;                                                    // negative terms
+    float wAuthority = 0.05f;                           // instruction authority bonus
+    float bandWeight = 0.25f;                           // score added per priority rank (categories dominate close scores)
+    float agingRate = 0.01f, agingMax = 0.5f;           // anti-starvation: score gained per second waited, and its cap
+    float hysteresis = 0.08f;                           // a challenger must beat the active objective by this much
+    float minExecute = 1.5f;                            // seconds an objective keeps control before a voluntary switch
+    float switchCooldown = 1.0f;                        // minimum seconds between voluntary switches
+    float evalInterval = 0.20f;                         // seconds between scheduled evaluations (events evaluate immediately)
+    int retryLimit = 3;                                 // failed attempts of one step before the objective fails
+    float retryCooldown = 2.0f;                         // seconds an objective replans after a failed attempt
+    float blockedTimeout = 60.0f;                       // default seconds an objective may stay blocked
+    float timeHorizon = 120.0f;                         // seconds that map to full "time" cost / expiry pressure
+    bool logging = true;                                // [MasterAI] diagnostics (LOG_DEBUG)
+    // Phase 2: failure detection and recovery (windows use leaky counters, so old evidence fades)
+    float noMoveTime = 4.0f;                            // seconds without leaving moveEpsilon while the task expects movement
+    float moveEpsilon = 1.0f;                           // game units the agent must travel to count as moving
+    float failureWindow = 10.0f;                        // seconds over which navigation / collision / action evidence fades
+    float timeoutFactor = 3.0f;                         // a step may run this many times its estimate before it is a timeout
+    int navRequestLimit = 6, collisionLimit = 5, actionFailLimit = 3, interruptLimit = 5, conflictLimit = 4;
+    int escalationLimit = 2;                            // the same failure category this often on one objective makes it unrecoverable
+    float categoryCooldown = 3.0f;                      // seconds before the same category may be reported again
+    float recoveryHold = 3.0f;                          // seconds a recovery hint stays in the decision
+    float penaltyAmount = 0.25f, penaltyDecayTime = 30.0f;   // score penalty on a failed strategy and the time it takes to fade
+    StratThreatConfig threat;
+    // Phase 6: prediction and team
+    float predictionBlend = 0.5f;                       // how much the learned track record of an objective kind counts in its predicted success (0 = plan only)
+    float predictionHorizon = 30.0f;                    // seconds the look-ahead covers; longer tasks only partly count
+    float wImpact = 0.0f, wInterrupt = 0.0f;            // optional score penalties: harm to other waiting objectives, chance of being interrupted (0 = informational only)
+    float teamTrust = 0.7f;                             // information from team mates is trusted this much compared with own perception
+    // Phase 7: planning and optimisation
+    int planDepth = 5, planNodeBudget = 96, maxReplans = 2;   // GOAP / HTN depth, search node budget, alternative plans tried before an objective fails
+    float evalBudgetMicros = 2000.0f;                   // an evaluation slower than this raises the adaptive throttle (0 = never throttle)
+    float throttleMax = 4.0f;                           // the evaluation interval is stretched at most this much
+};
+
+struct AIStrategyScenarioResult { const wchar_t* name = L""; bool passed = false; uint32_t evaluations = 0, switches = 0; float avgEvalMicros = 0; };
+
+constexpr int kPlanMaxActions = 16, kPlanMaxMethods = 16, kPlanMaxSubtasks = 6, kPlanMaxDepth = 6, kPlanMaxNodes = 96;   // GOAP / HTN limits (see AIStrategicPlanner)
+// One objective slot: the instruction, its ordered tasks and all state needed to resume after an interruption.
+struct StratObjective {
+    bool used = false;
+    StratInstruction ins;
+    StratTaskState state = StratTaskState::Pending;
+    StratEnd end = StratEnd::None;
+    StratTaskSpec steps[kStratMaxSteps];
+    StratTaskState stepState[kStratMaxSteps] = {};
+    int stepCount = 0, current = 0;
+    float progress = 0;                                 // 0..1 of the current step, reported by the game, kept across interruptions
+    float executed = 0, stepExecuted = 0, waited = 0, blockedFor = 0;
+    float acceptedAt = 0, expiresAt = 0, cooldownUntil = 0, score = 0;
+    int retries = 0, interrupts = 0;
+    bool started = false, stepStarted = false, externalHold = false;
+    float interruptLeaky = 0;                           // recent interruptions (fades); too many is a failure
+    uint8_t failureCount[kStratFailureKinds] = {};      // per failure category, for escalation
+    // Phase 3 learning bookkeeping
+    int learnState = 0;                                 // abstract state when the objective last took control (the "s" of Q(s,a))
+    float resourceStart = 1; bool resourceSet = false;  // resources when it first started, to measure what it consumed
+    StratRecovery recoveryUsed = StratRecovery::None;   // recovery applied after its last failure (judged when it ends)
+    StratFailure lastFailureKind = StratFailure::None;
+    // Phase 7: the plan this objective was built from (SubmitGoal), so it can be replaced by an alternative when it keeps failing
+    bool planned = false; int compound = 0; uint8_t replans = 0; uint32_t banned = 0;
+    int planCount = 0; int8_t planIdx[kPlanMaxDepth] = { -1, -1, -1, -1, -1, -1 };
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 3 - short-term memory, experience recording, bounded reinforcement
+// learning and versioned long-term persistence
+//------------------------------------------------------------------------------
+constexpr int kStratMemoryCapacity = 64;                // short-term memory entries per agent
+constexpr int kStratQStates = 144;                      // abstract states: 4 threat x 3 health x 3 resources x 4 combat/pursuit flags
+constexpr int kStratQActions = 16;                      // distinct objective kinds a learning store tracks
+constexpr int kStratExperienceHistory = 32;             // recent experiences kept (and saved) per store
+constexpr int kStratRecoveryKinds = 10;                 // StratRecovery values
+constexpr uint32_t kStratLearningVersion = 1;           // persisted model version; a different version is never loaded
+
+// ---- short-term memory ----
+enum class StratMemoryKind : uint8_t { Observation, Instruction, Damage, FailedAction, BlockedRoute, Target, Pursuit, Visited, Encounter, Sound, Hazard, Count };
+struct StratMemoryEntry {
+    StratMemoryKind kind = StratMemoryKind::Observation;
+    int id = -1;                                        // entity / objective / place id (remembering the same kind + id refreshes the entry)
+    float x = 0, y = 0, z = 0;
+    float value = 0;                                    // kind specific (damage amount, failure category, threat score ...)
+    float confidence = 1, relevance = 1;                // 0..1; strength = confidence * relevance * exp(-age / lifetime of the kind)
+    float time = 0;                                     // when it was (last) remembered, on the strategy clock
+    // Observation details (StratMemoryKind::Observation): what kind of entity, whether it is in view, and the game's event bits around it
+    uint8_t classification = 0; bool visible = true; uint32_t events = 0;
+};
+
+// What the agent knows about the current session. Entries fade with age, relevance and confidence and are dropped when they
+// are too weak, so obsolete information never accumulates. Not thread safe by itself (the manager serialises access).
+class StratShortTermMemory {
+public:
+    StratShortTermMemory() { Clear(); }
+    void Clear();
+    void Remember(StratMemoryKind kind, int id, float x, float y, float z, float value, float confidence, float relevance, float now);
+    void Update(float now);                                                     // drop faded entries (call about once a second)
+    void RememberEntry(const StratMemoryEntry& e, float now) {                  // like Remember, but keeps the observation details and the observation's own timestamp
+        Remember(e.kind, e.id, e.x, e.y, e.z, e.value, e.confidence, e.relevance, now);
+        for (int i = 0; i < m_size; ++i) if (m_e[i].kind == e.kind && m_e[i].id == e.id) { m_e[i].classification = e.classification; m_e[i].visible = e.visible; m_e[i].events = e.events; if (e.time <= now) m_e[i].time = e.time; break; }
+    }
+    int Size() const { return m_size; }
+    int Count(StratMemoryKind kind) const;
+    int Recall(StratMemoryKind kind, float now, StratMemoryEntry* out, int capacity) const;   // strongest first
+    bool Find(StratMemoryKind kind, int id, StratMemoryEntry& out) const;
+    bool IsBlocked(float x, float z, float radius, float now) const;           // a still-remembered blocked route within radius
+    bool WasVisited(float x, float z, float radius, float now) const;
+    static float Strength(const StratMemoryEntry& entry, float now);
+    static float Lifetime(StratMemoryKind kind);                                // seconds for the strength to fall to 37 %
+private:
+    StratMemoryEntry m_e[kStratMemoryCapacity];
+    int m_size = 0;
+};
+
+// ---- learning ----
+// Learned data belongs to exactly one scope; a store never loads or shares data of another scope.
+struct StratScope {
+    StratGame game = StratGame::Generic; uint32_t profile = 0, map = 0; int difficulty = 0; uint32_t modelVersion = kStratLearningVersion;
+    bool operator==(const StratScope& o) const { return game == o.game && profile == o.profile && map == o.map && difficulty == o.difficulty && modelVersion == o.modelVersion; }
+    bool operator!=(const StratScope& o) const { return !(*this == o); }
+};
+// Rewards per game (positive reinforces, negative discourages). The scoring layer bounds how much they can matter.
+struct StratRewardConfig {
+    float objectiveComplete = 1.0f, stepComplete = 0.25f, stepFail = -0.4f;
+    float timeBonus = 0.3f;                             // extra for finishing faster than estimated
+    float resourcePenalty = 0.2f;                       // subtracted per unit of resources consumed (0..1)
+    float survivalBonus = 0.1f;                         // finishing while healthy
+    float failure = -0.8f, expired = -0.5f, retryLimit = -1.0f, unrecoverable = -1.0f, incapacitated = -1.5f;
+};
+struct StratLearningConfig {
+    bool enabled = true;
+    float alpha = 0.10f, gamma = 0.90f;                 // Q(s,a) += alpha * (R + gamma * max Q(s',a') - Q(s,a))
+    float qLimit = 5.0f;                                // |Q| is clamped to this
+    float influence = 1.0f;                             // Q -> score factor
+    float maxInfluence = 0.15f;                         // hard cap on the learned score bias; below one priority band, so learning can never override priorities
+    float confidenceVisits = 5.0f;                      // a value is trusted as visits / (visits + this)
+    float exploreBonus = 0.04f;                         // deterministic bounded exploration for rarely tried objectives (never for Critical work)
+    StratRewardConfig reward;
+};
+struct StratActionStats {
+    int kind = -1; uint32_t attempts = 0, successes = 0, failures = 0;
+    float totalTime = 0, totalResource = 0;
+    uint16_t failureByCategory[kStratFailureKinds] = {};
+};
+// One significant decision and its outcome: the learning event of the directive.
+struct StratExperience {
+    uint32_t objectiveId = 0; int state = 0, action = -1, taskKind = -1;
+    float expectedSuccess = 0, expectedTime = 0;        // what the plan promised
+    bool started = false, success = false;              // actual outcome
+    StratEnd end = StratEnd::None; StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    float actualTime = 0, resourcesUsed = 0, reward = 0, time = 0;
+    uint32_t profile = 0;
+};
+// The learned values of one abstract state, copied out once per evaluation so scoring needs no lock.
+struct StratQRow {
+    bool valid = false;
+    int kinds[kStratQActions] = {};
+    float q[kStratQActions] = {};
+    uint16_t visits[kStratQActions] = {};
+    float influence = 0, maxInfluence = 0, confidenceVisits = 5.0f, exploreBonus = 0;
+    // Phase 6: the track record of each objective kind, used by the prediction
+    uint32_t attempts[kStratQActions] = {};
+    float successRate[kStratQActions] = {}, avgTime[kStratQActions] = {}, avgResource[kStratQActions] = {};
+};
+struct StratLearningSummary {
+    bool enabled = true, dirty = false; StratScope scope;
+    uint32_t updates = 0, completed = 0, failed = 0, cancelled = 0; int actionsKnown = 0, experiences = 0; float qMin = 0, qMax = 0;
+};
+enum class StratLoadResult : uint8_t { Ok, FileMissing, ParseError, BadMagic, VersionMismatch, ScopeMismatch, ChecksumMismatch, Invalid };
+
+// Long-term memory and learning model of one scope (game + AI profile + map + difficulty + model version). Several managers may
+// share one store (the usual case: one per NPC profile); all methods are thread safe. Lock order: manager first, then store.
+//   - Update():        bounded tabular Q-learning over abstract states and objective kinds
+//   - RecordOutcome(): strategy statistics, recovery performance, resource efficiency and the experience history
+//   - Export / Import / Save / Load: versioned, checksummed JSON; a bad or foreign file is rejected and nothing changes
+class StratLearningStore {
+public:
+    explicit StratLearningStore(const StratScope& scope = StratScope());
+    ~StratLearningStore();
+    StratLearningStore(const StratLearningStore&) = delete;
+    StratLearningStore& operator=(const StratLearningStore&) = delete;
+
+    static StratLearningConfig DefaultConfig(StratGame game);
+    static int StateIndex(const StratContext& context);                         // abstract state 0..kStratQStates-1
+    static const wchar_t* LoadResultName(StratLoadResult result);
+
+    void SetScope(const StratScope& scope);                                     // a new scope starts empty with that game's default configuration
+    StratScope GetScope() const;
+    void Configure(const StratLearningConfig& config);                          // values are clamped
+    StratLearningConfig GetConfig() const;
+    void SetEnabled(bool enabled);                                              // disabled: no learning, no bias, nothing recorded (data is kept)
+    bool Enabled() const;
+
+    void Update(int state, int actionKind, float reward, int nextState, bool terminal);
+    bool SnapshotRow(int state, StratQRow& out) const;
+    float GetQ(int state, int actionKind) const;
+    int GetVisits(int state, int actionKind) const;
+    void RecordOutcome(const StratExperience& experience);
+    bool GetActionStats(int actionKind, StratActionStats& out) const;
+    bool GetRecoveryStats(StratRecovery recovery, uint32_t& tries, uint32_t& successes) const;
+    int GetHistory(StratExperience* out, int capacity) const;                   // newest first
+    StratLearningSummary Summary() const;                                       // inspection
+    std::wstring Describe() const;
+    void Reset();                                                               // forget everything learned in this scope
+
+    std::string ExportJson() const;
+    StratLoadResult ImportJson(const std::string& text);
+    bool Save(const std::string& path) const;                                   // atomic (temporary file + rename)
+    StratLoadResult Load(const std::string& path);
+    bool SaveAsync(const std::string& path);                                    // exports now, writes on a worker thread; false if a save is already running
+    bool AutosaveIfDue(const std::string& path, float nowSeconds, float intervalSeconds);   // periodic asynchronous save when something changed
+    bool IsDirty() const { return m_dirty.load(); }
+    std::string DefaultFilename() const;
+
+private:
+    struct Data {
+        int kinds[kStratQActions];
+        float q[kStratQStates][kStratQActions];
+        uint16_t visits[kStratQStates][kStratQActions];
+        uint32_t actionVisits[kStratQActions];
+        StratActionStats stats[kStratQActions];
+        uint32_t recTries[kStratRecoveryKinds], recWins[kStratRecoveryKinds];
+        StratExperience hist[kStratExperienceHistory];
+        int histHead, histCount;
+        uint32_t updates, completed, failed, cancelled;
+        Data() { Clear(); }
+        void Clear();
+    };
+    mutable std::mutex m_mutex;
+    StratScope m_scope;
+    StratLearningConfig m_cfg;
+    Data m_d;
+    mutable std::atomic<bool> m_dirty{ false };
+    std::atomic<bool> m_saving{ false };
+    std::mutex m_saveMutex;                             // serialises SaveAsync / AutosaveIfDue and guards m_saver / m_lastSave
+    std::thread m_saver;
+    float m_lastSave = 0;
+    int ActionSlot(int kind, bool create);              // caller holds m_mutex
+    int FindSlot(int kind) const;                       // caller holds m_mutex
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 6 - predictive intelligence and team coordination
+//------------------------------------------------------------------------------
+// Bounded look-ahead for one objective: what is expected if the agent commits to its current task now. Computed from the plan,
+// the situation, what the agent has learned about this kind of objective and what it remembers (blocked routes). No recursion,
+// no simulation: a fixed amount of arithmetic per live objective (at most 8 per evaluation).
+struct StratPrediction {
+    bool valid = false;
+    uint32_t objectiveId = 0; int objectiveKind = -1;
+    float successProb = 0;                              // 0..1 chance the task succeeds (plan x situation x learned track record x route feasibility)
+    float expectedReward = 0;                           // objective reward x successProb
+    float expectedResource = 0;                         // 0..1 resources the rest of the objective will use
+    float stepTime = 0;                                 // seconds left in the current task
+    float completionTime = 0;                           // seconds left in the whole objective (learned average blended in)
+    float interruptProb = 0;                            // 0..1 chance something interrupts it (threat, recent interruptions, pending higher priorities)
+    float navFeasibility = 1;                           // 0..1 how reachable the target is judged to be
+    float expectedDamage = 0;                           // 0..1 damage the agent can expect to take
+    float impactOnOthers = 0;                           // 0..1 how much other waiting objectives suffer while this one runs
+    float withinHorizon = 1;                            // fraction of the completion that fits in the planning horizon
+    float value = 0;                                    // net expected value per planning horizon (reward - damage - resources) x horizon fraction
+};
+
+// ---- team coordination (section 19) ----
+constexpr int kTeamMaxMembers = 16, kTeamMaxMessages = 64, kTeamMaxClaims = 32, kTeamMaxObservations = 32, kTeamMaxAssignments = 16;
+enum class TeamMessageKind : uint8_t { Observation, Assistance, Navigation, Completion, Threat, Resource, Objective };
+// Everything shared between agents carries its source, a timestamp and a confidence that fades with age.
+struct TeamMessage {
+    TeamMessageKind kind = TeamMessageKind::Observation;
+    uint32_t source = 0; float time = 0, confidence = 1;
+    int id = -1; float x = 0, y = 0, z = 0, value = 0;  // id / value are kind specific (entity id + threat score, objective id, urgency, resources left ...)
+};
+// A task the coordinator hands to the best-placed member. The member turns it into an instruction (AIStrategyManager::ApplyTeamAssignments).
+struct TeamTask {
+    uint32_t key = 0;                                   // identifies the work: only one member may hold a claim on a key
+    int objectiveKind = 0, taskKind = 0; StratPriority priority = StratPriority::Medium;
+    bool hasTarget = false; float x = 0, z = 0; float lifetime = 0, importance = 0.6f;
+};
+
+// Shared blackboard of a group of cooperating agents. The coordinator assigns work and prevents duplicated tasks, while every
+// agent keeps reacting to what it sees (assignments are ordinary instructions that compete on priority). Thread safe.
+class AITeamCoordinator {
+public:
+    AITeamCoordinator();
+    bool AddMember(uint32_t id);
+    void RemoveMember(uint32_t id);
+    int MemberCount() const;
+    void UpdateMember(uint32_t id, float x, float z, float health01, float load01, float now);
+    // sharing
+    void Share(const TeamMessage& message);
+    int Poll(uint32_t member, float now, float minConfidence, TeamMessage* out, int capacity);        // messages of OTHER members this member has not read yet (confidence faded by age)
+    int KnownObservations(float now, float minConfidence, TeamMessage* out, int capacity) const;      // the team's merged picture of hostiles (one entry per entity id, best confidence)
+    static float Lifetime(TeamMessageKind kind);
+    // duplicate prevention
+    bool Claim(uint32_t key, uint32_t member, float now, float ttl = 60.0f);                           // false when another member holds an unexpired claim
+    void Release(uint32_t key, uint32_t member);
+    uint32_t Claimant(uint32_t key, float now) const;
+    // assignment: the best placed member (near, healthy, not overloaded) gets the task and its claim; 0 when nobody can take it
+    uint32_t Assign(const TeamTask& task, float now);
+    int PollAssignments(uint32_t member, TeamTask* out, int capacity);
+    void Tick(float now);                                                                              // drop expired claims and old messages
+private:
+    struct MemberRec { bool used = false; uint32_t id = 0; float x = 0, z = 0, health = 1, load = 0, seen = 0; uint32_t cursor = 0; bool hasPos = false; };
+    struct ClaimRec { bool used = false; uint32_t key = 0, member = 0; float until = 0; };
+    struct AssignRec { bool used = false; uint32_t member = 0; TeamTask task; };
+    mutable std::mutex m_mutex;
+    MemberRec m_member[kTeamMaxMembers];
+    TeamMessage m_msg[kTeamMaxMessages]; uint32_t m_msgSeq[kTeamMaxMessages] = {}; uint32_t m_seq = 0; int m_msgCount = 0;
+    TeamMessage m_obs[kTeamMaxObservations]; bool m_obsUsed[kTeamMaxObservations] = {};
+    ClaimRec m_claim[kTeamMaxClaims];
+    AssignRec m_assign[kTeamMaxAssignments];
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 7 - hybrid planning (GOAP + HTN + behaviour trees), optimisation, observations, external instruction validation
+//------------------------------------------------------------------------------
+// ---- GOAP / HTN planner ----
+// A primitive action of a game's library: what it needs, what it changes (over the StratFlag bits), and what it looks like as a task.
+struct StratAction {
+    int id = 0;                                         // unique within the library
+    int taskKind = 0;                                   // the task the game executes
+    StratCondition pre;                                 // preconditions over the world flags
+    uint32_t effectSet = 0, effectClear = 0;            // flags the action turns on / off
+    float cost = 1.0f;                                  // planner cost (lower = preferred)
+    float estTime = 10.0f, exposure = 0.3f, successProb = 0.8f, resourceCost = 0;   // become the task's figures
+};
+// An HTN method: one way to decompose a compound task. sub >= 0 is a primitive action id, sub < 0 a compound task (-sub).
+struct StratMethod {
+    int compound = 1;                                   // the compound task this method decomposes (>= 1)
+    StratCondition when;                                // applicable only when this holds
+    int sub[kPlanMaxSubtasks] = { 0, 0, 0, 0, 0, 0 }; int subCount = 0;
+    float preference = 1.0f;                            // higher is tried first
+};
+struct StratPlan {
+    bool found = false, budgetHit = false;
+    int count = 0; int actionIdx[kPlanMaxDepth] = {}; int actionId[kPlanMaxDepth] = {};
+    float cost = 0; int nodes = 0;
+};
+// Bounded, deterministic planning over a fixed library: GOAP (uniform cost search over flag states) finds the cheapest action sequence
+// to a goal; HTN decomposition expands a compound task through ordered alternative methods (with backtracking). Both respect a depth and
+// a node budget, allocate nothing, and can exclude actions (the ones that just failed) to find an ALTERNATIVE plan.
+class AIStrategicPlanner {
+public:
+    bool SetActions(const StratAction* actions, int count);
+    bool SetMethods(const StratMethod* methods, int count);
+    int ActionCount() const { return m_nActions; }
+    StratPlan PlanGoap(uint32_t flags, const StratCondition& goal, uint32_t bannedMask, int maxDepth, int nodeBudget) const;
+    StratPlan Decompose(int compound, uint32_t flags, uint32_t bannedMask, int maxDepth) const;
+    int BuildSteps(const StratPlan& plan, StratTaskSpec* out, int capacity) const;
+    int IndexOfId(int actionId) const;
+    const StratAction& Action(int index) const { return m_action[index]; }
+private:
+    StratAction m_action[kPlanMaxActions]; int m_nActions = 0;
+    StratMethod m_method[kPlanMaxMethods]; int m_nMethods = 0;
+    bool Expand(int task, uint32_t& flags, uint32_t banned, int depth, int maxDepth, StratPlan& out) const;
+};
+
+// ---- behaviour trees ----
+// "Succeeded", not "Success": X11 (Linux) defines Success as a macro.
+enum class StratBtStatus : uint8_t { Succeeded, Failure, Running };
+enum class StratBtType : uint8_t { Sequence, Selector, Inverter, Condition, Action };
+constexpr int kBtMaxNodes = 32, kBtMaxChildren = 6;
+struct StratBtNode {
+    StratBtType type = StratBtType::Sequence;
+    int child[kBtMaxChildren] = { 0, 0, 0, 0, 0, 0 }; int childCount = 0;
+    StratCondition cond;                                // Condition nodes: succeeds while it holds
+    int actionId = 0;                                   // Action nodes: handed to the game's callback
+};
+using StratBtAction = StratBtStatus (*)(void* user, int actionId, const StratContext& context, const StratDecision& decision);
+// A small reactive behaviour tree (re-evaluated from the root every tick: no hidden state, deterministic). The strategy manager can use
+// one to MONITOR the objective that is executing: a Failure result is treated as a failed attempt and goes through the normal recovery.
+class StratBehaviourTree {
+public:
+    int AddNode(const StratBtNode& node);               // returns the node index (0 is the root), -1 when full
+    StratBtStatus Tick(const StratContext& context, const StratDecision& decision, StratBtAction action, void* user) const;
+    int NodeCount() const { return m_n; }
+private:
+    StratBtNode m_node[kBtMaxNodes]; int m_n = 0;
+    StratBtStatus Eval(int index, const StratContext& c, const StratDecision& d, StratBtAction a, void* user, int depth) const;
+};
+
+// ---- optimisation ----
+// AI level of detail: distant or inactive agents are evaluated less often (events still evaluate at once).
+enum class StratLod : uint8_t { Full, Reduced, Minimal, Dormant };
+// A per-frame evaluation budget shared by many managers (microseconds). Scheduled evaluations that do not fit are deferred to a later frame;
+// event driven ones (a pursuit starts, a life is lost) are always allowed. Lock free.
+class StratEvalBudget {
+public:
+    void BeginFrame(float micros) { m_remaining.store(static_cast<int>(micros)); }
+    bool TryAcquire(float micros, bool urgent) {
+        const int cost = static_cast<int>(micros) + 1;
+        if (urgent) { m_remaining.fetch_sub(cost); return true; }
+        int cur = m_remaining.load();
+        while (cur >= cost) if (m_remaining.compare_exchange_weak(cur, cur - cost)) return true;
+        m_denied.fetch_add(1); return false;
+    }
+    int Remaining() const { return m_remaining.load(); }
+    uint32_t Denied() const { return m_denied.load(); }
+private:
+    std::atomic<int> m_remaining{ 0 }; std::atomic<uint32_t> m_denied{ 0 };
+};
+
+// Spreads full-rate work over frames for a class of agents: Due() is true about every `interval` seconds of accumulated time.
+struct StratLodGate {
+    float acc = 0;
+    static float Scale(StratLod lod) { switch (lod) { case StratLod::Reduced: return 2.0f; case StratLod::Minimal: return 4.0f; case StratLod::Dormant: return 8.0f; default: return 1.0f; } }
+    bool Due(float dt, StratLod lod, float baseInterval) {
+        acc += dt; const float need = baseInterval * Scale(lod);
+        if (lod == StratLod::Full || acc >= need) { acc = 0; return true; }
+        return false;
+    }
+};
+inline StratLod StratLodForDistance(float distance, float nearDist = 60.0f, float midDist = 150.0f, float farDist = 400.0f) {
+    return distance < nearDist ? StratLod::Full : (distance < midDist ? StratLod::Reduced : (distance < farDist ? StratLod::Minimal : StratLod::Dormant));
+}
+
+// ---- observations (environmental intelligence) ----
+// One perceived entity or event: what is known, where, how sure, whether it is in view, and what happened around it.
+struct StratObservation {
+    int id = -1; StratEntityClass cls = StratEntityClass::Hostile;
+    float x = 0, y = 0, z = 0; float confidence = 1.0f; bool visible = true;
+    uint32_t events = 0;                                // game defined bit mask of associated events (shot at us, carrying a weapon, ...)
+    float time = -1.0f;                                 // < 0: now
+};
+
+// ---- external (for example language model) instructions: strict schema + permitted action registry ----
+// Nothing external ever reaches the strategy engine without passing this validator; dispatch additionally requires DEFINE_EXT_CMD_SEQUENCE
+// (Includes.h) and writes an audit record first. Frame-by-frame decisions never depend on an external service.
+struct StratActionRegistry {
+    uint32_t objectiveKinds = 0;                        // bit (kind & 31) per objective kind an external instruction may use
+    uint32_t taskKinds = 0;                             // bit (kind & 31) per task kind
+    StratPriority maxPriority = StratPriority::High;    // external instructions can never be Critical (or above this)
+    int maxSteps = 4;
+    float maxLifetime = 600.0f;
+};
+enum class StratExtResult : uint8_t { Ok, Disabled, ParseError, SchemaError, NotPermitted, RangeError };
+struct StratAuditRecord { float time = 0; uint32_t hash = 0; StratExtResult result = StratExtResult::Ok; uint32_t objectiveId = 0; };
+
+class AIStrategyManager {
+public:
+    explicit AIStrategyManager(StratGame game = StratGame::Generic);
+
+    static StratConfig DefaultConfig(StratGame game);
+    void Configure(const StratConfig& config);              // values are clamped to sane ranges
+    StratConfig GetConfig() const;
+    void Reset();                                           // forget every objective and statistic (keeps configuration)
+
+    // Instruction processing. Validation happens here; the verdict is Accepted (will compete
+    // for control now), Deferred (queued behind the active objective) or Rejected (with a reason).
+    StratVerdict SubmitInstruction(const StratInstruction& instruction, const StratTaskSpec* steps, int stepCount);
+    bool CancelInstruction(uint32_t id);
+    bool SuspendInstruction(uint32_t id);                   // external hold; the objective keeps all resume data
+    bool ResumeInstruction(uint32_t id);                    // releases an external hold (re-validated on the next evaluation)
+    bool ReportProgress(uint32_t id, float progress01);     // progress of the current step
+    bool ReportTaskResult(uint32_t id, bool success);       // the current step ended: success advances, failure retries / fails
+    void RequestReplan();                                   // event driven interrupt: evaluate on the next Update()
+
+    // Advance the strategy clock and (when due or when an event happened) re-evaluate.
+    // Call once per game tick; cheap when no evaluation is due.
+    StratDecision Update(const StratContext& context, float dt);
+    StratDecision GetDecision() const;
+    StratStats GetStats() const;
+    // State of one objective (live or recently ended). Returns false when the id is unknown.
+    bool GetObjectiveInfo(uint32_t id, StratTaskState& state, StratEnd& end, int& step, float& progress, int* retries = nullptr) const;
+    std::wstring Explain() const;                           // human readable reason for the current decision (allocates; debug use only)
+    void SetLogging(bool enabled);
+
+    // ---- Phase 2: personality, threat assessment, failure analysis ----
+    void SetPersonality(const StratPersonality& personality);   // traits are clamped; they bias scoring and responses, they never disable them
+    StratPersonality GetPersonality() const;
+    // Assess what the agent perceives: scores each entity, keeps a committed target and recommends a response. A rising
+    // threat level re-evaluates the strategy immediately. The report also feeds Update() (threat + combat flag) for 2 s.
+    StratThreatReport AssessThreats(const StratThreatEntity* entities, int count, bool alliesNearby);
+    StratThreatReport GetThreatReport() const;
+    int GetThreatRecords(StratThreatRecord* out, int capacity) const;
+    // Telemetry of the active task (navigation requests, collisions, action results, invalid targets, state changes).
+    void ReportEvent(StratEventKind kind, int param = 0);
+    int GetFailureHistory(StratFailureRecord* out, int capacity) const;   // newest first
+    float GetStrategyPenalty(int objectiveKind, int taskKind) const;      // current temporary score penalty (0 = none)
+
+    // ---- Phase 3: short-term memory and learning ----
+    // Memory is filled automatically (instructions, failures, blocked routes, encounters, damage, targets, pursuit changes,
+    // visited places) and the game may add its own entries. Entries fade; see StratShortTermMemory.
+    void Remember(StratMemoryKind kind, int id, float x, float y, float z, float value, float confidence, float relevance);
+    int RecallMemory(StratMemoryKind kind, StratMemoryEntry* out, int capacity) const;   // strongest first
+    int MemoryCount(StratMemoryKind kind) const;
+    bool IsRouteBlocked(float x, float z, float radius) const;
+    bool WasVisited(float x, float z, float radius) const;
+    // Every manager has its own learning store; attach a shared one (per game + AI profile + map + difficulty) so a whole crowd
+    // learns together. The store must outlive the manager; nullptr returns to the manager's own store.
+    void AttachLearning(StratLearningStore* store);
+    StratLearningStore* GetLearning() const;
+    void SetLearningScope(uint32_t profile, uint32_t map, int difficulty);               // starts a fresh, isolated learning scope on the current store
+
+    // ---- Phase 6: predictive intelligence and team coordination ----
+    // Bounded look-ahead for a live objective's current task (success, reward, resources, time, interruption, reachability, damage, impact on others).
+    // The success estimate feeds the score; the rest is available for diagnostics and game logic.
+    bool PredictObjective(uint32_t id, StratPrediction& out) const;
+    int PredictAll(StratPrediction* out, int capacity) const;
+    // Join a team: sightings, blocked routes, assistance requests, completions and low resources are shared; the team's picture of hostiles
+    // joins this agent's threat assessment (trusted less than own perception); an instruction with a teamKey is refused when a team mate
+    // already holds that key. ApplyTeamAssignments turns the tasks the coordinator assigned to this member into instructions.
+    void AttachTeam(AITeamCoordinator* team, uint32_t memberId);       // the team must outlive the manager; nullptr leaves the team
+    AITeamCoordinator* GetTeam() const;
+    int ApplyTeamAssignments();
+
+    // ---- Phase 7: hybrid planning, optimisation, observations, configuration, external instructions, diagnostics ----
+    // GOAP / HTN: SubmitGoal plans a goal (compound == 0) or decomposes a compound task and submits the resulting steps; when such an objective's
+    // task keeps failing it excludes the failed action and takes an ALTERNATIVE plan (up to maxReplans) before it fails. The planner must outlive the manager.
+    void SetPlanner(const AIStrategicPlanner* planner);
+    StratVerdict SubmitGoal(const StratInstruction& instruction, const StratCondition& goal, int compound = 0, int maxDepth = 0);
+    // A behaviour tree monitors the executing objective every evaluation; Failure counts as a failed attempt. The callback runs under the manager's lock:
+    // it must not call back into the manager.
+    void SetBehaviourTree(const StratBehaviourTree* tree, StratBtAction action, void* user);
+    // Level of detail (evaluation interval x1 / x2 / x4 / x8, threat assessment reused) and a frame budget shared by many managers.
+    void SetLod(StratLod lod);
+    StratLod GetLod() const;
+    void SetBudget(StratEvalBudget* budget);
+    size_t MemoryBytes() const;
+    // Environmental intelligence and diagnostics
+    void Observe(const StratObservation& observation);
+    std::wstring DebugReport() const;                                   // objective, task, queue, scores, plan, threat, personality, resources, learning, failures, timing, memory
+    void LogReport() const;
+    // The whole profile as JSON (every value is clamped on import)
+    std::string ExportConfigJson() const;
+    bool ImportConfigJson(const std::string& json);
+    // External (for example language model) instructions. ValidateExternalInstruction is a pure check (strict schema, registry, priority cap, forced
+    // low-authority source); SubmitExternalInstruction additionally needs DEFINE_EXT_CMD_SEQUENCE and writes an audit record before dispatch.
+    static StratExtResult ValidateExternalInstruction(const std::string& json, const StratActionRegistry& registry, StratInstruction& out, StratTaskSpec* steps, int capacity, int& stepCount);
+    StratExtResult SubmitExternalInstruction(const std::string& json, const StratActionRegistry& registry, StratVerdict* verdict = nullptr);
+    int GetAudit(StratAuditRecord* out, int capacity) const;           // newest first
+    static const wchar_t* FailureName(StratFailure failure);
+    static const wchar_t* RecoveryName(StratRecovery recovery);
+    static const wchar_t* ResponseName(StratResponse response);
+
+    static const wchar_t* StateName(StratTaskState state);
+    static const wchar_t* ReasonName(StratReason reason);
+    static const wchar_t* HoldName(StratHold hold);
+    static const wchar_t* EndName(StratEnd end);
+
+private:
+    mutable std::mutex m_mutex;
+    StratConfig m_cfg;
+    StratGame m_game;
+    StratObjective m_obj[kStratMaxObjectives];
+    struct Ended { uint32_t id = 0; bool ok = false; } m_ended[kStratEndedRing];
+    int m_endedHead = 0;
+    float m_time = 0, m_sinceEval = 0, m_activeFor = 0, m_lastSwitch = -1000.0f;
+    uint32_t m_nextId = 1, m_lastFlags = 0, m_revision = 0;
+    int m_active = -1;
+    bool m_first = true;
+    std::atomic<bool> m_replan;
+    StratReason m_pendingReason = StratReason::Idle;
+    StratDecision m_decision;
+    StratStats m_stats;
+    // Phase 2 state
+    StratMods m_mod;                                    // personality derived scoring modifiers
+    StratPersonality m_personality;
+    StratThreatAssessment m_threat;
+    StratThreatReport m_threatReport;
+    float m_threatTime = -1000.0f;
+    StratContext m_ctx;                                 // last effective context (raw context merged with the threat report)
+    struct FailMon {                                    // evidence about the active task's current step
+        uint32_t objectiveId = 0; int step = -1;
+        bool haveAnchor = false; float ax = 0, az = 0, still = 0;
+        float nav = 0, collide = 0;
+        int actKind[3] = { 0, 0, 0 }; float actCount[3] = { 0, 0, 0 };
+        int stateRing[6] = { 0, 0, 0, 0, 0, 0 }; int stateCount = 0;
+        bool invalidTarget = false, noResource = false, unreachable = false;
+    } m_fm;
+    struct Penalty { int objectiveKind = -1, taskKind = -1; float value = 0; } m_pen[kStratPenalties];
+    StratFailureRecord m_failHist[kStratFailureHistory];
+    int m_failHead = 0, m_failCount = 0;
+    float m_catCooldown[kStratFailureKinds] = {};
+    float m_conflict = 0, m_commitBoostUntil = 0, m_failureUntil = -1.0f;
+    StratFailure m_lastFailure = StratFailure::None; StratRecovery m_lastRecovery = StratRecovery::None;
+    uint32_t m_lastFailObj = 0; bool m_lastEscalated = false;
+    // Phase 3 state
+    StratLearningStore m_ownStore;                      // used until a shared store is attached
+    StratLearningStore* m_store = nullptr;
+    StratShortTermMemory m_mem;
+    StratQRow m_row;                                    // learned values of the current abstract state (refreshed once per evaluation)
+    int m_stateIdx = 0, m_visitId = 0;
+    float m_memT = 0, m_visitT = 0;
+    uint32_t m_prevFlags = 0;
+    // Phase 6 state
+    AITeamCoordinator* m_team = nullptr; uint32_t m_memberId = 0;
+    float m_teamT = 0, m_resShareT = 0;
+    // Phase 7 state
+    const AIStrategicPlanner* m_planner = nullptr;
+    const StratBehaviourTree* m_bt = nullptr; StratBtAction m_btAction = nullptr; void* m_btUser = nullptr;
+    StratLod m_lod = StratLod::Full; float m_throttle = 1.0f; StratEvalBudget* m_budget = nullptr;
+    StratAuditRecord m_audit[16]; int m_auditHead = 0, m_auditCount = 0;
+
+    static bool IsTerminal(StratTaskState s) { return s == StratTaskState::Completed || s == StratTaskState::Failed || s == StratTaskState::Cancelled; }
+    static bool IsCandidateState(StratTaskState s) { return s == StratTaskState::Ready || s == StratTaskState::Executing || s == StratTaskState::Suspended || s == StratTaskState::Interrupted; }
+    int FindSlot(uint32_t id) const;
+    int AllocSlot() const;
+    int DependencyState(uint32_t id) const;                 // 0 unmet, 1 satisfied, 2 failed, 3 unknown
+    StratPriority EffectivePriority(const StratObjective& o) const;
+    float ScoreObjective(const StratObjective& o, const StratContext& ctx) const;
+    void EndObjective(int index, StratTaskState terminal, StratEnd why);
+    void AdvanceStep(int index);
+    void TaskFailed(int index);
+    void Deactivate(int index, StratReason nextReason);
+    void Evaluate(const StratContext& ctx);
+    void Log(const wchar_t* tag, const std::wstring& message) const;
+    void SyncMonitor();
+    void DetectFailures(const StratContext& ctx);
+    void HandleFailure(int index, StratFailure failure);
+    void AddPenalty(int objectiveKind, int taskKind);
+    float PenaltyFor(int objectiveKind, int taskKind) const;
+    float LearnedBias(const StratObjective& o, const StratContext& ctx) const;
+    void LearnEvent(int index, float reward);
+    void LearnFromEnd(int index, StratTaskState terminal, StratEnd why);
+    StratPrediction Predict(const StratObjective& o, const StratContext& ctx) const;
+    void ShareToTeam(TeamMessageKind kind, int id, float x, float y, float z, float value, float confidence);
+    void SyncTeam();
+    bool TryReplan(int index);
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 4 - Street Thug strategic profile. Game independent: the game (StreetThugBot.inl) only reports facts and executes
+// the returned goal with its existing movement, driving and combat code.
+//------------------------------------------------------------------------------
+// The pursuit behaviour states of the directive. Only the objective that is actually executing changes what the thug does;
+// the state is also useful for the HUD, diagnostics and future profiles.
+enum class StreetPursuitState : uint8_t { Normal, Alert, PursuitDetected, EscapeObjectiveActive, SearchState, Recovery, ResumeJob, Surrendered, Captured };
+
+namespace StreetThugStrat {
+    // Objective kinds (the learning model's actions) and task kinds of this profile.
+    constexpr int kObjJob = 1, kObjPursuit = 2, kObjMildPursuit = 3, kObjSafehouse = 4, kObjHeal = 5, kObjShopping = 6, kObjWander = 7;
+    constexpr int kTaskTravel = 1, kTaskWork = 2, kTaskLeave = 3, kTaskEscape = 4, kTaskSafehouse = 5, kTaskShop = 6, kTaskWander = 7;
+    // Game condition bits of this profile.
+    constexpr uint32_t kFlagNeedsHeal = StratFlag::GameBase << 0, kFlagWantsShop = StratFlag::GameBase << 1, kFlagJobActionable = StratFlag::GameBase << 2;
+    constexpr uint32_t kFlagJobDone = StratFlag::GameBase << 3, kFlagJobFailed = StratFlag::GameBase << 4, kFlagMildPursuit = StratFlag::GameBase << 5, kFlagNearDeath = StratFlag::GameBase << 6;
+}
+
+// What the game knows this frame. Everything is abstract (0..1 fractions, counts, flags); nothing here is engine specific.
+struct StreetThugFacts {
+    float x = 0, z = 0;
+    float hp01 = 1, armor01 = 0, ammo01 = 1; int cash = 0;
+    int wanted = 0; float policeSeeT = 99.0f, bustProgress01 = 0, nearestCopDist = 999.0f;
+    bool hunted = false;                                // police actively after him (the game's own definition: wanted and seen recently and serious)
+    bool inVehicle = false, inBuilding = false, captured = false, interacting = false, fighting = false, alarm = false;
+    // the current job
+    bool hasJob = false; uint32_t jobKey = 0;           // jobKey changes whenever it is a different job (new level / city / job)
+    int jobReward = 0; float jobTimeLeft = 0;           // time limit in seconds (0 = none)
+    bool jobActionable = false, jobDone = false, jobFailed = false;
+    int jobPhase = 0;                                   // 0 travelling to the building, 1 working inside, 2 leaving / escaping
+    int jobsCompleted = 0;                              // running count of finished jobs: a job that vanishes because this went up was completed
+    // needs
+    bool needsHeal = false, wantsShop = false; float safehouseDist = 1.0e9f;
+    // perception: the hostile entities the thug can legitimately see
+    const StratThreatEntity* hostiles = nullptr; int hostileCount = 0; bool alliesNearby = false;
+};
+
+struct StreetThugOrder {
+    bool valid = false;
+    AIStreetGoal goal = AIStreetGoal::Wander;           // what the existing goal code should work on (same enum PlanStreetPriority returns)
+    StreetPursuitState pursuit = StreetPursuitState::Normal;
+    bool jobSuspended = false;                          // the job is on hold (a pursuit or a more urgent need) and will be resumed
+    bool replan = false;                                // a failure was recognised: forget the current route (the game's replan hook)
+    StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    int threatLevel = 0; StratResponse response = StratResponse::Monitor;
+    StratDecision decision;
+};
+
+// The Street Thug Master AI profile: turns jobs, pursuits, needs and perceived hostiles into strategic objectives, runs them through
+// AIStrategyManager (priorities, suspend / resume, retries, failure recovery, learning) and answers with a goal. It owns one
+// manager; learning is scoped by thug class + game mode + difficulty and saved under the storage folder (when one is set).
+class AIStreetThugBrain {
+public:
+    AIStreetThugBrain();
+    ~AIStreetThugBrain();
+    void Configure(int thugClass, int difficulty, int mode);     // personality + isolated learning scope; saves / loads the learning file on a change
+    void SetStorageFolder(const std::string& folder);            // empty (default) disables persistence
+    void OnNewRun();                                             // new life / level / seed: objectives are forgotten, learning is kept
+    StreetThugOrder Step(const StreetThugFacts& facts, float dt);        // honours the level of detail (see SetLod)
+    void SetLod(StratLod lod);                                           // far agents step less often and return their last order in between
+    AIStrategyManager& Strategy() { return m_brain; }
+    void Flush();                                                // synchronous save of unsaved learning
+    static StratPersonality PersonalityFor(int thugClass, int difficulty);
+    static const wchar_t* PursuitName(StreetPursuitState state);
+private:
+    AIStrategyManager m_brain;
+    std::string m_dir, m_path;
+    int m_class = -1, m_diff = -1, m_mode = -1;
+    float m_clock = 0, m_stateT = 0;
+    uint32_t m_ids[7] = { 0, 0, 0, 0, 0, 0, 0 };                 // one live objective per kind (indexed by objective kind - 1)
+    float m_resubmitAt[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t m_jobKey = 0; bool m_hadJobKey = false, m_jobFinished = false; float m_jobRetryAt = 0;
+    int m_lastTask = 0;
+    int m_jobsDone = -1;
+    StratLod m_lod = StratLod::Full; StratLodGate m_gate; StreetThugOrder m_cached; bool m_hasCached = false; float m_lodDt = 0;
+    StreetThugOrder StepFull(const StreetThugFacts& facts, float dt);
+    StreetPursuitState m_pursuit = StreetPursuitState::Normal;
+    bool m_jobWasSuspended = false;
+    StratFailure m_seenFailure = StratFailure::None; uint32_t m_seenFailObj = 0;      // the failure already reported as a replan request
+    bool Live(int kind);                                         // is the objective of this kind still live
+    void Ensure(int kind, const StratInstruction& instruction, const StratTaskSpec* steps, int stepCount);
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 5 - Soldier On strategic profile. Game independent: the game (SoldierOnUI.inl, BotSoldierOn) reports facts and
+// applies the returned focus to its own goal candidates; walking, shooting and healing stay with its existing code.
+//------------------------------------------------------------------------------
+// What the demo soldier should concentrate on. Free leaves the game's own goal planner (PlanDemoGoal) unrestricted;
+// the others restrict it to that kind of goal while one exists.
+enum class SoldierFocus : uint8_t { Free, Heal, Resupply, Collect, Retreat };
+enum class SoldierCombatState : uint8_t { Calm, Engaged, Defending, Retreating, Extracting };
+enum class SoldierOrderKind : uint8_t { Assault, Collect, Extract, Defend };
+
+namespace SoldierOnStrat {
+    // Objective kinds (the learning model's actions) and task kinds of this profile.
+    constexpr int kObjMission = 1, kObjRetreat = 2, kObjHealCritical = 3, kObjHeal = 4, kObjResupply = 5, kObjCollect = 6, kObjExplore = 7, kObjOrder = 8, kObjResupplyDry = 9;
+    constexpr int kTaskAssault = 1, kTaskAdvance = 2, kTaskRetreat = 3, kTaskHeal = 4, kTaskResupply = 5, kTaskCollect = 6, kTaskExplore = 7, kTaskDefend = 8;
+    constexpr uint32_t kFlagHealWanted = StratFlag::GameBase << 0, kFlagHealCritical = StratFlag::GameBase << 1, kFlagResupplyWanted = StratFlag::GameBase << 2;
+    constexpr uint32_t kFlagDry = StratFlag::GameBase << 3, kFlagCollectWanted = StratFlag::GameBase << 4, kFlagMissionDone = StratFlag::GameBase << 5;
+}
+
+struct SoldierFacts {
+    float x = 0, z = 0;
+    float hp01 = 1, armor01 = 0, ammo01 = 1; int medkits = 0; bool dry = false;       // dry: every weapon is out of ammunition
+    int wave = 1, lives = 3, mode = 0;                                                // the wave is the mission; a new wave number means the last mission was finished
+    bool extracting = false;                                                          // the objective is met and the way out (stairs, exit) is the task
+    bool missionDone = false;                                                         // the game declares the mission complete
+    bool holding = false;                                                             // standing still on purpose (firing, healing): not a stall
+    bool healAvailable = false, resupplyAvailable = false, collectAvailable = false;  // a goal of that kind exists right now
+    int visibleEnemies = 0; float nearestEnemyDist = 999.0f;
+    const StratThreatEntity* hostiles = nullptr; int hostileCount = 0; bool alliesNearby = false;
+};
+
+// A mission order from a script, a squad commander, the player or another agent (the same path serves any source).
+struct SoldierMissionOrder {
+    SoldierOrderKind kind = SoldierOrderKind::Assault;
+    StratSource source = StratSource::Mission; StratPriority priority = StratPriority::High;
+    bool hasTarget = false; float x = 0, z = 0;
+    float lifetime = 0;                                                               // seconds until the order expires (0 = never)
+    float importance = 0.7f;
+};
+
+struct SoldierOrder {
+    bool valid = false;
+    SoldierFocus focus = SoldierFocus::Free;
+    SoldierCombatState combat = SoldierCombatState::Calm;
+    bool missionActive = false;
+    bool replan = false;                                                              // a failure was recognised: drop the current goal
+    StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    int threatLevel = 0; StratResponse response = StratResponse::Monitor;
+    StratDecision decision;
+};
+
+// The Soldier On Master AI profile: waves are missions with steps (assault, advance to the way out); survival needs (heal,
+// resupply), collecting, retreating, and mission orders are objectives with their own priorities. Learning is scoped by soldier
+// class + game mode + wave band and saved under the storage folder (when one is set).
+class AISoldierBrain {
+public:
+    AISoldierBrain();
+    ~AISoldierBrain();
+    void Configure(int soldierClass, int mode, int waveBand);
+    void SetStorageFolder(const std::string& folder);                                 // empty (default) disables persistence
+    void OnNewRun();                                                                  // game reset: objectives are forgotten, learning is kept
+    SoldierOrder Step(const SoldierFacts& facts, float dt);              // honours the level of detail (see SetLod)
+    void SetLod(StratLod lod);
+    uint32_t IssueOrder(const SoldierMissionOrder& order);                            // 0 when rejected (duplicate, invalid, no room)
+    bool CancelOrder(uint32_t id);
+    bool CompleteOrder(uint32_t id, bool success);
+    AIStrategyManager& Strategy() { return m_brain; }
+    void Flush();
+    static StratPersonality PersonalityFor(int soldierClass);
+    static const wchar_t* CombatName(SoldierCombatState state);
+private:
+    AIStrategyManager m_brain;
+    std::string m_dir, m_path;
+    int m_class = -1, m_mode = -1, m_band = -1;
+    float m_clock = 0;
+    uint32_t m_ids[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };                                // one live objective per kind (indexed by kind - 1; kind 8 = orders is not used)
+    float m_resubmitAt[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    int m_wave = -1, m_lives = -1, m_lastTask = 0;
+    StratLod m_lod = StratLod::Full; StratLodGate m_gate; SoldierOrder m_cached; bool m_hasCached = false; float m_lodDt = 0;
+    SoldierOrder StepFull(const SoldierFacts& facts, float dt);
+    StratFailure m_seenFailure = StratFailure::None; uint32_t m_seenFailObj = 0;
+    bool Live(int kind);
+    void Ensure(int kind, const StratInstruction& instruction, const StratTaskSpec* steps, int stepCount);
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 6 - Space Explorer and Neon Arena strategic profiles. Game independent: the games report facts and apply the result to
+// their own planners (PlanSpaceMission for the pilot, the steering bot for the arena ship); the policy and learning live here.
+//------------------------------------------------------------------------------
+// ---- Space Explorer ----
+// What the pilot should concentrate on. The adapter turns it into goal value scales for PlanSpaceMission (which still chooses the
+// goal, the engagement and the evasion itself).
+enum class SpaceFocus : uint8_t { Free, Job, SeekWork, Explore, Repair, Retreat };
+
+namespace SpaceStrat {
+    constexpr int kObjJob = 1, kObjSeekWork = 2, kObjExplore = 3, kObjRepair = 4, kObjRetreat = 5, kObjPatrol = 6;
+    constexpr int kTaskJob = 1, kTaskSeekWork = 2, kTaskExplore = 3, kTaskRepair = 4, kTaskRetreat = 5, kTaskPatrol = 6;
+    constexpr uint32_t kFlagHasJob = StratFlag::GameBase << 0, kFlagWantsWork = StratFlag::GameBase << 1, kFlagCanExplore = StratFlag::GameBase << 2, kFlagNeedsRepair = StratFlag::GameBase << 3;
+}
+struct SpaceFacts {
+    float x = 0, z = 0;
+    float hull01 = 1, shield01 = 1, energy01 = 1; int missiles = 0;
+    bool hasJob = false, jobWorkHere = false;           // an accepted job; its work is in this system
+    bool wantsWork = false, canExplore = false;         // the pilot may take a job at a station; unexplored places are within reach
+    bool haveHaven = false; float havenDist = 1.0e9f; bool inSafeZone = false, missileInbound = false;
+    bool holding = false;                               // dogfighting or evading: standing still is not a stall
+    int jobsCompleted = 0;                              // running count of finished jobs
+    const StratThreatEntity* hostiles = nullptr; int hostileCount = 0;
+};
+struct SpaceOrder {
+    bool valid = false;
+    SpaceFocus focus = SpaceFocus::Free;
+    float jobScale = 1, workScale = 1, exploreScale = 1, havenScale = 1;   // multipliers for the goal values the game hands to its planner
+    bool replan = false;                                // a failure was recognised: drop the current goal
+    StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    int threatLevel = 0; StratResponse response = StratResponse::Monitor;
+    StratDecision decision;
+};
+class AISpaceBrain {
+public:
+    AISpaceBrain();
+    ~AISpaceBrain();
+    void Configure(int shipProfile, int faction, int band);
+    void SetStorageFolder(const std::string& folder);
+    void OnNewRun();
+    SpaceOrder Step(const SpaceFacts& facts, float dt);                  // honours the level of detail (see SetLod)
+    void SetLod(StratLod lod);
+    AIStrategyManager& Strategy() { return m_brain; }
+    void Flush();
+    static StratPersonality PersonalityFor(int shipProfile);
+private:
+    AIStrategyManager m_brain;
+    std::string m_dir, m_path;
+    int m_profile = -1, m_faction = -1, m_band = -1;
+    float m_clock = 0;
+    uint32_t m_ids[6] = { 0, 0, 0, 0, 0, 0 }; float m_resubmitAt[6] = { 0, 0, 0, 0, 0, 0 };
+    int m_jobsDone = -1, m_lastTask = 0;
+    StratLod m_lod = StratLod::Full; StratLodGate m_gate; SpaceOrder m_cached; bool m_hasCached = false; float m_lodDt = 0;
+    SpaceOrder StepFull(const SpaceFacts& facts, float dt);
+    StratFailure m_seenFailure = StratFailure::None; uint32_t m_seenFailObj = 0;
+    bool Live(int kind);
+    void Ensure(int kind, const StratInstruction& instruction, const StratTaskSpec* steps, int stepCount);
+};
+
+// ---- Neon Arena ----
+// How the arena ship should steer: hunt the objective's targets, collect geoms, hold out (survive) or break away from pressure.
+enum class ArenaFocus : uint8_t { Hunt, Collect, Survive, Evade };
+namespace ArenaStrat {
+    constexpr int kObjHunt = 1, kObjCollect = 2, kObjSurvive = 3, kObjGeoms = 4, kObjEvade = 5, kObjRetreat = 6;
+    constexpr int kTaskHunt = 1, kTaskCollect = 2, kTaskSurvive = 3, kTaskGeoms = 4, kTaskEvade = 5;
+    constexpr uint32_t kFlagGeomNear = StratFlag::GameBase << 0, kFlagPressure = StratFlag::GameBase << 1, kFlagObjDone = StratFlag::GameBase << 2;
+}
+struct ArenaFacts {
+    float x = 0, z = 0;
+    int lives = 3, bombs = 0, wave = 1;
+    int objectiveClass = 0;                             // 0 hunt (kills, kill type, hives, score, mines ...), 1 collect geoms, 2 survive
+    float objectiveProgress01 = 0; bool objectiveDone = false;
+    bool geomNear = false;                              // a geom within pull range
+    float closestFoe = 999.0f; int crowd = 0; bool sniperCharging = false;
+    const StratThreatEntity* hostiles = nullptr; int hostileCount = 0;
+};
+struct ArenaOrder {
+    bool valid = false;
+    ArenaFocus focus = ArenaFocus::Hunt;
+    bool bomb = false;                                  // fire a bomb now (crowded in, or in a survival emergency)
+    bool replan = false;
+    StratFailure failure = StratFailure::None; StratRecovery recovery = StratRecovery::None;
+    int threatLevel = 0; StratResponse response = StratResponse::Monitor;
+    StratDecision decision;
+};
+class AIArenaBrain {
+public:
+    AIArenaBrain();
+    ~AIArenaBrain();
+    void Configure(int waveBand);
+    void SetStorageFolder(const std::string& folder);
+    void OnNewRun();
+    ArenaOrder Step(const ArenaFacts& facts, float dt);                  // honours the level of detail (see SetLod)
+    void SetLod(StratLod lod);
+    AIStrategyManager& Strategy() { return m_brain; }
+    void Flush();
+    static StratPersonality Personality();
+private:
+    AIStrategyManager m_brain;
+    std::string m_dir, m_path;
+    int m_band = -1;
+    float m_clock = 0, m_bombCool = 0;
+    uint32_t m_ids[6] = { 0, 0, 0, 0, 0, 0 }; float m_resubmitAt[6] = { 0, 0, 0, 0, 0, 0 };
+    uint32_t m_waveId = 0; int m_wave = -1, m_class = -1, m_lives = -1, m_lastTask = 0;
+    StratLod m_lod = StratLod::Full; StratLodGate m_gate; ArenaOrder m_cached; bool m_hasCached = false; float m_lodDt = 0;
+    ArenaOrder StepFull(const ArenaFacts& facts, float dt);
+    StratFailure m_seenFailure = StratFailure::None; uint32_t m_seenFailObj = 0;
+    bool Live(int kind);
+    void Ensure(int kind, const StratInstruction& instruction, const StratTaskSpec* steps, int stepCount);
+};
+
+//------------------------------------------------------------------------------
+// SIALS Phase 7 - worker thread, level-of-detail gate and benchmarks
+//------------------------------------------------------------------------------
+// Optional worker for strategic evaluation. The game submits an IMMUTABLE snapshot of an agent's context (a copy); the worker thread runs
+// AIStrategyManager::Update on it and the game reads the result with GetDecision(). One pending job per manager (a newer snapshot replaces
+// an older one and their time steps add up), a bounded queue, and a deterministic mode that runs the job inline for repeatable tests.
+// The managers are already thread safe (one mutex, microsecond critical sections), so this is purely a scheduling choice.
+class AIStrategyWorker {
+public:
+    explicit AIStrategyWorker(bool deterministic = false) : m_deterministic(deterministic) {}
+    ~AIStrategyWorker() { Stop(); }
+    AIStrategyWorker(const AIStrategyWorker&) = delete;
+    AIStrategyWorker& operator=(const AIStrategyWorker&) = delete;
+    void Start();
+    void Stop();
+    bool Submit(AIStrategyManager* manager, const StratContext& snapshot, float dt);   // false when the queue is full (the job is dropped, counted)
+    void Flush();                                                                       // waits until every submitted job has been processed
+    uint32_t Processed() const { return m_processed.load(); }
+    uint32_t Coalesced() const { return m_coalesced.load(); }
+    uint32_t Dropped() const { return m_dropped.load(); }
+private:
+    struct Job { AIStrategyManager* manager = nullptr; StratContext context; float dt = 0; };
+    static constexpr int kCapacity = 64;
+    std::mutex m_mutex; std::condition_variable m_wake, m_idle;
+    Job m_job[kCapacity]; int m_count = 0; bool m_busy = false, m_stop = false;
+    std::thread m_thread; bool m_deterministic;
+    std::atomic<uint32_t> m_processed{ 0 }, m_coalesced{ 0 }, m_dropped{ 0 };
+    void Run();
+};
+
+struct AIStrategyBenchmarkResult {
+    int agents = 0; float simSeconds = 0;
+    float avgUpdateMicros = 0, maxUpdateMicros = 0;     // cost of one manager Update (almost always the cheap path)
+    uint32_t evaluationsFull = 0, evaluationsLod = 0;   // the same population with every agent at full detail, and with level of detail applied
+    size_t bytesPerAgent = 0;
+    float learnedSuccessRate = 0, plainSuccessRate = 0; // identical agents, learning on / off, same hidden environment
+    bool passed = false;
+};
+
+// ---- SPACE INVADERS 2026 (Ctrl+Alt+F9).  The game owns the field, the formations and the collisions; GamingAI owns the POLICY: how fast and how fiercely a wave attacks
+// (PlanInvaderPace) and how the attract-mode pilot flies (PilotInvader).  Both are pure functions of their facts: no state, no allocation. ----
+constexpr int kInvadersScene = 42;                      // the scene id of Space Invaders 2026
+constexpr int kAiLastArcadeScene = 48;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (48 = High Rise Agent 2027)
+struct AIInvaderPace {
+    float speedMul = 1.0f;                              // formation and diver speed multiplier
+    float fireInterval = 1.2f;                          // mean seconds between enemy shots
+    float shotSpeed = 6.5f;                             // field units a second
+    float diveInterval = 6.0f;                          // mean seconds between dives
+    int   maxShots = 5;                                 // enemy shots allowed in the air
+    float armour = 0.0f;                                // extra hit points per invader: the whole part for all, the fraction as the share carrying one more (ArmourShare)
+    float edgeStep = 1.0f;                              // multiplier on the drop a formation takes each time it hits a side
+    int   maxDivers = 1;                                // divers allowed at once (a dive-storm wave adds two)
+};
+struct AIInvaderThreat { float x, y, vx, vy; };
+// WAVE TWISTS (bit mask): extra hazards laid over a formation as the game goes on.
+enum AIInvaderMod : int { kAiIvBlitz = 1, kAiIvArmoured = 2, kAiIvFrenzy = 4, kAiIvDiveStorm = 8, kAiIvHotShots = 16, kAiIvReinforce = 32, kAiIvSaucerRaid = 64, kAiIvFreeFall = 128 };
+constexpr int kAiIvModCount = 8;
+struct AIInvaderFacts {
+    static constexpr int kMaxThreats = 48;
+    AIInvaderThreat threats[kMaxThreats] = {};
+    int   threatCount = 0, bombs = 0;
+    float shipX = 0.0f, shipY = 0.0f, halfWidth = 15.0f, shipSpeed = 15.0f, targetX = 0.0f;
+    bool  haveTarget = false, shieldReady = false;
+};
+struct AIInvaderOrder { float move = 0.0f; bool fire = false, bomb = false, shield = false; };
+
+// ---- INERTIAL ARENA SHOOTER (Scoptiliptic).  The game reports what is on the field; GamingAI::PilotArenaShip decides what to shoot, when to stay and fight and where to fly to evade.
+// Every position is RELATIVE TO THE SHIP in the field's flat logic plane (x, z; the short way round on a wrapping field).  Headings are degrees, 0 = +z, 90 = +x. ----
+struct AIArenaShipBody {
+    float x = 0, z = 0, x2 = 0, z2 = 0;                 // centre; (x2, z2) is the far end when `segment` (a bolt or a sniper's line)
+    float vx = 0, vz = 0;
+    float killRadius = 0.9f;                            // the ship dies when its centre is this close (for a ring: its radius now; for a blast: its reach now)
+    float hitRadius = 0.6f;                             // how near a shot must pass
+    float homing = 0.0f;                                // how fast (per second) its velocity swings toward the ship
+    float armTime = 0.0f;                               // seconds during which it is still arriving: harmless, motionless and cannot be hit
+    float strikeTime = -1.0f;                           // >= 0: it only hurts around this moment (an announced beam)
+    float ringSpeed = 0.0f;                             // > 0: its radius grows at this speed
+    float blastRadius = 0.0f;                           // > 0 with ringSpeed: a solid blast disc growing to this size; 0: a thin expanding ring
+    float pull = 0.0f;                                  // > 0: drags the ship toward it (gravity well), within pullRange
+    float pullRange = 0.0f;
+    float value = 0.0f;                                 // worth as a target
+    int   id = -1;                                      // stable per object, for target persistence
+    bool  segment = false;
+    bool  shootable = false;                            // a shot would count now
+    bool  objective = false;                            // the wave's objective wants it destroyed
+    bool  volatileShot = false;                         // shooting it from here would catch the ship in its blast
+};
+struct AIArenaShipBlock { float x0, x1, z0, z1; };      // a solid rubber lane, relative to the ship
+struct AIArenaShipFacts {
+    static constexpr int kMaxBodies = 224, kMaxBlocks = 16;
+    AIArenaShipBody bodies[kMaxBodies];
+    AIArenaShipBlock blocks[kMaxBlocks] = {};
+    int   bodyCount = 0, blockCount = 0;
+    float heading = 0, vx = 0, vz = 0;
+    float wallLeft = -1.0e6f, wallRight = 1.0e6f, wallBottom = -1.0e6f, wallTop = 1.0e6f;     // where the ship's centre bounces (relative)
+    float invulnerable = 0;                             // seconds left
+    float turnRate = 230.0f, thrust = 12.0f, drag = 0.12f, maxSpeed = 10.0f, shipRadius = 0.5f;
+    float shotSpeed = 15.0f, shotCarry = 0.3f, shotLife = 1.6f, muzzle = 0.9f;
+    float caution = 0.5f;                               // 0 bold .. 1 careful
+    float dt = 0.016f;
+};
+struct AIArenaShipMemory { int target = -1; float heading = 0, evadeHold = 0; bool evading = false, thrust = false; };
+struct AIArenaShipOrder { float turn = 0.0f; bool thrust = false, fire = false, evading = false; int target = -1; };
+
+// ---- GALAXIAN 2026 / GALAGA 2026 (Ctrl+Alt+F10 / F11): how hard a stage attacks.  The pilot is PilotInvader (the same fixed-screen shooter policy). ----
+struct AIGalaxyPace {
+    float speedMul = 1.0f;                              // diver and entry speed multiplier
+    float diveInterval = 2.6f;                          // mean seconds between attacks
+    int   maxDivers = 3;                                // attackers allowed in flight (a leader's escorts may exceed it)
+    float fireInterval = 0.9f;                          // mean seconds between a diver's volleys
+    float shotSpeed = 7.0f;                             // field units a second
+    int   maxShots = 6;                                 // enemy shots allowed in the air
+    float beamChance = 0.45f;                           // Galaga: how often an attacking command ship tries a capture
+    float armour = 0.0f;                                // extra hit points (modern rules): guards and leaders take all of it, drones and wingmen half
+};
+
+// ---- TOADSTER 2026 (Ctrl+Alt+F12): the road-and-river crossing game.  The game owns the lanes, traffic and collisions; GamingAI owns the
+// POLICY: how fast and crowded a level is (PlanToadPace) and which way the attract-mode toad hops (PilotToad).  Both are pure functions. ----
+constexpr int kAiToadMoves = 5;                         // 0 wait, 1 forward, 2 back, 3 left, 4 right
+struct AIToadPace {
+    float speedMul = 1.0f;                              // multiplies every lane's speed
+    float crowding = 0.0f;                              // 0 .. 1: shorter gaps between vehicles, wider gaps between platforms
+    float timeLimit = 45.0f;                            // seconds for one crossing
+    float diveShare = 0.0f;                             // share of turtle groups that dive
+    int   crocodiles = 0;                               // river lanes that carry a crocodile
+    bool  snake = false;                                // a snake patrols the middle bank
+    bool  homeCroc = false;                             // a crocodile head appears in the home bays
+};
+struct AIToadFacts {
+    bool  safe[kAiToadMoves] = {};                      // the landing spot is safe when the hop ends
+    float lasts[kAiToadMoves] = {};                     // seconds that spot then stays safe (capped by the adapter)
+    float offTarget[kAiToadMoves] = {};                 // sideways distance from the wanted home bay after the move
+    int   row = 0, goalRow = 12;
+    float idle = 0.0f;                                  // seconds since the last hop
+};
+
+// ---- SQUADRON FIGHTER (Alt+F1): the vertical-scrolling, part-docking shooter.  The game owns the terrain, enemies, collisions and drawing; GamingAI owns
+// the POLICY: how hard a level is (PlanCrestaPace) and how the attract-mode ship flies (PilotCresta).  Both are pure functions of plain values. ----
+constexpr int kAiCrestaAirKinds = 36;                 // attacker kinds the pace can unlock (the game's TcAirKind order: earliest = simplest)
+constexpr int kAiCrestaThreats = 24;                    // nearest dangers the adapter reports to the pilot
+struct AICrestaPace {
+    float scrollSpeed = 2.2f;                           // world units a second the ground moves under the ship
+    float enemySpeed = 1.0f;                            // multiplies every attacker's flight speed
+    float fireInterval = 1.9f;                          // mean seconds between one shooter's shots
+    float shotSpeed = 5.4f;                             // enemy shot speed, field units a second
+    int   maxShots = 24;                                // enemy shots allowed in the air at once
+    float waveGap = 2.7f;                               // seconds between air waves
+    int   waveSize = 4;                                 // attackers in a typical wave
+    int   variety = 4;                                  // attacker kinds in play (1 .. kAiCrestaAirKinds)
+    float armour = 0.0f;                                // extra hit points for every attacker and installation
+    float groundDensity = 0.4f;                         // 0 .. 1: ground installations per stretch of land / sea
+    float bossArmour = 1.0f;                            // multiplies the end-of-area fortress's hit points
+    float aimedShare = 0.4f;                            // share of enemy shots aimed at the ship (the rest fly straight down or in patterns)
+    float levelLength = 150.0f;                         // scroll distance before the fortress appears
+    float waveRush = 0.0f;                              // within an area: extra attacker speed per wave after the 10th (0.04 = +4 % a wave)
+    float waveRushCap = 0.0f;                           // ... up to this much extra (1.0 = double speed)
+    float bossFire = 1.0f;                              // the fortress's pause between attacks and the gaps inside a burst are multiplied by this (smaller = faster fire)
+    float bossShot = 1.0f;                              // the fortress's shots and the warning before its lasers: shot speed multiplier (bigger = faster bullets)
+};
+struct AICrestaFacts {
+    float px = 0.0f, py = 3.0f;                         // the ship, in field units (x across, y up the screen from the bottom edge)
+    float halfW = 8.0f, minY = 1.0f, maxY = 11.0f;      // where the ship may fly
+    float speed = 7.0f;                                 // the ship's top speed (units a second)
+    int   threats = 0;                                  // filled entries below: shots and bodies that kill on contact
+    float tx[kAiCrestaThreats] = {}, ty[kAiCrestaThreats] = {}, tvx[kAiCrestaThreats] = {}, tvy[kAiCrestaThreats] = {}, tr[kAiCrestaThreats] = {};
+    bool  hasTarget = false; float targetX = 0.0f, targetY = 0.0f;       // what to line up under and shoot
+    bool  hasPod = false;    float podX = 0.0f, podY = 0.0f;              // a ship part waiting to be collected
+    int   parts = 0;                                    // parts docked (0 .. 4)
+    bool  formationReady = false, bossActive = false, phoenix = false;
+    float beamX = 0.0f, beamW = 0.0f;                   // a warning / live laser column to keep out of (beamW 0 = none)
+};
+struct AICrestaOrder { float mx = 0.0f, my = 0.0f; bool fire = true, formation = false; };
+
+// ---- TIME AGENT (Alt+F2): the all-directions dogfight through the eras.  The game owns the planes, collisions and drawing; GamingAI owns the
+// POLICY: how hard a level is (PlanTimePace) and how the attract-mode plane flies (PilotTimeAgent).  Both are pure functions of plain values. ----
+constexpr int kAiTimeThreats = 24;                      // nearest dangers the adapter reports to the pilot
+constexpr int kAiTimeTargets = 12;                      // nearest enemies it may chase
+struct AITimePace {
+    float foeSpeed = 5.6f;                              // an ordinary fighter's speed (the player cruises at 7.5)
+    float turnRate = 70.0f;                             // how fast an enemy can turn, degrees a second (aces 1.5 x, heavies 0.5 x)
+    float fireInterval = 2.4f;                          // mean seconds between one enemy's shots
+    float shotSpeed = 9.5f;                             // enemy bullet speed
+    float lead = 0.2f;                                  // 0 .. 1: how much of the player's motion enemy gunners allow for
+    int   maxFoes = 10;                                 // enemies in the sky at once
+    int   maxShots = 40;                                // enemy shots in the air at once
+    float spawnGap = 1.1f;                              // seconds between new arrivals
+    int   killQuota = 48;                               // kills that bring the boss
+    int   armour = 0;                                   // extra hits every enemy takes
+    float aceShare = 0.1f, heavyShare = 0.07f;          // of new arrivals: share of aces and heavies (the rest are fighters)
+    float formationChance = 0.3f;                       // chance a new arrival is a whole V formation of fighters
+    float missileShare = 0.3f;                          // from the jet age on: chance an ace or heavy fires a homing missile instead of guns
+    float bossArmour = 1.0f;                            // multiplies a boss's hit points
+    float bossFire = 1.0f;                              // a boss's pause between attacks and the gaps inside a burst (smaller = faster fire)
+    float bossShot = 1.0f;                              // a boss's shot speed multiplier (bigger = faster bullets)
+    float bossSpeed = 4.6f;                             // a boss's flying speed
+};
+struct AITimeFacts {
+    float px = 0.0f, pz = 0.0f, heading = 0.0f, speed = 7.5f, turnRate = 220.0f;   // the plane (heading in degrees: 0 = north (+z), 90 = east (+x))
+    int   threats = 0;                                  // dangers (shots, enemies, missiles, boss bodies): position, velocity, radius
+    float tx[kAiTimeThreats] = {}, tz[kAiTimeThreats] = {}, tvx[kAiTimeThreats] = {}, tvz[kAiTimeThreats] = {}, tr[kAiTimeThreats] = {};
+    int   targets = 0;                                  // enemies worth chasing (nearest first)
+    float gx[kAiTimeTargets] = {}, gz[kAiTimeTargets] = {};
+    bool  hasBoss = false; float bossX = 0.0f, bossZ = 0.0f;
+    bool  hasChute = false; float chuteX = 0.0f, chuteZ = 0.0f;
+    int   bombs = 0;                                    // time bombs left
+    float boostGauge = 1.0f;                            // the afterburner gauge (0 .. 1)
+};
+struct AITimeOrder { float heading = 0.0f; bool fire = true, bomb = false, boost = false; };
+
+// ---- HIGH RISE AGENT 2027 (Alt+F3): a side-on spy shooter through a cut-away tower block.  The game owns the building, the elevators, the bullets
+// and the drawing; GamingAI owns the POLICY: how hard a building is (PlanRisePace), how a security agent hunts the player (ChooseRiseFoe) and how the
+// attract-mode agent plays (PilotRise: hunt, duck, shoot, collect every secret file, reach the getaway car).  All pure functions of plain values. ----
+constexpr int kRiseScene = 48;                          // the scene id of High Rise Agent 2027
+constexpr int kAiRiseFoes = 8;                          // nearest enemies on the agent's floor the adapter reports
+constexpr int kAiRiseShots = 8;                         // nearest enemy bullets on the agent's floor
+constexpr int kAiRiseCars = 4;                          // elevators the agent may ride
+struct AIRisePace {
+    float foeSpeed = 2.2f;                              // an enemy's walking speed (units a second; the agent walks at 4.2)
+    float fireGap = 1.9f;                               // mean seconds between one enemy's shots
+    float aimTime = 0.60f;                              // seconds an enemy takes to raise his gun before the first shot of a sighting
+    float shotSpeed = 9.0f;                             // enemy bullet speed
+    float duckShare = 0.25f;                            // share of enemy shots fired from a crouch (low: jump them)
+    float dodge = 0.25f;                                // chance an enemy ducks / jumps the agent's bullet when he sees it coming
+    int   maxFoes = 4;                                  // enemies inside the building at once
+    float spawnGap = 3.4f;                              // seconds between enemies stepping out of doors
+    int   armour = 0;                                   // extra hits every enemy takes
+    int   kinds = 1;                                    // enemy kinds unlocked (1 .. 6)
+    float alarmSecs = 120.0f;                           // seconds in a building before the alarm goes off (enemies then come twice as fast)
+    float squatTime = 0.3f;                             // an enemy must have been squatting this long before he may fire a LOW shot (the agent's cue to jump)
+};
+struct AIRiseFoeFacts {
+    int   floor = 0; float x = 0.0f; int kind = 0;      // the enemy (kind 0 .. 6)
+    int   face = 1;                                     // the way he faces (+1 right, -1 left)
+    int   playerFloor = 0; float playerX = 0.0f;        // the agent
+    bool  playerDucking = false, playerAirborne = false, playerHidden = false;     // hidden: inside a door / car, or out of sight
+    float light = 1.0f;                                 // 0 .. 1: light where the enemy stands (in the dark he sees less and aims slower)
+    float stairDownX = 1.0e9f, stairUpX = 1.0e9f;      // on his floor: where the stair down starts / where the stair up starts (1e9 = none)
+    float gunReady = 0.0f;                              // seconds until his gun may fire again
+    float aimed = 0.0f;                                 // seconds he has held the agent in his sights
+    bool  incomingHigh = false, incomingLow = false;    // one of the agent's bullets will reach him within 0.4 s at head / knee height
+    float time = 0.0f; int id = 0;                      // game clock and a per-enemy number (varies the behaviour)
+    float range = 7.0f;                                 // the distance he likes to fight at
+    float walkSpeed = 2.0f;                             // his walking speed (units a second): weighs the stairs against the lifts
+    bool  onScreen = true;                              // he is in the player's view: an enemy may only aim and fire while he can be seen on screen
+    float crouchedFor = 0.0f;                           // seconds he has been squatting (0 standing): a low shot needs pace.squatTime of it first
+    // THE ELEVATORS: riding one (inCar: the car's floor, fractional, and its span), or those serving his floor that he may board (not the agent's,
+    // not full): x, where the car is, its span, and whether it stands open and level with his floor now.
+    bool  inCar = false; float carFloor = 0.0f; int carLo0 = 0, carHi0 = 0;
+    int   cars = 0;
+    float carX[kAiRiseCars] = {}, carPos[kAiRiseCars] = {}; int carLo[kAiRiseCars] = {}, carHi[kAiRiseCars] = {}; bool carHere[kAiRiseCars] = {};
+};
+// car: board car `car` (an index into the facts' list) now; rideTo: the floor the car he rides (or boards) should take him to; exitCar: step out now.
+struct AIRiseFoeOrder { int move = 0; int climb = 0; int face = 1; bool duck = false, jump = false, fire = false, fireLow = false, aiming = false; int car = -1, rideTo = -1; bool exitCar = false; };
+struct AIRiseFacts {
+    int   floor = 0, floors = 1; float x = 0.0f; int face = 1;      // the agent: floor (0 = the garage), position, facing
+    bool  ducking = false, airborne = false, inCar = false, busy = false;   // busy: on stairs / inside a door / on the rope - no orders wanted
+    float carFloor = 0.0f;                              // the floor (fractional) of the car he rides
+    int   foes = 0;                                     // enemies on his floor (dx = enemy x - agent x)
+    float foeDx[kAiRiseFoes] = {}; bool foeAiming[kAiRiseFoes] = {}, foeDucking[kAiRiseFoes] = {}, foeUnderLamp[kAiRiseFoes] = {};
+    int   shots = 0;                                    // enemy bullets on his floor coming his way: dx, speed toward him, height above the floor
+    float shotDx[kAiRiseShots] = {}, shotV[kAiRiseShots] = {}, shotY[kAiRiseShots] = {};
+    int   goalFloor = 0; float goalX = 0.0f;           // the next objective (a secret door, or the getaway car), chosen by the adapter
+    float stairDownX = 1.0e9f, stairUpX = 1.0e9f;      // on his floor (1e9 = none)
+    int   cars = 0;                                     // elevators serving his floor: x, lowest / highest floor, where the car is now, doors open and level with his floor
+    float carX[kAiRiseCars] = {}, carPos[kAiRiseCars] = {}; int carLo[kAiRiseCars] = {}, carHi[kAiRiseCars] = {}; bool carHere[kAiRiseCars] = {};
+    float walkSpeed = 4.2f, time = 0.0f;
+};
+struct AIRiseOrder { float mx = 0.0f; bool up = false, down = false, jump = false, fire = false; };
 
 // ================================================================================================
 //  STEADY AIM and WARP POLICY (any pilot that flies to a goal in 3D: a player's autopilot, a demo pilot, an NPC trader).  World space, value-only.
@@ -647,7 +2494,9 @@ public:
     void RecordGameUpdate(const AIGameFrame& frame);
     void NotifyGameReset();
     void EndGameSession(AIGameEnd reason);
+    void DiscardGameSession();            // abandon the run in progress as incomplete (shutdown, game switch): nothing of it is saved
     AIListenerReply RequestGameStrategy(int scene, int player = 1, bool demo = false);
+    AITacticalAdvice GetTacticalAdvice() const;
     uint64_t RequestGameRecovery(int scene, uint64_t revision, float x, float y,
         float goalX, float goalY, const AINavigationCandidate* candidates, int count);
     bool PollGameRecovery(int scene, uint64_t revision, AIRecoveryPlan& plan);
@@ -660,6 +2509,38 @@ public:
     bool EncounterDefeated(uint64_t area, int kind) const;
     void RecordEncounterDefeat(uint64_t area, int kind);
     static bool FullBoardStrength(int iq);
+    static int  BoardSlot(int scene);                                                   // index into the per-scene advisor cache: 0..2 = Chess / 3D Chess / Xiangqi, 3 = Go, -1 = not a board game
+    static int  ScoreGoMove(const AIBoardPlan& plan, const AIGoMoveFacts& facts, const AIGoStyle& style);   // Go: priority of one candidate (higher = look at it first)
+    static bool ShouldPassGo(const AIBoardPlan& plan, bool opponentPassed, float winRate, int bestPrior, int moveNumber, int boardSize);   // Go: end the game now?
+    static int  ChooseHeartsCard(const AIHeartsFacts& facts);                           // Hearts: the index (into facts.hand) of the legal card to play
+    static void ChooseHeartsPass(const AIHeartsPassFacts& facts, int outIndex[3]);      // Hearts: the three hand indices to pass
+    static AIRtsPlan PlanRtsStrategy(const AIRtsFacts& facts);                          // Dominion (RTS): what the enemy commander builds next (city / arsenal / defences) and when it attacks
+    static AIRtsNukePlan PlanRtsNuke(const AIRtsNukeFacts& facts);                      // Dominion: whether to fire a ready warhead now, and where
+    static float RtsNukeHoldSeconds(int level, int difficulty);                         // Dominion: the earliest time into a level at which the AI may use a warhead
+    static int PickRtsScoutSector(const AIRtsScoutFacts& facts);                        // Dominion: the sector (0..63, row-major) a scout should search next; -1 = all searched
+    static float RtsIntelSeconds(int level, int difficulty);                            // Dominion: after this long the commander's spies report the player's position even if every scout died
+    static int PlanRtsProduction(const AIRtsProductionFacts& facts);                    // Dominion: which unit a completed production building should train (-1 = hold)
+    static int  ChooseBackgammonTurn(const AIBackgammonFacts& facts);                   // Backgammon: the index (into facts.cand) of the resulting position to play for
+    static AIInvaderPace PlanInvaderPace(int wave, int difficulty, int mods = 0);      // Space Invaders 2026: how hard wave `wave` attacks at difficulty 0 EASY .. 3 INSANE, with its twists
+    static int PlanInvaderMods(int round, int difficulty);                             // Space Invaders 2026: the AIInvaderMod bits for the round-th formation wave (0 = none)
+    static AIInvaderOrder PilotInvader(const AIInvaderFacts& facts);                    // Space Invaders 2026: the attract-mode pilot's move, fire and bomb
+    static AIArenaShipOrder PilotArenaShip(AIArenaShipMemory& memory, const AIArenaShipFacts& facts);      // Scoptiliptic: threat-first targeting, opportunity fire and simulated evasion (fixed memory, no allocation)
+    static float PlanEnemyArmour(int level, int difficulty);                         // Space Invaders / Galaxian / Galaga 2026: extra hit points at a level, rising with every level
+    static int  ArmourShare(float armour, int slot);                                 // the whole extra hit points that the enemy in pool slot `slot` receives from `armour`
+    static float LevelPressure(int level);                                             // 0 at level 1 rising without pause to 1 at level 1000: how far through the campaign a level is
+    static int  ChooseBossAttack(int boss, int turn);                                  // Space Invaders / Galaxian / Galaga 2026: which of the 8 mothership attacks boss number `boss` (1 = first) uses on turn `turn`
+    static AIToadPace PlanToadPace(int level, int difficulty);                        // Toadster 2026: how hard level 1 .. 2000 is at difficulty 0 EASY .. 3 EXPERT
+    static int  PilotToad(const AIToadFacts& facts);                                  // Toadster 2026: the attract-mode toad's move (0 .. kAiToadMoves - 1)
+    static int  ChooseBossPattern(int seed, int turn, int slots);                     // Squadron Fighter / Time Agent: which of a boss's `slots` firing patterns turn `turn` uses (every pattern once per cycle; the order varies by seed)
+    static AICrestaPace PlanCrestaPace(int level, int difficulty);                    // Squadron Fighter: how hard area 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
+    static AICrestaOrder PilotCresta(const AICrestaFacts& facts);                     // Squadron Fighter: the attract-mode ship's stick, fire and formation choice
+    static AITimePace  PlanTimePace(int level, int difficulty);                       // Time Agent: how hard level 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
+    static AITimeOrder PilotTimeAgent(const AITimeFacts& facts);                      // Time Agent: the attract-mode plane's heading, fire and time-bomb choice
+    static AIRisePace     PlanRisePace(int level, int difficulty);                    // High Rise Agent 2027: how hard building 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
+    static AIRiseFoeOrder ChooseRiseFoe(const AIRiseFoeFacts& facts, const AIRisePace& pace);   // High Rise Agent 2027: how one security agent hunts the player this frame
+    static AIRiseOrder    PilotRise(const AIRiseFacts& facts);                        // High Rise Agent 2027: the attract-mode agent (hunt, duck, shoot, collect the files, leave)
+    static AIGalaxyPace PlanGalaxyPace(bool galaga, int stage, int difficulty);       // Galaxian / Galaga 2026: how hard stage `stage` attacks at difficulty 0 EASY .. 3 INSANE
+    static int  EvaluateBackgammon(const AIBgPosition& position, int side, int difficulty);   // Backgammon: how good a position is for `side` (higher = better; roughly pips)
     AIBoardPlan RequestBoardStrategy(int scene, uint64_t position, int iq, int moveNumber, int pieces, int purpose, bool demo);
     static void OrderBoardMoves(const AIBoardPlan& plan, const AIBoardCandidate* moves, int count, int* order);
     bool AcknowledgeBoardSuggestion(const AIBoardPlan& plan, const AIBoardCandidate& move, int score, int depth, bool valid);
@@ -678,10 +2559,18 @@ public:
     static float BossCombatRange(float weaponRange, float bodyRadius, float healthFraction);
     static bool ShouldUseCombatMedkit(float healthFraction, int medkits);
     // Demo stall policy.  The adapter calls ObserveDemoStall once per demo frame with facts it already has; the core decides when the demo is stuck and what to do:
-    //   Refresh - drop cached advice and per-game bot memory (about 4 s without progress), Probe - hold the returned unit direction for a short pulse of input (every 6 s after that).
-    // Progress is a score / lives / wave change or the position moving more than a short distance; games without a position are never flagged (board games decide their own moves).
+    //   Refresh - retrieve current persisted advice after a short lack of progress, Probe - hold a learned heading and then scan alternate headings around it.
+    // Progress is a score / lives / wave change or travelling more than two units from the anchor; games without a position are never flagged (board games decide their own moves).
     static AIDemoUnstick ObserveDemoStall(AIDemoWatchdog& state, float dt, bool playing, bool hasPosition, float x, float y,
-        int score, int lives, int wave, float& dirX, float& dirY);
+        int score, int lives, int wave, float preferredX, float preferredY, float& dirX, float& dirY);
+    // NEW DIRECTIVE.  Returns 0 normally; 1 when the actor has stayed within `radius` units of one spot for `window` seconds with no score / lives / wave change (the adapter must drop every
+    // remembered goal, ban and route and take a fresh directive); 2 when that happened again right after a directive (the adapter must reposition the actor even if enemies are in sight).
+    static int ObserveDemoLoiter(AIDemoLoiter& state, float dt, bool playing, float x, float y, int score, int lives, int wave, float radius = 14.0f, float window = 20.0f);
+    // ALWAYS AN ACTION.  The planners (goal choice, local navigation, recovery advice) can all come back empty - every goal rejected, every candidate step blocked.  A demo must never answer
+    // that with "do nothing", so the adapter hands the engine the collision-checked candidate steps it has (position, clear flag, danger) and gets back a unit heading toward an OPEN one:
+    // the clear candidate with the least danger, starting the search at a rotating cursor so repeated calls try a different way out each time instead of the same dead end.  False only when
+    // every candidate is blocked (the stall watchdog's Reposition then takes over).
+    static bool ChooseOpenHeading(const AINavigationCandidate* candidates, int count, float x, float y, uint32_t& cursor, float& dirX, float& dirY);
     // Longest a board-game search may run before the adapter plays a legal fallback: the configured limit plus slack, and a much shorter bound for the attract demo.
     static float BoardSearchDeadline(int timeLimitSeconds, bool demo, float unlimitedSeconds);
     // Newest presentation context journalled for a scene and source (this run's live copy first, then the persisted file loaded by the worker).  False when nothing was recorded.
@@ -696,15 +2585,78 @@ public:
     // candidate counts keep decisions independent of disk IO and worker latency.
     static int PlanDemoGoal(AIDemoPlan& plan, const AIDemoGoal* goals, int count,
         float x, float y, float health, bool needsAmmo, float dt, const AIGameStrategy& strategy);
+    static float ScoreDemoEnemy(const AIDemoEnemyFact& fact);
+    static AIDemoCombatDecision DecideDemoCombat(float healthFraction, bool enemyVisible,
+        bool objectiveCritical, float danger, bool hasUsableItem, bool lowAmmo);
     static void RejectDemoGoal(AIDemoPlan& plan);
     static bool CanFireFacing(float angularError);
     static int DemoViewMode(float elapsed, const AIGameStrategy& strategy);
     static void ObserveDemoPerformance(AIDemoPerformance& state, int score, int wave, int lives, float elapsed);
-    static float DemoTimeLimit(const AIDemoPerformance& state, float elapsed, float normalLimit);
+    static float DemoTimeLimit(int configuredMinutes);                 // seconds one demo run may last (the Demo Play Length setting)
     static int PlanDemoSeparation(AIDemoEscapeMemory& memory, const AIDemoContact* contacts,
         int count, const AIDemoEscapeCandidate* candidates, int candidateCount, float dt);
     static float GunnerPositionScore(float targetDistance, int coverFaces, int firingLanes);
     static bool GunnerShouldAdvance(bool visible, float distance, float weaponRange, float contactAge);
+    static void BuildReachability(int width, int height, int start, AITerrainReader reader,
+        const void* context, uint8_t* reachable, int capacity);
+    static void PlanGroundVehicle(AIGroundVehicleMemory& memory, const AIGroundVehicleState& state,
+        const AINavigationCandidate* candidates, int count, const AICombatThreat* threats, int threatCount);
+    // Vehicle intelligence (see AIVehicleFacts): pure functions of their arguments, fixed memory, no allocation.  Racing rivals / traffic and Street Thug traffic report facts and execute the orders.
+    static AIDriverProfile VehicleDriverProfile(AIDriverType type, float difficulty01);
+    static AIVehicleOrder PlanVehicle(AIVehicleMemory& memory, const AIVehicleFacts& facts, const AIDriverProfile& profile);
+    static int ResolveVehicleDeadlock(const AIVehicleDeadlockEntry* entries, int count);                    // index of the vehicle granted movement priority
+    static void SetVehicleDebug(bool enabled);                                                              // state-change logging through debug.logLevelMessage (off by default)
+    static bool VehicleDebugEnabled();
+    static int RunVehicleScenarios(AIVehicleScenarioResult* results, int capacity, bool log);               // repeatable test scenarios; returns how many ran
+    static int RunStrategyScenarios(AIStrategyScenarioResult* results, int capacity, bool log);          // SIALS phase 1: repeatable strategy scenarios (instructions, suspend / resume, retry, hysteresis, aging); returns how many ran
+    static bool RunStrategyBenchmark(AIStrategyBenchmarkResult& result, int agents = 128, float simSeconds = 8.0f, bool log = false);   // SIALS: crowd cost with / without level of detail, memory per agent, learning on vs off
+    static int RunStrategySelfTest(bool log = true);                                                                                   // SIALS: every scenario + the benchmark; returns the number of failures (0 = healthy); DEFINE_SIALS_SELFTEST runs it at start-up
+    // Street Thug police policy (plain functions of facts: no allocation, no external commands).
+    static float PoliceHeatFor(AICrime crime, bool witnessed, int wanted);
+    static int   PoliceWantedFromHeat(float heat);
+    static int   PoliceSquadSize(int wanted, int level, float aggression);
+    static float PoliceLoseTime(int wanted, float aggression);
+    static void  ObservePolice(AIPoliceMemory& memory, const AIPoliceFacts& facts, float dt);
+    static void  PoliceThiefEscaped(AIPoliceMemory& memory);
+    static AIGoalFix SolveGoalStall(AIGoalMemory& memory, AIGoalWatch& watch, long signature, float dt, float rollA, float rollB, bool canVehicle, bool canFight, bool canRecover);   // the goal solver (see AIGoalFix); watch.fresh is true on the frame a strategy starts
+    static long ObserveMissionProgress(AIMissionProgress& progress, int completed, float distance, float work);
+    static AIStreetVehicleOrder PlanStreetVehicleTask(AIStreetVehicleMemory& memory, const AIStreetVehicleTask& facts);
+    static AIStreetRampOrder PlanStreetRampRoute(AIStreetRampMemory& memory, const AIStreetRampFacts& facts,
+        const AIStreetRampCandidate* candidates, int count);
+    static AIStreetEdgeOrder PlanStreetEdgeRecovery(AIStreetEdgeMemory& memory, const AIStreetEdgeFacts& facts);
+    static float StreetLaneSteering(float lateral, float forward, float speed, float yawRate, float wheelbase, float maxSteer, float current, float dt);
+    static float StreetObstacleSteering(AIStreetAvoidanceMemory& memory, float ahead, float left, float right, float reach, float dt);
+    static AIStreetSafehouseOrder PlanStreetSafehouse(const AIStreetSafehouseFacts& facts);
+    static AIStreetGangOrder PlanStreetGangEvade(const AIStreetGangFacts& facts);
+    // Stage 1: weigh the fight and name the mode / target (wantSpots tells the game which candidate ring to build around `center`); stage 2: choose the spot from the game's candidates.
+    static AIStreetTacticOrder DecideStreetTactics(AIStreetTacticMemory& memory, const AIStreetTacticFacts& facts, const AIStreetTacticThreat* threats, int count);
+    static void SelectStreetTacticSpot(AIStreetTacticMemory& memory, AIStreetTacticOrder& order, const AIStreetTacticFacts& facts, const AIStreetTacticThreat* threats, int count,
+        const AIStreetTacticSpot* spots, int spotCount);
+    static AIStreetGoal PlanStreetPriority(const AIStreetPriorityFacts& facts);
+    static int SelectStreetHideSpot(const float* px, const float* pz, const bool* covered, int count, float fromX, float fromZ);   // the nearest candidate that is out of the cop's sight (-1 = none)
+    static bool PoliceChaseGang(float gangDist, float thugDist, int wanted);
+    static AIStreetSupplyOrder PlanStreetSupply(AIStreetSupplyMemory& memory, const AIStreetSupplyFacts& facts, const AIStreetShop* shops, int count);
+    static int SelectStreetAmmo(int unlockedModes, bool armoured, int nearbyHostiles);
+    static float StreetHelicopterMissileCooldown(int wanted, bool playerInCar, float distance);
+    static int SelectStreetRoadExit(float x, float z, float goalX, float goalZ, const float* exitX, const float* exitZ, int count);
+    static int SelectStreetSafehouse(float x, float z, const float* houseX, const float* houseZ, int count);
+    // Candidates carry swept collision facts; the core owns urgency, repeat avoidance
+    // and learned movement outcomes. At most 16 candidates and 32 recent positions.
+    static int PlanMissionMove(AIMissionNavigation& memory, float x, float y, float goalX, float goalY,
+        float dt, const AINavigationCandidate* candidates, int count, bool committed);
+    // Path following: the farthest of the next route points that can be walked to in a straight line (-1: no route).  `cursor` only moves forward.
+    static int SelectStreetPathPoint(float x, float z, const float* pathX, const float* pathZ, int count,
+        AIStreetSegmentTest clear, const void* context, int& cursor);
+    // A cell REACHABLE from `start` that is minDistance .. maxDistance cells away, preferring the given direction (else the farthest reachable one).  -1: nowhere to go.  Width / height up to 192.
+    static int FindStreetBreakoutCell(int width, int height, int start, AITerrainReader reader, const void* context,
+        float preferX, float preferY, float minDistance, float maxDistance);
+    static AIStreetLoopOrder GuardStreetLoop(AIStreetLoopMemory& memory, const AIStreetLoopFacts& facts);
+    static AIStreetWorkOrder CommitStreetWork(AIStreetWorkMemory& memory, const AIStreetWorkFacts& facts);
+    // Shortest drive over the junction grid for a car arriving at (ix, iz) heading `heading`: the exit to take (-1: no route) and, in `junctions`, how many more it passes.  No U-turns
+    // except at a dead end.  Grids up to 64 x 64.
+    static int SelectStreetRouteExit(int size, int ix, int iz, int heading, int goalX, int goalZ, AIStreetExitTest test, const void* context, int& junctions);
+    // 0: carry on.  1, 2, ...: the car has not come closer to the garage for 40 s (the count of rescues so far).
+    static int ObserveStreetDelivery(AIStreetDeliveryMemory& memory, float distance, float dt);
     // One step of the space dogfight state machine (see AIDogfightMemory).  Also used by the attract-mode autopilot of System Explorer.
     static AIDogfightOrders StepDogfighter(AIDogfightMemory& memory, const AIDogfightFacts& facts);
     // Steering toward a local-frame point without shooting: yaw / pitch proportional to the bearing, throttle eased down on arrival (a waypoint flight).
@@ -721,6 +2673,21 @@ public:
     static float ReputationPriceMul(int reputation);
     static bool  PoliceHostileToPlayer(int reputation, float wanted);
     static int   MissionBounty(float basePerUnit, int units, int hops, float threat, float roll);
+    // Faction politics (see AIFactionWorld).  Init: kinds per faction 0 friendly power, 1 always-hostile rim power, 2 conditional, 3 lawless; Step: the periodic update (counts = systems per faction, border = lanes
+    // between territories, count x count row-major); FactionsFight: ships of a and b shoot each other; Incident: a ship of `attacker` hurt one of `victim` (relations worsen, allies take sides);
+    // TerritoryDelta: the change to a border system's influence for one pass (negative = the owner is losing it); TerritoryChanged: a system changed hands.
+    static void FactionWorldInit(AIFactionWorld& world, int count, const int* kinds, uint32_t seed);
+    static void FactionOpeningStances(AIFactionWorld& world, const bool* active, const int* kinds);   // 25 % of the active factions start Friendly, 25 % Curious, the rest Neutral (kept through the opening calm)
+    static void FactionWorldStep(AIFactionWorld& world, const int* counts, const uint16_t* border, float dt);
+    static bool FactionAggressive(AIFactionStance stance);                                  // Anarchy, Hostile and War: the states whose ships attack other factions
+    static bool FactionsFight(const AIFactionWorld& world, int a, int b);
+    static void FactionIncident(AIFactionWorld& world, int attacker, int victim, float severity);
+    static float TerritoryDelta(const AIFactionWorld& world, const AITerritoryFacts& facts, float roll);
+    static void FactionTerritoryChanged(AIFactionWorld& world, int loser, int winner);
+    static bool FactionHostileToPlayer(const AIFactionWorld& world, int faction, int standing);     // its patrols attack the player: aggressive and the standing is below neutral, deceiving and well below it, or hated outright
+    static int  FactionPatrolCount(AIFactionStance stance, int baseCount, int danger);        // patrol ships a system keeps: the aggressive states fill the sky with them
+    static const wchar_t* FactionStanceName(AIFactionStance stance);
+    static float BountyJobStanding(AIFactionStance stance, int hops);                        // the standing a completed bounty job earns (more in the troubled states)
     static AIMarketQuote QuoteMarket(const AIMarketFacts& facts);
     static float MarketTrade(float delta, int units, bool bought);
     static float MarketRecover(float delta, float seconds);
@@ -728,10 +2695,10 @@ public:
     // Steady aim and the warp rule (see AISteadyAim / AIWarpMemory).  SteadyAim writes the unit aim direction (world space); StepWarp returns true when the pilot should press the cruise key this frame.
     static void SteadyAim(AISteadyAim& state, const AISteadyAimFacts& facts, float& outX, float& outY, float& outZ);
     static bool StepWarp(AIWarpMemory& memory, const AIWarpFacts& facts);
-    static void BuildReachability(int width, int height, int start, AITerrainReader reader,
-        const void* context, uint8_t* reachable, int capacity);
-    static void PlanGroundVehicle(AIGroundVehicleMemory& memory, const AIGroundVehicleState& state,
-        const AINavigationCandidate* candidates, int count, const AICombatThreat* threats, int threatCount);
+    static AIMoveAdvice SolveMovementStall(AIProblemMemory& memory, AIStall& stall, float x, float y, float cmdX, float cmdY, float dt, float rollA, float rollB);     // the problem solver (see AIFix)
+    static int   UnstickChoose(const AIUnstickMemory& memory, float roll);                 // epsilon-greedy pick of a recovery manoeuvre (roll: a random 0 - 1)
+    static void  UnstickReport(AIUnstickMemory& memory, int action, bool success);         // learn from one attempt
+    static AIPoliceOrder PlanPoliceUnit(const AIPoliceMemory& memory, const AIPoliceFacts& facts, const AIPoliceUnit& unit);
 
     bool Initialize(const AIModelConfiguration& config = AIModelConfiguration());
 
@@ -942,6 +2909,7 @@ private:
     mutable std::mutex m_commandQueueMutex;                            // Mutex for command queue access
     mutable std::mutex m_analysisDataMutex;                            // Mutex for analysis data access
     mutable std::mutex m_modelDataMutex;                               // Mutex for AI model data access
+    mutable std::mutex m_strategyMutex;                                // Protects the live worker-published tactical snapshot
     std::condition_variable m_commandAvailableCV;                      // Condition variable for command processing
 
     //==========================================================================
@@ -957,6 +2925,7 @@ private:
     std::unordered_map<uint32_t, PlayerAnalysisData> m_playerAnalysisData; // Per-player analysis data
     AIAnalysisResult m_currentAnalysisResult;                          // Current analysis results
     EnemyAIStrategy m_currentStrategy;                                  // Current enemy AI strategy
+    std::atomic<uint64_t> m_strategyVersion;                            // Monotonic version for adapter-side refresh decisions
 
     //==========================================================================
     // AI Model Configuration and Data

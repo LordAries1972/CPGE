@@ -1,5 +1,34 @@
 # VulkanRenderer Class - Usage Guide
 
+## 28 November 2026 - Native 2D drawing on Linux and Android
+
+All non-Windows 2D now lives in one file, `linux-android-vulkan-2d.cpp`
+(compiled by `Linux/CMakeLists.txt` for the Vulkan renderer). It replaces the
+stubs in both platform files and the Linux-only blit queue described in the
+25 November sections below.
+
+| Feature | Behaviour |
+| --- | --- |
+| Shapes | `DrawRectangle`, `DrawFilledPolygon`(`Batch`) (convex), `DrawCircle` (filled / 1 px outline), `DrawCurve`, and through the base class `DrawLine`, `DrawCornerCut`, `DrawFilledEllipse` |
+| Text | All `DrawMyText*` calls use the engine stroke font: capitals only, digits and common punctuation. Spacing matches `CalculateTextWidth`. Font name, bold and style attributes are ignored |
+| Blits | All `Blit2D*` calls and `DrawTexture`, now on Android too |
+| Clipping | `PushClipRect` / `PopClipRect`, nested up to 8 levels |
+| Overlay | Movie frames, title background, `g_Overlay2DCallback` (the vector games), effects, then the GUI |
+
+How it draws: every call becomes triangles in pixel coordinates in one of two
+queues (under or over the 3D models). Neighbouring triangles with the same
+texture and clip are one draw call, in submission order. Vertex buffers grow
+when needed (start 65,536 vertices, limit 2,097,152 per queue per frame) and
+are then reused. Colours are converted to linear values for sRGB swap chains,
+so translucent shapes can blend slightly differently from Windows.
+
+The 2D and fade shaders are embedded as SPIR-V (`Vulkan2DShaders.h`) because
+the Android build has no shaderc. Regenerate that header with the NDK `glslc`
+(`-O -mfmt=num`) if the GLSL in `VULKAN_Renderer.cpp` or `FXManager.cpp` changes.
+
+Verified: the Android arm64 build compiles and links. Linux has not been
+compiled and nothing has been run.
+
 ## Overview
 
 `VulkanRenderer` is the Vulkan renderer (Windows: Win32 surface, Linux: XCB surface, Android: `ANativeWindow` surface). It owns the Vulkan instance, device, swapchain, render passes, the 2D overlay (Direct2D/WIC on Windows, CPU RGBA staging on Linux/Android) and the intro-movie blit path. The platform-agnostic Vulkan code lives in `VULKAN_Renderer.cpp` / `VULKAN_RenderFrame.cpp`; the platform-specific code lives in one file per platform (see below).
@@ -187,3 +216,7 @@ time. Verified in the Vulkan Android build
 (`scope/android-vulkan-build-10.log`, exit 0); surface loss itself can
 only be exercised on a device, so the path is compile/link verified
 only.
+
+## Render Angle (2026-12-03, uncompiled)
+
+With Settings > Video > Render Angle at 90 / 180 / 270 (desktop only), the Vulkan renderer draws the whole frame into an off-screen canvas and turns it into the window with one full-screen pass just before capture and present. At 90 / 270 `iOrigWidth` / `iOrigHeight` report the canvas size, which is portrait. At 0 nothing extra exists. See [RenderAngle-Example-Usage.md](RenderAngle-Example-Usage.md) for the design, the resize handling, pointer mapping and the interleave swap.

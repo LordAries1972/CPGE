@@ -1,4 +1,5 @@
 #include "Includes.h"
+#include "MyRandomizer.h"
 #include "WinMediaPlayer.h"
 #include "SceneManager.h"
 #include "ThreadManager.h"
@@ -76,8 +77,31 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
                 if (same) { if (ms >= 0.0) seekQuiet(ms); }
                 else if (!target.empty())
                 {
+                    const int fadeOutMs = requestedFadeOutMs.exchange(0), fadeInMs = requestedFadeInMs.exchange(0);
+                    if (fadeOutMs > 0 && playing && !paused)            // radio panel: ease the current song down to silence first (this thread keeps pumping messages meanwhile)
+                    {
+                        const float startVol = volume.load();
+                        const ULONGLONG t0 = GetTickCount64();
+                        for (;;)
+                        {
+                            const float f = static_cast<float>(GetTickCount64() - t0) / static_cast<float>(fadeOutMs);
+                            if (f >= 1.0f || threadQuit) break;
+                            setVolume(startVol * (1.0f - f) * (1.0f - f));      // squared: the ear hears a smooth, linear-feeling fade
+                            MSG fm;
+                            while (PeekMessage(&fm, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&fm); DispatchMessage(&fm); }
+                            Sleep(15);
+                        }
+                        setVolume(0.0f);
+                        if (threadQuit) continue;                       // shutting down: the loop condition ends the thread
+                    }
                     for (size_t i = 0; i < playlist.size(); ++i) if (playlist[i] == target) currentPlaylistIndex = i;     // the playlist carries on after this entry
-                    if (loadFile(target)) { seekAfterLoad = ms; play(); }
+                    if (loadFile(target))
+                    {
+                        seekAfterLoad = ms;
+                        if (fadeOutMs > 0) setVolume(0.0f);             // loadFile restored the full music volume: start silent so the fade-in is seamless
+                        play();
+                        if (fadeOutMs > 0) fadeIn(fadeInMs > 0 ? fadeInMs : 1500);
+                    }
                     else PlayNext();                                    // loadFile released the old player: never leave the music dead
                 }
             }
@@ -94,14 +118,14 @@ void MediaPlayer::stopPlaylistThread() {
     if (playbackThread.joinable()) playbackThread.join();
 }
 
-bool MediaPlayer::requestTrack(const std::wstring& file, double positionMs) {
+bool MediaPlayer::requestTrack(const std::wstring& file, double positionMs, int fadeOutMs, int fadeInMs) {
     if (file.empty() || !playbackThread.joinable()) return false;
     const auto leaf = [](const std::wstring& p) { return std::filesystem::path(p).filename().wstring(); };
     std::wstring match;
     for (const std::wstring& entry : playlist) if (leaf(entry) == leaf(file)) { match = entry; break; }      // the playlist is only built before the thread starts
     if (match.empty()) return false;
     { std::lock_guard<std::mutex> lock(mtx); requestedTrack = match; }
-    requestedSeekMs = positionMs; trackRequested = true;
+    requestedSeekMs = positionMs; requestedFadeOutMs = fadeOutMs; requestedFadeInMs = fadeInMs; trackRequested = true;
     return true;
 }
 
@@ -432,9 +456,9 @@ size_t MediaPlayer::AddFolderToPlaylist(const std::wstring& root, const std::wst
         return 0;
     }
     if (shuffle) {                                   // Fisher-Yates, seeded from the clock so every run plays a different order
-        std::mt19937 rng(static_cast<std::mt19937::result_type>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        uint32_t rng = static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 1u;      // xorshift state: never zero
         for (size_t i = files.size(); i > 1; --i)
-            std::swap(files[i - 1], files[std::uniform_int_distribution<size_t>(0, i - 1)(rng)]);
+            std::swap(files[i - 1], files[MyRandomizer::XorStep(rng) % i]);
     }
     playlist.reserve(files.size());
     for (const std::wstring& f : files) AddToPlaylist(f);

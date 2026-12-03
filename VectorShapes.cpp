@@ -6,6 +6,7 @@
 //  See VectorShapes.h for the full list, grouped by purpose, and for usage notes.
 // ================================================================================================
 #include "Includes.h"                    // global platform / renderer definitions (must come first)
+#include "MyRandomizer.h"             // the engine's random streams
 #include "VectorShapes.h"
 #include "MathPrecalculation.h"        // FAST_UNIT_CIRCLE: precalculated unit circles so building a mesh needs no trig
 
@@ -674,7 +675,7 @@ namespace MyShapes
     {
         Mesh m;
         unsigned rng = seed;
-        auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
+        auto rnd = [&]() { MyRandomizer::LcgStep(rng); return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
         std::vector<MyVector> v;
         std::vector<std::array<int, 3>> tris;
         BuildIcoSphere(subdiv, v, tris);
@@ -715,12 +716,12 @@ namespace MyShapes
     // A realistic asteroid (Planet Assault): an elongated, flattened potato whose surface is pushed about by two scales of fractal noise (big lumps and rough ground), then
     // pitted with impact CRATERS - each a bowl with a slightly raised rim.  Face tones follow the height of the ground (craters and valleys read darker, ridges lighter) with a
     // little random grain, so it shades like cratered stone rather than a clean polyhedron.  The tone is the only colouring, so the instance colour (grey-brown, or the green
-    // of a power-up rock) still tints the whole rock.  subdiv 2 = 320 faces (the big rocks), 1 = 80, 0 = 20.  Nominal radius about 1.
-    Mesh BuildAsteroidMesh(int subdiv, unsigned seed)
+    // of a power-up rock) still tints the whole rock.  subdiv 3 = 1280 faces (the big rocks since 2026-12-04), 2 = 320, 1 = 80, 0 = 20; subdiv 2 and up also get ridged crests, fine grain, two fracture grooves, boulders and small pits between the craters.  Nominal radius about 1.
+    Mesh BuildAsteroidMesh(int subdiv, unsigned seed, bool painted)
     {
         Mesh m;
         unsigned rng = seed;
-        auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
+        auto rnd = [&]() { MyRandomizer::LcgStep(rng); return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
         std::vector<MyVector> v;
         std::vector<std::array<int, 3>> tris;
         BuildIcoSphere(subdiv, v, tris);
@@ -730,22 +731,46 @@ namespace MyShapes
         const MyVector noiseOff(rnd() * 40.0f, rnd() * 40.0f, rnd() * 40.0f);
 
         // craters: centre direction, angular radius (radians) and depth.  Coarse meshes cannot show small pits, so they get fewer, wider ones.
+        // (2026-12-04, MORE DETAIL) the finer meshes carry more craters, the first ones large, the rest small pits scattered between them, plus two
+        // long GROOVES (fracture lines round the rock) and BOULDERS (small raised knobs) - detail a 1280-face rock can actually show.
         struct Crater { MyVector c; float r, depth; };
-        Crater cr[8];
-        const int craters = (subdiv >= 2) ? 8 : ((subdiv == 1) ? 5 : 3);
+        Crater cr[18];
+        const int craters = (subdiv >= 3) ? 18 : ((subdiv == 2) ? 12 : ((subdiv == 1) ? 6 : 3));
+        const int bigCraters = (craters + 1) / 2;                                           // the first half large, the rest small pits
         for (int i = 0; i < craters; ++i)
         {
             const float z = 2.0f * rnd() - 1.0f, a = 6.2831853f * rnd(), s = std::sqrt(MyMath::Max(0.0f, 1.0f - z * z));
             cr[i].c = MyVector(s * std::cos(a), z, s * std::sin(a));
-            cr[i].r = (subdiv >= 2 ? 0.30f : 0.42f) + 0.28f * rnd();
-            cr[i].depth = 0.10f + 0.10f * rnd();
+            const bool pit = (i >= bigCraters) && subdiv >= 2;
+            cr[i].r = pit ? (0.10f + 0.08f * rnd()) : ((subdiv >= 2 ? 0.30f : 0.42f) + 0.28f * rnd());
+            cr[i].depth = pit ? (0.04f + 0.04f * rnd()) : (0.10f + 0.10f * rnd());
         }
+        MyVector groove[2]; float grooveW[2];                                               // fracture lines: great circles round the rock (plane normals)
+        for (int i = 0; i < 2; ++i)
+        {
+            const float z = 2.0f * rnd() - 1.0f, a = 6.2831853f * rnd(), s = std::sqrt(MyMath::Max(0.0f, 1.0f - z * z));
+            groove[i] = MyVector(s * std::cos(a), z, s * std::sin(a)); grooveW[i] = 0.035f + 0.03f * rnd();
+        }
+        const bool fine = subdiv >= 2;                                                      // only meshes fine enough to show grooves / boulders / grain get them
 
         std::vector<float> hgt(v.size());                                                   // per-vertex ground height (1 = the base sphere), for the face tones
         for (size_t i = 0; i < v.size(); ++i)
         {
             const MyVector d = v[i];                                                        // unit direction
             float r = 1.0f + 0.50f * (Fbm3(d * 1.6f + noiseOff) - 0.45f) + 0.10f * (Fbm3(d * 5.0f + noiseOff * 1.7f) - 0.45f);
+            if (fine)
+            {
+                const float ridge = 1.0f - std::fabs(Fbm3(d * 3.3f + noiseOff * 0.6f) * 2.0f - 0.94f);    // ridged noise: sharp crests along the rock
+                r += 0.06f * (ridge - 0.55f);
+                r += 0.025f * (Fbm3(d * 11.0f + noiseOff * 2.3f) - 0.45f);                                  // fine grain (rubble and rough ground)
+                for (int g2 = 0; g2 < 2; ++g2)                                                              // the grooves
+                {
+                    const float off = std::fabs(d.Dot(groove[g2])) / grooveW[g2];
+                    if (off < 1.0f) r -= 0.035f * (1.0f - off * off);
+                }
+                const float knob = Fbm3(d * 7.5f + noiseOff * 3.1f);                                        // boulders: the highest bumps of a mid-frequency noise stand up
+                if (knob > 0.62f) r += 0.09f * (knob - 0.62f) / 0.32f;
+            }
             for (int k = 0; k < craters; ++k)
             {
                 const float cd = MyMath::Clamp(d.Dot(cr[k].c), -1.0f, 1.0f);
@@ -763,7 +788,21 @@ namespace MyShapes
         {
             const float h = (hgt[tr[0]] + hgt[tr[1]] + hgt[tr[2]]) * (1.0f / 3.0f);
             const float tone = MyMath::Clamp(0.50f + (h - 0.78f) * 1.45f + (rnd() - 0.5f) * 0.14f, 0.40f, 1.0f);     // low ground dark, high ground light
-            AddFaceAuto(m, { tr[0], tr[1], tr[2] }, MyVector(0.0f, 0.0f, 0.0f), tone);
+            if (!painted) { AddFaceAuto(m, { tr[0], tr[1], tr[2] }, MyVector(0.0f, 0.0f, 0.0f), tone); continue; }
+            // PAINTED ROCK: the colour is a smooth function of where the face is on the rock, so neighbouring faces differ only a little and the surface reads as a GRADIENT, not a patchwork.  A low-frequency
+            // noise walks along a ramp of brown -> grey -> steel blue -> gold -> orange (blended, never stepped); a second noise dirties it with brown grain.  The shading then follows the ground height
+            // (craters and valleys sink into shadow, ridges catch the light) and the face's own height on the rock (the top is lit, the underside falls away), and the deepest shadows are cooled toward
+            // blue-violet so they blend rather than go black - that gives the rock its depth and its height.
+            static const MyColor ramp[5] = { MyColor(132, 94, 62, 255), MyColor(122, 120, 124, 255), MyColor(88, 108, 142, 255), MyColor(204, 160, 66, 255), MyColor(206, 112, 48, 255) };
+            const MyVector c = (m.verts[tr[0]] + m.verts[tr[1]] + m.verts[tr[2]]) * (1.0f / 3.0f); const float cl = MyMath::Max(0.001f, c.Magnitude()); const MyVector d(c.x / cl, c.y / cl, c.z / cl);
+            const float n1 = MyMath::Clamp01(Fbm3(d * 1.25f + noiseOff * 0.7f) / 0.94f), n2 = Fbm3(d * 3.1f + noiseOff * 1.3f);
+            const float pos = n1 * 4.0f; int i0 = static_cast<int>(pos); if (i0 > 3) i0 = 3; if (i0 < 0) i0 = 0; float ft = pos - static_cast<float>(i0); ft = ft * ft * (3.0f - 2.0f * ft);
+            float cr0 = ramp[i0].r + (ramp[i0 + 1].r - ramp[i0].r) * ft, cg0 = ramp[i0].g + (ramp[i0 + 1].g - ramp[i0].g) * ft, cb0 = ramp[i0].b + (ramp[i0 + 1].b - ramp[i0].b) * ft;
+            const float dirt = MyMath::Clamp01((n2 - 0.30f) * 1.6f) * 0.40f; cr0 += (132.0f - cr0) * dirt; cg0 += (94.0f - cg0) * dirt; cb0 += (62.0f - cb0) * dirt;     // brown grain over everything
+            float shade = 0.50f + (h - 0.78f) * 1.45f + 0.20f * d.y + (rnd() - 0.5f) * 0.06f; shade = MyMath::Clamp(shade, 0.30f, 1.12f);
+            const float cool = MyMath::Clamp01((0.62f - shade) * 2.2f) * 0.45f;                           // the deeper the shadow, the more it leans blue-violet
+            const float rr = (cr0 * shade) + (34.0f - cr0 * shade) * cool, gg = (cg0 * shade) + (38.0f - cg0 * shade) * cool, bb = (cb0 * shade) + (62.0f - cb0 * shade) * cool;
+            AddFaceAuto(m, { tr[0], tr[1], tr[2] }, MyVector(0.0f, 0.0f, 0.0f), 1.0f, true, MyColor(static_cast<uint8_t>(MyMath::Clamp(rr, 0.0f, 255.0f)), static_cast<uint8_t>(MyMath::Clamp(gg, 0.0f, 255.0f)), static_cast<uint8_t>(MyMath::Clamp(bb, 0.0f, 255.0f)), 255));
         }
         return m;
     }
@@ -1297,6 +1336,115 @@ namespace MyShapes
         return m;
     }
 
+    // ---- the detailed Jumpman hero -----------------------------------------------------------------------------------------------
+    // Eight-sided tapered column along Y from y0 (radii rx0, rz0) to y1 (rx1, rz1), centred on the Y axis: the rounded torso, head and limb segments.
+    static void AddJumpmanPrism(Mesh& m, float y0, float rx0, float rz0, float y1, float rx1, float rz1, const MyColor& col)
+    {
+        const auto& ring = FAST_UNIT_CIRCLE(8);                                       // precalculated octagon: no trig at build time
+        if (ring.size() != 8) return;
+        const int base = static_cast<int>(m.verts.size());
+        for (int i = 0; i < 8; ++i) m.verts.push_back(MyVector(rx0 * ring[i].x, y0, rz0 * ring[i].y));
+        for (int i = 0; i < 8; ++i) m.verts.push_back(MyVector(rx1 * ring[i].x, y1, rz1 * ring[i].y));
+        const MyVector core(0.0f, (y0 + y1) * 0.5f, 0.0f);
+        for (int i = 0; i < 8; ++i)
+        {
+            const int j = (i + 1) % 8;
+            AddFaceAuto(m, { base + i, base + j, base + 8 + j, base + 8 + i }, core, 1.0f, true, col);
+        }
+        std::vector<int> end0, end1;
+        for (int i = 0; i < 8; ++i) { end0.push_back(base + i); end1.push_back(base + 8 + i); }
+        AddFaceVec(m, end0, core, 1.0f, true, col);
+        AddFaceVec(m, end1, core, 1.0f, true, col);
+    }
+    // A small box lying on a bigger surface (eye, button, buckle): `bias` makes the painter's sort draw it after the surface under it.
+    static void AddJumpmanDecal(Mesh& m, const MyVector& c, const MyVector& h, const MyColor& col, float bias)
+    {
+        const size_t first = m.faces.size();
+        AddBoxFaces(m, c, h, 1.0f, true, col);
+        for (size_t i = first; i < m.faces.size(); ++i) m.faces[i].depthBias = bias;
+    }
+    // Palette shared by the five parts.
+    static const MyColor kJmcSkin(255, 204, 162, 255), kJmcSkinShade(232, 168, 128, 255), kJmcHair(92, 54, 28, 255), kJmcRed(228, 50, 42, 255), kJmcRedDark(160, 28, 30, 255),
+                         kJmcBlue(48, 88, 208, 255), kJmcBlueDark(30, 52, 134, 255), kJmcWhite(244, 244, 250, 255), kJmcBrass(255, 204, 64, 255), kJmcBoot(120, 70, 34, 255),
+                         kJmcSole(40, 30, 26, 255), kJmcDark(24, 22, 30, 255), kJmcPack(104, 128, 70, 255), kJmcPackDark(74, 92, 50, 255);
+
+    Mesh BuildJumpmanBodyMesh()
+    {
+        Mesh m;
+        // trunk: hips, belt, shirt, collar
+        AddJumpmanPrism(m, -0.080f, 0.070f, 0.098f,  0.030f, 0.078f, 0.105f, kJmcBlue);
+        AddJumpmanPrism(m,  0.030f, 0.082f, 0.109f,  0.055f, 0.082f, 0.109f, kJmcBoot);
+        AddJumpmanPrism(m,  0.055f, 0.076f, 0.102f,  0.280f, 0.082f, 0.118f, kJmcRed);
+        AddJumpmanPrism(m,  0.280f, 0.062f, 0.076f,  0.300f, 0.048f, 0.056f, kJmcRedDark);
+        // overall front: bib, straps, brass buttons, belt buckle
+        AddJumpmanDecal(m, MyVector(0.083f, 0.120f,  0.000f), MyVector(0.008f, 0.064f, 0.056f), kJmcBlue,  0.03f);
+        for (float side : { -1.0f, 1.0f })
+        {
+            AddJumpmanDecal(m, MyVector(0.086f, 0.230f, 0.042f * side), MyVector(0.006f, 0.048f, 0.013f), kJmcBlueDark, 0.04f);
+            AddJumpmanDecal(m, MyVector(0.095f, 0.176f, 0.042f * side), MyVector(0.004f, 0.012f, 0.012f), kJmcBrass,    0.06f);
+        }
+        AddJumpmanDecal(m, MyVector(0.086f, 0.0425f, 0.0f), MyVector(0.006f, 0.015f, 0.024f), kJmcBrass, 0.04f);
+        // backpack with a flap
+        AddBoxFaces(m, MyVector(-0.112f, 0.145f, 0.0f), MyVector(0.032f, 0.082f, 0.072f), 1.0f, true, kJmcPack);
+        AddBoxFaces(m, MyVector(-0.114f, 0.242f, 0.0f), MyVector(0.036f, 0.015f, 0.078f), 1.0f, true, kJmcPackDark);
+        // neck and head
+        AddJumpmanPrism(m, 0.300f, 0.034f, 0.034f, 0.318f, 0.034f, 0.034f, kJmcSkinShade);
+        AddJumpmanPrism(m, 0.318f, 0.060f, 0.062f, 0.360f, 0.082f, 0.082f, kJmcSkin);
+        AddJumpmanPrism(m, 0.360f, 0.082f, 0.082f, 0.435f, 0.080f, 0.080f, kJmcSkin);
+        // face (profile reads from the nose, brows and moustache; the front view from both eyes)
+        for (float side : { -1.0f, 1.0f })
+        {
+            AddJumpmanDecal(m, MyVector( 0.078f, 0.397f, 0.032f * side), MyVector(0.006f, 0.016f, 0.015f), kJmcWhite, 0.04f);
+            AddJumpmanDecal(m, MyVector( 0.086f, 0.394f, 0.030f * side), MyVector(0.003f, 0.009f, 0.007f), kJmcDark,  0.07f);
+            AddJumpmanDecal(m, MyVector( 0.081f, 0.423f, 0.034f * side), MyVector(0.005f, 0.004f, 0.020f), kJmcHair,  0.06f);
+            AddJumpmanDecal(m, MyVector(-0.004f, 0.378f, 0.087f * side), MyVector(0.013f, 0.018f, 0.006f), kJmcSkinShade, 0.05f);        // ear
+            AddJumpmanDecal(m, MyVector(-0.038f, 0.398f, 0.081f * side), MyVector(0.019f, 0.032f, 0.005f), kJmcHair,  0.04f);            // sideburn
+        }
+        AddBoxFaces(m, MyVector(0.100f, 0.372f, 0.0f), MyVector(0.018f, 0.015f, 0.016f), 1.0f, true, kJmcSkinShade);                    // nose
+        AddJumpmanDecal(m, MyVector( 0.082f, 0.348f, 0.0f), MyVector(0.009f, 0.009f, 0.040f), kJmcHair, 0.05f);                         // moustache
+        AddJumpmanDecal(m, MyVector(-0.081f, 0.385f, 0.0f), MyVector(0.010f, 0.045f, 0.058f), kJmcHair, 0.03f);                         // hair at the back
+        // cap: band, two-step crown, peak and badge
+        AddJumpmanPrism(m, 0.435f, 0.089f, 0.089f, 0.452f, 0.089f, 0.089f, kJmcRedDark);
+        AddJumpmanPrism(m, 0.452f, 0.087f, 0.087f, 0.488f, 0.076f, 0.076f, kJmcRed);
+        AddJumpmanPrism(m, 0.488f, 0.076f, 0.076f, 0.512f, 0.038f, 0.038f, kJmcRed);
+        AddBoxFaces(m, MyVector(0.123f, 0.441f, 0.0f), MyVector(0.036f, 0.006f, 0.060f), 1.0f, true, kJmcRedDark);
+        AddJumpmanDecal(m, MyVector(0.085f, 0.470f, 0.0f), MyVector(0.004f, 0.015f, 0.022f), kJmcWhite, 0.05f);
+        return m;
+    }
+    Mesh BuildJumpmanUpperArmMesh()
+    {
+        Mesh m;
+        AddJumpmanPrism(m,  0.025f, 0.032f, 0.032f, -0.015f, 0.048f, 0.046f, kJmcRed);               // shoulder
+        AddJumpmanPrism(m, -0.015f, 0.048f, 0.046f, -0.095f, 0.038f, 0.038f, kJmcRed);               // sleeve
+        AddJumpmanPrism(m, -0.095f, 0.030f, 0.030f, -0.140f, 0.029f, 0.029f, kJmcSkin);
+        return m;
+    }
+    Mesh BuildJumpmanForearmMesh()
+    {
+        Mesh m;
+        AddJumpmanPrism(m,  0.000f, 0.030f, 0.030f, -0.100f, 0.025f, 0.025f, kJmcSkin);
+        AddJumpmanPrism(m, -0.100f, 0.036f, 0.036f, -0.117f, 0.036f, 0.036f, kJmcWhite);             // glove cuff
+        AddJumpmanPrism(m, -0.117f, 0.032f, 0.030f, -0.170f, 0.028f, 0.024f, kJmcWhite);             // hand
+        AddBoxFaces(m, MyVector(0.038f, -0.134f, 0.0f), MyVector(0.012f, 0.012f, 0.012f), 1.0f, true, kJmcWhite);        // thumb
+        return m;
+    }
+    Mesh BuildJumpmanThighMesh()
+    {
+        Mesh m;
+        AddJumpmanPrism(m, 0.000f, 0.056f, 0.054f, -0.200f, 0.044f, 0.044f, kJmcBlue);
+        return m;
+    }
+    Mesh BuildJumpmanShinMesh()
+    {
+        Mesh m;
+        AddJumpmanPrism(m,  0.000f, 0.044f, 0.044f, -0.140f, 0.038f, 0.038f, kJmcBlue);
+        AddJumpmanPrism(m, -0.140f, 0.047f, 0.047f, -0.157f, 0.047f, 0.047f, kJmcBlueDark);          // trouser cuff
+        AddJumpmanPrism(m, -0.157f, 0.043f, 0.042f, -0.190f, 0.045f, 0.044f, kJmcBoot);              // ankle
+        AddBoxFaces(m, MyVector(0.022f, -0.205f, 0.0f), MyVector(0.070f, 0.015f, 0.046f), 1.0f, true, kJmcBoot);         // foot
+        AddBoxFaces(m, MyVector(0.024f, -0.226f, 0.0f), MyVector(0.077f, 0.006f, 0.050f), 1.0f, true, kJmcSole);
+        return m;
+    }
+
     // A gun barrel that pivots at its own origin (the game turns it about Z to track a target).  About 0.9 units long.
     Mesh BuildGunMesh()
     {
@@ -1583,6 +1731,55 @@ namespace MyShapes
         }
         AddBoxFaces(b, MyVector(0.20f * k, 0.50f * k, -0.12f * k), MyVector(0.03f * k, 0.03f * k, 0.03f * k), 1.0f, true, MyColor(235, 255, 235, 255));          // gloss
         c.bob = 0.07f * k; c.rate = 5.0f; c.armSwing = 0.0f; c.legSwing = 0.0f;
+    }
+
+    void BevelMesh(Mesh& m, float maxW)
+    {
+        const size_t nVert = m.verts.size(); if (m.faces.empty() || nVert == 0) return;
+        std::vector<int> par(nVert); for (size_t i = 0; i < nVert; ++i) par[i] = static_cast<int>(i);
+        auto find = [&](int a) { while (par[static_cast<size_t>(a)] != a) { par[static_cast<size_t>(a)] = par[static_cast<size_t>(par[static_cast<size_t>(a)])]; a = par[static_cast<size_t>(a)]; } return a; };
+        for (const Face& f : m.faces) for (size_t k = 1; k < f.idx.size(); ++k) { const int a = find(f.idx[0]), b = find(f.idx[k]); if (a != b) par[static_cast<size_t>(a)] = b; }   // solids = faces joined by shared vertices
+        std::map<int, std::vector<int>> comps; for (size_t fi = 0; fi < m.faces.size(); ++fi) comps[find(m.faces[fi].idx[0])].push_back(static_cast<int>(fi));
+        std::vector<Face> out; out.reserve(m.faces.size() * 3);
+        for (auto& kv : comps)
+        {
+            const std::vector<int>& fl = kv.second; bool skip = fl.size() < 4 || fl.size() > 12;
+            MyVector lo(1.0e9f, 1.0e9f, 1.0e9f), hi(-1.0e9f, -1.0e9f, -1.0e9f), cc(0.0f, 0.0f, 0.0f); int cn = 0; std::vector<int> vs;
+            for (int fi : fl) { const Face& f = m.faces[static_cast<size_t>(fi)]; if (f.glow) skip = true; for (int v : f.idx) { if (std::find(vs.begin(), vs.end(), v) != vs.end()) continue; vs.push_back(v); const MyVector& p = m.verts[static_cast<size_t>(v)]; lo = MyVector(MyMath::Min(lo.x, p.x), MyMath::Min(lo.y, p.y), MyMath::Min(lo.z, p.z)); hi = MyVector(MyMath::Max(hi.x, p.x), MyMath::Max(hi.y, p.y), MyMath::Max(hi.z, p.z)); cc += p; ++cn; } }
+            const float ex = hi.x - lo.x, ey = hi.y - lo.y, ez = hi.z - lo.z, mn = MyMath::Min(ex, MyMath::Min(ey, ez)), mx = MyMath::Max(ex, MyMath::Max(ey, ez));
+            if (skip || mn < 0.03f || mx < 0.07f) { for (int fi : fl) out.push_back(m.faces[static_cast<size_t>(fi)]); continue; }          // too small / too round / glowing: left as it is
+            cc = cc / static_cast<float>(cn); const float bw = MyMath::Clamp(0.20f * mn, 0.006f, maxW);
+            std::vector<std::vector<int>> nv(fl.size()); std::map<std::pair<int, int>, std::vector<std::array<int, 3>>> edges; std::map<int, std::vector<std::pair<int, int>>> around;      // edge -> (face, cornerA, cornerB); vertex -> (face, corner)
+            std::vector<MyVector> fcent(fl.size());
+            for (size_t i = 0; i < fl.size(); ++i)
+            {
+                const Face& f = m.faces[static_cast<size_t>(fl[i])]; MyVector c(0.0f, 0.0f, 0.0f); for (int v : f.idx) c += m.verts[static_cast<size_t>(v)]; c = c / static_cast<float>(f.idx.size()); fcent[i] = c;
+                for (size_t k = 0; k < f.idx.size(); ++k)
+                {
+                    const MyVector p = m.verts[static_cast<size_t>(f.idx[k])], d = c - p; const float len = std::max(0.0001f, d.Magnitude()), s = MyMath::Min(0.45f, bw / len);
+                    m.verts.push_back(p + d * s); nv[i].push_back(static_cast<int>(m.verts.size()) - 1); around[f.idx[k]].push_back({ static_cast<int>(i), static_cast<int>(k) });
+                }
+                Face nf = f; nf.idx = nv[i]; out.push_back(nf);                                                                                          // the shrunken face
+                for (size_t k = 0; k < f.idx.size(); ++k) { const size_t k2 = (k + 1) % f.idx.size(); const int a = f.idx[k], b = f.idx[k2]; const bool sw = a > b; edges[{ sw ? b : a, sw ? a : b }].push_back({ static_cast<int>(i), static_cast<int>(sw ? k2 : k), static_cast<int>(sw ? k : k2) }); }
+            }
+            for (auto& e : edges)                                                                                                                       // a bevel strip along every edge shared by two faces
+            {
+                if (e.second.size() != 2) continue; const auto& A = e.second[0]; const auto& B = e.second[1];
+                const Face& fa = m.faces[static_cast<size_t>(fl[static_cast<size_t>(A[0])])]; const Face& fb = m.faces[static_cast<size_t>(fl[static_cast<size_t>(B[0])])];
+                Face q = fa; q.idx = { nv[static_cast<size_t>(A[0])][static_cast<size_t>(A[1])], nv[static_cast<size_t>(A[0])][static_cast<size_t>(A[2])], nv[static_cast<size_t>(B[0])][static_cast<size_t>(B[2])], nv[static_cast<size_t>(B[0])][static_cast<size_t>(B[1])] };
+                MyVector n = fa.normal + fb.normal; if (n.SqrMagnitude() > 1.0e-6f) n = n.Normalized(); else n = fa.normal; q.normal = n; q.tone = 0.5f * (fa.tone + fb.tone); out.push_back(q);
+            }
+            for (auto& av : around)                                                                                                                     // a small cap on every corner where three or more faces meet
+            {
+                if (av.second.size() < 3) continue; const MyVector pv = m.verts[static_cast<size_t>(av.first)]; MyVector n(0.0f, 0.0f, 0.0f); float tone = 0.0f;
+                for (auto& fc : av.second) { const Face& f = m.faces[static_cast<size_t>(fl[static_cast<size_t>(fc.first)])]; n += f.normal; tone += f.tone; }
+                if (n.SqrMagnitude() < 1.0e-6f) continue; n = n.Normalized(); tone /= static_cast<float>(av.second.size());
+                const MyVector ref = (std::fabs(n.y) < 0.9f) ? MyVector(0.0f, 1.0f, 0.0f) : MyVector(1.0f, 0.0f, 0.0f), u = n.Cross(ref).Normalized(), w = n.Cross(u);
+                std::vector<std::pair<float, int>> ord; for (auto& fc : av.second) { const MyVector d = fcent[static_cast<size_t>(fc.first)] - pv; ord.push_back({ std::atan2(d.Dot(w), d.Dot(u)), nv[static_cast<size_t>(fc.first)][static_cast<size_t>(fc.second)] }); }
+                std::sort(ord.begin(), ord.end()); Face cap = m.faces[static_cast<size_t>(fl[static_cast<size_t>(av.second[0].first)])]; cap.idx.clear(); for (auto& o : ord) cap.idx.push_back(o.second); cap.normal = n; cap.tone = tone; out.push_back(cap);
+            }
+        }
+        m.faces.swap(out);
     }
 
     void BuildCreatures(CreatureSet& set)
@@ -2048,7 +2245,7 @@ namespace MyShapes
         }
         for (Creature* c : { &set.grunt, &set.ghost, &set.demon, &set.death, &set.skel, &set.spider, &set.sorc, &set.troll, &set.bat, &set.archer, &set.slime, &set.slimelet, &set.golem, &set.werewolf, &set.necro, &set.imp, &set.cyclops })
             for (Mesh* m : { &c->body, &c->armL, &c->armR, &c->legL, &c->legR, &c->wingL, &c->wingR })
-                if (!m->verts.empty()) FinalizeMesh(*m);
+                if (!m->verts.empty()) { BevelMesh(*m, 0.04f); FinalizeMesh(*m); }          // chamfered edges: the monsters read as rounded, not boxy
     }
 
     // ================================================================================================
@@ -3638,6 +3835,13 @@ namespace MyShapes
             }
             for (int k = 0; k < 4; ++k) engine(m, -0.58f, 0.0f, -0.18f + 0.12f * static_cast<float>(k), 0.05f, 0.24f, flameR);
         }
+        // BOSS CRAFT get rounded edges (2026-12-04): every boss row of the shooters (Scoptiliptic, Neon Arena, Morpheous, Asteroids, Space Spartans,
+        // Project X ... - the last kSsBossCount rows of kSsTypes) uses one of these meshes, and each is chamfered by BevelMesh exactly like the
+        // dungeon monsters, so their edges read as curved instead of sharp box corners.  Only these fourteen: the hundreds of ordinary ships in a
+        // busy arena keep their lighter meshes.  The Bestiary and the Vector Gallery draw the same meshes, so they show the rounded bosses too.
+        for (int id : { kFlBehemoth, kFlHydra, kFlJuggernaut, kFlSeraph, kFlKraken, kFlAnnihilator, kFlColossus, kFlOverlord,
+                        kFlLeviathan, kFlPhoenix, kFlOracle, kFlWarden, kFlMarauder, kFlAegis })
+            BevelMesh(fleet[id], 0.05f);
         for (int i = 0; i < kFlCount; ++i) FinalizeMesh(fleet[i]);
     }
 
@@ -4081,7 +4285,7 @@ namespace MyShapes
         if (kind == 0 || kind == 5)
         {
             unsigned rng = 0x9E3779B9u * static_cast<unsigned>(kind + 1);
-            auto rnd = [&]() { rng = rng * 1664525u + 1013904223u; return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
+            auto rnd = [&]() { MyRandomizer::LcgStep(rng); return static_cast<float>((rng >> 8) & 0xFFFFFF) / 16777216.0f; };
             craters = dense ? 20 : 12;
             for (int i = 0; i < craters; ++i)
             {
@@ -4144,6 +4348,7 @@ namespace MyShapes
         FinalizeMesh(m);
         return true;
     }
+// (Merged back from the master CPGE, 3 Dec 2026, so both projects carry one VectorShapes: BevelMesh (returning a rounded copy), FindStrobePoints and BuildProceduralShip.)
 namespace
 {
     struct ShipRng                                                                    // a tiny xorshift generator: BuildProceduralShip is deterministic for a seed
@@ -4263,4 +4468,5 @@ void BuildProceduralShip(int design, int variant, unsigned seed, Mesh& m, std::v
     FinalizeMesh(m);
 }
 
+#include "DominionMeshes.inl"                                                       // the Dominion buildings and units (BuildDominion)
 }   // namespace MyShapes

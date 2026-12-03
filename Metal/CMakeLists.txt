@@ -174,6 +174,7 @@ set(SOURCES
     ${SRC_DIR}/SceneManager.cpp
     ${SRC_DIR}/ScriptManager.cpp
     ${SRC_DIR}/ScreenRecorder.cpp
+    ${SRC_DIR}/SingleInstance.cpp    # one running CPGE game per machine (Apple arm: always succeeds - LaunchServices keeps one copy)
     ${SRC_DIR}/ShaderLoaders.cpp
     ${SRC_DIR}/ShaderManager.cpp
     ${SRC_DIR}/SoundManager.cpp

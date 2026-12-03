@@ -369,4 +369,10 @@ void OpenGLRenderer::SetPlatformDrawBufferNone()
     glDrawBuffer(GL_NONE);
 }
 
+// Refresh-rate overload used by the vector project's display settings: the window system here picks the refresh rate itself.
+bool OpenGLRenderer::SetFullExclusive(uint32_t width, uint32_t height, int /*refreshHz*/)
+{
+    return SetFullExclusive(width, height);
+}
+
 #endif // __USE_OPENGL__

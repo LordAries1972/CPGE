@@ -538,3 +538,16 @@ int randomValue = globalRandomizer.GetRandNum(1, 100);
 The MyRandomizer class is designed to integrate seamlessly with existing game engines and can be used alongside other random number generation systems without conflicts.
 
 For more advanced usage patterns and additional functionality, refer to the complete MyRandomizer.h header file documentation.
+
+## Fast streams (per-frame and procedural code)
+
+All randomisation in the engine and games goes through `MyRandomizer`:
+
+| Call | Use |
+|---|---|
+| `myRandomizer.NextUnit()` | the shared gameplay stream, 0 - 1 (game / render thread only; the games' `Rand01()` / `RandRange()`) |
+| `myRandomizer.MixStreamSeed(salt)` | vary that stream |
+| `MyRandomizer::LcgStep(state)` / `XorStep(state)` | repeatable streams whose state the caller owns (level seeds, AI searches) |
+| `MyRandomizer::ThreadRand()` (0 - `kThreadRandMax`) / `ThreadSigned()` | engine code on any thread, instead of `rand()` or `<random>` |
+
+Grid hashes such as `ArcHash2(x, z, seed)` are not random streams and stay with the world generators. `PUNPack` keeps its own generator for its packed data format.

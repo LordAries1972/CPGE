@@ -1,5 +1,44 @@
 #pragma once
 
+#if defined(PLATFORM_WINDOWS)
+    // All backends use client pixels for rendering. Account for the fixed border
+    // at the window's DPI, and fit large configured modes inside this monitor's
+    // work area (including secondary monitors with negative desktop coordinates).
+    inline bool PlaceBorderedGameWindow(HWND window, int& width, int& height)
+    {
+        if (!window || width <= 0 || height <= 0) return false;
+        MONITORINFO monitor = { sizeof(monitor) };
+        if (!GetMonitorInfo(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtr(window, GWL_EXSTYLE)) & ~WS_EX_TOPMOST;
+        RECT frame = { 0, 0, 0, 0 };
+        using AdjustForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        const auto adjust = reinterpret_cast<AdjustForDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "AdjustWindowRectExForDpi"));
+        const BOOL adjusted = adjust ? adjust(&frame, style, FALSE, exStyle, GetDpiForWindow(window))
+            : AdjustWindowRectEx(&frame, style, FALSE, exStyle);
+        if (!adjusted) return false;
+        const int borderW = frame.right - frame.left, borderH = frame.bottom - frame.top;
+        const int availableW = monitor.rcWork.right - monitor.rcWork.left - borderW;
+        const int availableH = monitor.rcWork.bottom - monitor.rcWork.top - borderH;
+        if (availableW <= 0 || availableH <= 0) return false;
+        const double scaleW = static_cast<double>(availableW) / width, scaleH = static_cast<double>(availableH) / height;
+        const double scale = scaleW < scaleH ? scaleW : scaleH;
+        if (scale < 1.0) { width = static_cast<int>(width * scale); height = static_cast<int>(height * scale); }
+        if (width < 1 || height < 1) return false;
+        SetWindowLongPtr(window, GWL_STYLE, style);
+        SetWindowLongPtr(window, GWL_EXSTYLE, exStyle);
+        const int outerW = width + borderW, outerH = height + borderH;
+        if (!SetWindowPos(window, HWND_NOTOPMOST,
+            monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - outerW) / 2,
+            monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - outerH) / 2,
+            outerW, outerH, SWP_FRAMECHANGED | SWP_SHOWWINDOW)) return false;
+        RECT client = {};
+        if (!GetClientRect(window, &client)) return false;
+        width = client.right - client.left; height = client.bottom - client.top;
+        return width > 0 && height > 0;
+    }
+#endif
+
 #include "Platform.h"   // HWND / RECT / UINT / LPCWSTR portable aliases (non-Windows)
 #include <cstring>      // std::memset (Linux WindowMetrics constructor)
 #include <chrono>

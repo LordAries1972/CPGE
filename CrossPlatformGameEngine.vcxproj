@@ -203,6 +203,9 @@
     <ClCompile Include="VectorShapes.cpp" />
     <ClCompile Include="VectorRadar.cpp" />
     <ClCompile Include="VectorRender.cpp" />
+    <ClCompile Include="SingleInstance.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="TTSManager.cpp" />
     <ClCompile Include="WinMediaPlayer.cpp" />
     <ClCompile Include="WinSystem.cpp" />
@@ -253,6 +256,7 @@
     <ClInclude Include="Platform.h" />
     <ClInclude Include="PUNPack.h" />
     <ClInclude Include="Renderer.h" />
+    <ClInclude Include="RenderAngle.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="SceneManager.h" />
     <ClInclude Include="ScriptManager.h" />
@@ -270,6 +274,17 @@
     <ClInclude Include="VectorShapes.h" />
     <ClInclude Include="VectorRadar.h" />
     <ClInclude Include="VectorRender.h" />
+    <ClInclude Include="SingleInstance.h" />
+    <ClInclude Include="FastTrig.h" />
+    <ClInclude Include="SystemInfo.h" />
+    <ClInclude Include="VectorCompat.h" />
+    <ClInclude Include="VectorPlatform.h" />
+    <ClInclude Include="Vulkan2DShaders.h" />
+    <ClInclude Include="DX11Gpu2D.inl" />
+    <ClInclude Include="DX12Gpu2D.inl" />
+    <ClInclude Include="Gpu2DShapes.inl" />
+    <ClInclude Include="Vulkan2DQueue.inl" />
+    <ClInclude Include="DominionMeshes.inl" />
     <ClInclude Include="VulkanCamera.h" />
     <ClInclude Include="VulkanModels.h" />
     <ClInclude Include="VULKAN_Renderer.h" />

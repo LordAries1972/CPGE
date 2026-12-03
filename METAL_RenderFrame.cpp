@@ -495,7 +495,7 @@ void MetalRenderer::RenderFrame()
             // is false here today — the gate still runs so a future backend
             // is gated from birth.
             RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
-                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+                                  screenRecorder.IsRecording());      // manual recorder only (the high-score archive is never gated)
 
             myCamera.UpdateJumpAnimation();
 
@@ -517,6 +517,8 @@ void MetalRenderer::RenderFrame()
             // drawable or null (window minimised / no display).  In-flight
             // limiting is the layer's maximumDrawableCount (3) plus the
             // triple-buffered per-frame uniform buffers.
+            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
+            RenderAngle::SetShown(m_angle);                                // the angle on screen now: the pointer mapping follows it
             NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
             CA::MetalLayer* layer = static_cast<CA::MetalLayer*>(m_metalLayer);
             CA::MetalDrawable* drawable = layer->nextDrawable();
@@ -635,15 +637,17 @@ void MetalRenderer::RenderFrame()
             const float rtH = static_cast<float>(m_renderTargetHeight);
             MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::renderPassDescriptor();
             MTL::RenderPassColorAttachmentDescriptor* colorAtt = rpd->colorAttachments()->object(0);
+            // Render Angle: the main pass targets the canvas; EncodeRenderAngle() copies it into the drawable rotated.
+            MTL::Texture* mainTarget = (m_angle != 0 && m_angleCanvas) ? static_cast<MTL::Texture*>(m_angleCanvas) : drawableTexture;
             if (m_msaaSamples > 1 && m_msaaColorTexture)
             {
                 colorAtt->setTexture(static_cast<MTL::Texture*>(m_msaaColorTexture));
-                colorAtt->setResolveTexture(drawableTexture);
+                colorAtt->setResolveTexture(mainTarget);
                 colorAtt->setStoreAction(MTL::StoreActionMultisampleResolve);
             }
             else
             {
-                colorAtt->setTexture(drawableTexture);
+                colorAtt->setTexture(mainTarget);
                 colorAtt->setStoreAction(MTL::StoreActionStore);
             }
             colorAtt->setLoadAction(MTL::LoadActionClear);
@@ -747,6 +751,7 @@ void MetalRenderer::RenderFrame()
 
             enc->endEncoding();
             m_currentEncoder = nullptr;
+            EncodeRenderAngle(cmd, drawableTexture);                    // Render Angle: canvas -> drawable (no-op at 0 deg)
 
             #if defined(_DEBUG)
                 if (bCollectTiming)
@@ -793,10 +798,13 @@ void MetalRenderer::RenderFrame()
             // later at maximumDrawableCount = 3), so a future capture must
             // waitUntilCompleted() and read drawableTexture here, before the
             // next nextDrawable() for this slot.
-            if (RecordingGate::ConsumeStopRequest())
+            // In this project only the MANUAL recorder (screenRecorder) is gated:
+            // gameplayRecorder is the automatic high-score archive, which must
+            // cover the whole run (same rule as the DX11 / DX12 / OpenGL /
+            // Vulkan frames).
+            if (RecordingGate::ConsumeStopRequest() && screenRecorder.IsRecording())
             {
-                if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
-                if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                screenRecorder.StopRecording();
                 debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
             }
 

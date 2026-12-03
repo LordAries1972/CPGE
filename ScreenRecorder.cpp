@@ -18,6 +18,9 @@
     #include <mmreg.h>
     #include <functiondiscoverykeys_devpkey.h>   // PKEY_Device_FriendlyName / PKEY_AudioEndpoint_FormFactor
     #pragma comment(lib, "shell32.lib")
+    #if defined(_M_X64) || defined(_M_IX86)
+        #include <emmintrin.h>                    // SSE2 row conversion in WriteVideoFrame
+    #endif
 #endif
 #include <cmath>                              // log10f - mic level diagnostic
 
@@ -260,6 +263,13 @@ void ScreenRecorder::StopRecording()
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
+    #if defined(__USE_DIRECTX_12__)
+        DrainDX12Capture(true);       // the last captured frames are still on their way back from the GPU: encode them before closing the file
+    #elif defined(__USE_DIRECTX_11__)
+        // The same for DirectX 11, but only on the thread that owns the immediate context (else those frames are skipped).
+        if (GetCurrentThreadId() == m_dx11CaptureThread) DrainDX11Capture(true);
+    #endif
+
     if (m_pSinkWriter)
     {
         m_pSinkWriter->Finalize();
@@ -276,7 +286,7 @@ void ScreenRecorder::StopRecording()
     #if defined(__USE_DIRECTX_12__)
         CleanupDX12Capture();
     #elif defined(__USE_DIRECTX_11__)
-        m_stagingTexture.Reset();
+        CleanupDX11Capture();
     #elif defined(__USE_VULKAN__) && defined(PLATFORM_WINDOWS)
         CleanupVulkanCapture();
     #endif
@@ -294,12 +304,39 @@ void ScreenRecorder::StopRecording()
 // CaptureFrame - DirectX 12
 // ---------------------------------------------------------------------------
 #if defined(__USE_DIRECTX_12__)
+// Encodes the captured frames the GPU has finished with, oldest first.  `wait` (used when the recording stops)
+// blocks until every submitted copy is done so the last frames reach the file.  The caller holds m_mutex.
+void ScreenRecorder::DrainDX12Capture(bool wait)
+{
+    while (m_dx12CapturePending > 0 && m_dx12CaptureFence)
+    {
+        Dx12CaptureSlot& slot = m_dx12Capture[(m_dx12CaptureNext + kDx12CaptureSlots - m_dx12CapturePending) % kDx12CaptureSlots];
+        if (m_dx12CaptureFence->GetCompletedValue() < slot.fenceValue)      // (a removed device reports UINT64_MAX)
+        {
+            if (!wait || !m_dx12CaptureEvent || FAILED(m_dx12CaptureFence->SetEventOnCompletion(slot.fenceValue, m_dx12CaptureEvent)) ||
+                WaitForSingleObject(m_dx12CaptureEvent, 5000) != WAIT_OBJECT_0) return;
+        }
+        --m_dx12CapturePending;
+        if (!m_pSinkWriter) continue;
+        const D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(m_dx12ReadbackRowPitch * m_dx12ReadbackHeight) };
+        void* mapped = nullptr;
+        if (FAILED(slot.readback->Map(0, &readRange, &mapped)) || !mapped) continue;
+        // WriteVideoFrame subtracts the pause time known NOW; add back any pause that began after this frame was taken.
+        const LONGLONG ts = slot.timestamp + (m_pausedTicks - slot.pausedTicks) * 10'000'000LL / m_qpcFreq.QuadPart;
+        WriteVideoFrame(static_cast<const BYTE*>(mapped), static_cast<UINT>(m_dx12ReadbackRowPitch), ts, slot.swapRedBlue);
+        const D3D12_RANGE nothingWritten = { 0, 0 };
+        slot.readback->Unmap(0, &nothingWritten);
+    }
+}
+
 void ScreenRecorder::CleanupDX12Capture()
 {
-    if (m_dx12ReadbackBuffer) {
-        m_dx12ReadbackBuffer->Unmap(0, nullptr);
-        m_dx12ReadbackBuffer.Reset();
-    }
+    DrainDX12Capture(true);                                   // no copy may be in flight when its objects are released
+    for (Dx12CaptureSlot& slot : m_dx12Capture) slot = Dx12CaptureSlot();
+    m_dx12CaptureFence.Reset();
+    if (m_dx12CaptureEvent) { CloseHandle(m_dx12CaptureEvent); m_dx12CaptureEvent = nullptr; }
+    m_dx12CaptureFenceValue = 0;
+    m_dx12CaptureNext = m_dx12CapturePending = 0;
     m_dx12ReadbackRowPitch = 0;
     m_dx12ReadbackWidth    = 0;
     m_dx12ReadbackHeight   = 0;
@@ -311,9 +348,12 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
                                    UINT                frameIndex,
                                    std::mutex*         queueMutex)
 {
-    if (!m_captureEnabled.load() || !m_isRecording.load() || !device || !queue || !swapChain) return;
+    if (!m_isRecording.load() || !device || !queue || !swapChain) return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_captureEnabled.load() || !m_isRecording.load() || !m_pSinkWriter) return;
+    if (!m_isRecording.load() || !m_pSinkWriter) return;
+
+    DrainDX12Capture(false);                                  // encode whatever the GPU has finished; never waits
+    if (!m_captureEnabled.load()) return;
 
     // FPS throttle
     LARGE_INTEGER now;
@@ -331,7 +371,7 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
     ComPtr<ID3D12Resource> backBuffer;
     if (FAILED(swapChain->GetBuffer(frameIndex, IID_PPV_ARGS(&backBuffer)))) return;
 
-    D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
+    const D3D12_RESOURCE_DESC bbDesc = backBuffer->GetDesc();
     if (bbDesc.Width < m_width || bbDesc.Height < m_height) return;
 
     // Calculate 256-byte-aligned row pitch required by DX12 readback buffers
@@ -339,37 +379,51 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
     const UINT64 rowPitch256 = (static_cast<UINT64>(m_width) * bytesPerPixel + 255) & ~255ULL;
     const UINT64 bufferSize  = rowPitch256 * m_height;
 
-    // Create (or re-create) the readback buffer if dimensions changed
-    if (!m_dx12ReadbackBuffer || m_dx12ReadbackWidth != m_width || m_dx12ReadbackHeight != m_height)
+    // A new frame size means new buffers (the old ones are drained and released first).
+    if (m_dx12ReadbackWidth != m_width || m_dx12ReadbackHeight != m_height)
     {
-        if (m_dx12ReadbackBuffer) {
-            m_dx12ReadbackBuffer->Unmap(0, nullptr);
-            m_dx12ReadbackBuffer.Reset();
-        }
-        CD3DX12_HEAP_PROPERTIES readbackHeap(D3D12_HEAP_TYPE_READBACK);
-        CD3DX12_RESOURCE_DESC   bufDesc = CD3DX12_RESOURCE_DESC::Buffer(bufferSize);
-        HRESULT hr = device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE,
-            &bufDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-            IID_PPV_ARGS(&m_dx12ReadbackBuffer));
-        if (FAILED(hr)) {
-            debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"ScreenRecorder: Failed to create DX12 readback buffer.");
-            return;
-        }
+        CleanupDX12Capture();
         m_dx12ReadbackRowPitch = rowPitch256;
         m_dx12ReadbackWidth    = m_width;
         m_dx12ReadbackHeight   = m_height;
     }
+    if (m_dx12CapturePending >= kDx12CaptureSlots) return;    // the GPU is behind: drop this video frame rather than stall
 
-    // One-shot command allocator + list for the copy
-    ComPtr<ID3D12CommandAllocator>    copyAllocator;
-    ComPtr<ID3D12GraphicsCommandList> copyList;
-    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&copyAllocator)))) return;
-    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copyAllocator.Get(), nullptr, IID_PPV_ARGS(&copyList)))) return;
+    if (!m_dx12CaptureFence)
+    {
+        if (!m_dx12CaptureEvent) m_dx12CaptureEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!m_dx12CaptureEvent || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_dx12CaptureFence)))) return;
+    }
+
+    Dx12CaptureSlot& slot = m_dx12Capture[m_dx12CaptureNext];
+    if (!slot.readback)
+    {
+        CD3DX12_HEAP_PROPERTIES readbackHeap(D3D12_HEAP_TYPE_READBACK);
+        CD3DX12_RESOURCE_DESC   bufDesc = CD3DX12_RESOURCE_DESC::Buffer(bufferSize);
+        if (FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&slot.readback))))
+        {
+            debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"ScreenRecorder: Failed to create DX12 readback buffer.");
+            return;
+        }
+    }
+    if (!slot.list)
+    {
+        ComPtr<ID3D12CommandAllocator>    allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))) return;
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))) return;
+        if (FAILED(list->Close())) return;                    // lists are created open
+        slot.allocator = allocator;
+        slot.list = list;
+    }
+    // This slot is not pending, so the GPU has finished with its allocator.
+    if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), nullptr))) return;
 
     // Transition back-buffer: PRESENT → COPY_SOURCE
     D3D12_RESOURCE_BARRIER toSrc = CD3DX12_RESOURCE_BARRIER::Transition(
         backBuffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    copyList->ResourceBarrier(1, &toSrc);
+    slot.list->ResourceBarrier(1, &toSrc);
 
     // Copy the m_width × m_height region to the readback buffer
     D3D12_TEXTURE_COPY_LOCATION src = {};
@@ -378,7 +432,7 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
     src.SubresourceIndex = 0;
 
     D3D12_TEXTURE_COPY_LOCATION dst = {};
-    dst.pResource                          = m_dx12ReadbackBuffer.Get();
+    dst.pResource                          = slot.readback.Get();
     dst.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint.Offset             = 0;
     dst.PlacedFootprint.Footprint.Format   = bbDesc.Format;   // must match source texture format exactly
@@ -388,63 +442,33 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
     dst.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(rowPitch256);
 
     D3D12_BOX srcBox = { 0, 0, 0, m_width, m_height, 1 };
-    copyList->CopyTextureRegion(&dst, 0, 0, 0, &src, &srcBox);
+    slot.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &srcBox);
 
     // Transition back-buffer: COPY_SOURCE → PRESENT
     D3D12_RESOURCE_BARRIER toPresent = CD3DX12_RESOURCE_BARRIER::Transition(
         backBuffer.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-    copyList->ResourceBarrier(1, &toPresent);
+    slot.list->ResourceBarrier(1, &toPresent);
 
-    if (FAILED(copyList->Close())) return;
+    if (FAILED(slot.list->Close())) return;
 
-    // Submit copy
-    ID3D12CommandList* lists[] = { copyList.Get() };
-    if (queueMutex) {
-        std::lock_guard<std::mutex> qLock(*queueMutex);
-        queue->ExecuteCommandLists(1, lists);
-    } else {
-        queue->ExecuteCommandLists(1, lists);
-    }
-
-    // Fence-wait for the copy to finish (uses a temporary inline fence)
-    ComPtr<ID3D12Fence> fence;
-    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return;
-    HANDLE fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!fenceEvent) return;
-    queue->Signal(fence.Get(), 1);
-    fence->SetEventOnCompletion(1, fenceEvent);
-    WaitForSingleObject(fenceEvent, 5000);
-    CloseHandle(fenceEvent);
-
-    // Map and hand to MF encoder
-    void* mappedData = nullptr;
-    D3D12_RANGE readRange = { 0, bufferSize };
-    if (FAILED(m_dx12ReadbackBuffer->Map(0, &readRange, &mappedData))) return;
-    if (mappedData)
+    // Submit copy and mark where it ends; a later call encodes it.
+    ID3D12CommandList* lists[] = { slot.list.Get() };
+    HRESULT signalled = S_OK;
     {
-        // DX12 swap chain is R8G8B8A8_UNORM; MF ARGB32 input expects BGRA byte order.
-        // Swap R (byte 0) and B (byte 2) in every pixel in-place before encoding.
-        if (bbDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-            bbDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-        {
-            BYTE* base = static_cast<BYTE*>(mappedData);
-            for (UINT row = 0; row < m_height; ++row)
-            {
-                UINT32* px = reinterpret_cast<UINT32*>(base + row * static_cast<size_t>(rowPitch256));
-                for (UINT col = 0; col < m_width; ++col)
-                {
-                    const UINT32 v = px[col];
-                    px[col] = (v & 0xFF00FF00u)
-                             | ((v & 0x000000FFu) << 16)   // R → B position
-                             | ((v & 0x00FF0000u) >> 16);  // B → R position
-                }
-            }
-        }
-        WriteVideoFrame(static_cast<const BYTE*>(mappedData),
-                        static_cast<UINT>(rowPitch256), ts);
+        std::unique_lock<std::mutex> queueLock;
+        if (queueMutex) queueLock = std::unique_lock<std::mutex>(*queueMutex);
+        queue->ExecuteCommandLists(1, lists);
+        signalled = queue->Signal(m_dx12CaptureFence.Get(), m_dx12CaptureFenceValue + 1);
     }
-    D3D12_RANGE writeRange = { 0, 0 };   // no CPU writes
-    m_dx12ReadbackBuffer->Unmap(0, &writeRange);
+    if (FAILED(signalled)) return;                            // only a removed device fails here
+
+    slot.fenceValue  = ++m_dx12CaptureFenceValue;
+    slot.timestamp   = ts;
+    slot.pausedTicks = m_pausedTicks;
+    // DX12 swap chain is R8G8B8A8_UNORM; MF ARGB32 input expects BGRA byte order (swapped while copying to the encoder).
+    slot.swapRedBlue = bbDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || bbDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    m_dx12CaptureNext = (m_dx12CaptureNext + 1) % kDx12CaptureSlots;
+    ++m_dx12CapturePending;
 }
 #endif // __USE_DIRECTX_12__
 
@@ -452,13 +476,52 @@ void ScreenRecorder::CaptureFrame(ID3D12Device*       device,
 // CaptureFrame - DirectX 11
 // ---------------------------------------------------------------------------
 #if defined(__USE_DIRECTX_11__) && !defined(__USE_DIRECTX_12__)
+// Encodes the captured frames that can be mapped, oldest first.  `wait` (used when the recording stops) blocks until
+// the copies are done.  Caller holds m_mutex and is on the thread that owns the immediate context.
+void ScreenRecorder::DrainDX11Capture(bool wait)
+{
+    while (m_dx11CapturePending > 0 && m_dx11CaptureContext)
+    {
+        Dx11CaptureSlot& slot = m_dx11Capture[(m_dx11CaptureNext + kDx11CaptureSlots - m_dx11CapturePending) % kDx11CaptureSlots];
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        const HRESULT hr = m_dx11CaptureContext->Map(slot.staging.Get(), 0, D3D11_MAP_READ, wait ? 0u : static_cast<UINT>(D3D11_MAP_FLAG_DO_NOT_WAIT), &mapped);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;       // not finished yet: try again next frame
+        --m_dx11CapturePending;
+        if (FAILED(hr)) continue;
+        if (mapped.pData && m_pSinkWriter)
+        {
+            // WriteVideoFrame subtracts the pause time known NOW; add back any pause that began after this frame was taken.
+            const LONGLONG ts = slot.timestamp + (m_pausedTicks - slot.pausedTicks) * 10'000'000LL / m_qpcFreq.QuadPart;
+            WriteVideoFrame(static_cast<const BYTE*>(mapped.pData), static_cast<UINT>(mapped.RowPitch), ts);
+        }
+        m_dx11CaptureContext->Unmap(slot.staging.Get(), 0);
+    }
+}
+
+void ScreenRecorder::CleanupDX11Capture()
+{
+    for (Dx11CaptureSlot& slot : m_dx11Capture) slot = Dx11CaptureSlot();
+    m_dx11CaptureContext.Reset();
+    m_dx11CaptureThread = 0;
+    m_dx11CaptureNext = m_dx11CapturePending = 0;
+}
+
 void ScreenRecorder::CaptureFrame(ID3D11Device*        device,
                                    ID3D11DeviceContext* context,
                                    IDXGISwapChain1*     swapChain)
 {
-    if (!m_captureEnabled.load() || !m_isRecording.load() || !device || !context || !swapChain) return;
+    if (!m_isRecording.load() || !device || !context || !swapChain) return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_isRecording.load()) return;
+    if (!m_isRecording.load() || !m_pSinkWriter) return;
+
+    if (m_dx11CaptureContext.Get() != context)                // first capture, or a new device
+    {
+        CleanupDX11Capture();
+        m_dx11CaptureContext = context;
+    }
+    m_dx11CaptureThread = GetCurrentThreadId();
+    DrainDX11Capture(false);                                  // encode whatever the GPU has finished; never waits
+    if (!m_captureEnabled.load()) return;
 
     // Throttle to target FPS; use the same QPC value for the video timestamp so
     // video and audio share one clock.
@@ -486,10 +549,11 @@ void ScreenRecorder::CaptureFrame(ID3D11Device*        device,
             L"ScreenRecorder: back buffer smaller than recording dimensions - frame skipped.");
         return;
     }
+    if (m_dx11CapturePending >= kDx11CaptureSlots) return;    // the GPU is behind: drop this video frame rather than stall
 
-    // Staging texture created once at m_width × m_height (encoder dims, even-rounded).
-    // Using the back-buffer's actual format avoids CopySubresourceRegion format mismatches.
-    if (!m_stagingTexture)
+    // Staging textures are m_width x m_height (encoder dims, even-rounded), each created on first use.
+    Dx11CaptureSlot& slot = m_dx11Capture[m_dx11CaptureNext];
+    if (!slot.staging)
     {
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width            = m_width;
@@ -501,7 +565,7 @@ void ScreenRecorder::CaptureFrame(ID3D11Device*        device,
         desc.Usage            = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags   = D3D11_CPU_ACCESS_READ;
 
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, m_stagingTexture.GetAddressOf())))
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, slot.staging.GetAddressOf())))
         {
             debug.logDiagLevelMessage(LogLevel::LOG_ERROR,
                 L"ScreenRecorder: Failed to create staging texture (bbDesc.Format=" +
@@ -512,14 +576,12 @@ void ScreenRecorder::CaptureFrame(ID3D11Device*        device,
 
     // Copy only the m_width × m_height region so staging and encoder dims are always identical.
     D3D11_BOX srcBox = { 0, 0, 0, m_width, m_height, 1 };
-    context->CopySubresourceRegion(m_stagingTexture.Get(), 0, 0, 0, 0,
+    context->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0,
                                     backBuffer.Get(), 0, &srcBox);
-
-    D3D11_MAPPED_SUBRESOURCE mapped = {};
-    if (FAILED(context->Map(m_stagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return;
-    if (!mapped.pData) { context->Unmap(m_stagingTexture.Get(), 0); return; }
-    WriteVideoFrame(static_cast<const BYTE*>(mapped.pData), static_cast<UINT>(mapped.RowPitch), ts);
-    context->Unmap(m_stagingTexture.Get(), 0);
+    slot.timestamp   = ts;
+    slot.pausedTicks = m_pausedTicks;
+    m_dx11CaptureNext = (m_dx11CaptureNext + 1) % kDx11CaptureSlots;
+    ++m_dx11CapturePending;
 }
 #endif // __USE_DIRECTX_11__
 
@@ -601,7 +663,9 @@ void ScreenRecorder::CaptureFrame(VkDevice         device,
                                    VkFormat         format,
                                    uint32_t         width,
                                    uint32_t         height,
-                                   std::mutex*      queueMutex)
+                                   std::mutex*      queueMutex,
+                                   VkSemaphore      /*presentSemaphore*/,      // used by the Linux / Android path only
+                                   uint32_t         /*queueFamily*/)
 {
     if (!m_captureEnabled.load() || !m_isRecording.load() || !device || !swapchainImage) return;
 
@@ -787,7 +851,30 @@ void ScreenRecorder::CleanupVulkanCapture()
 // ---------------------------------------------------------------------------
 // WriteVideoFrame
 // ---------------------------------------------------------------------------
-void ScreenRecorder::WriteVideoFrame(const BYTE* pData, UINT rowPitch, LONGLONG ts)
+// Copies one row of RGBA pixels as BGRA (SSE2: four pixels at a time on x86 / x64).
+static void CopyRowSwapRedBlue(BYTE* dst, const BYTE* src, UINT pixels)
+{
+    UINT i = 0;
+    #if defined(_M_X64) || defined(_M_IX86)
+        const __m128i greenAlpha = _mm_set1_epi32(static_cast<int>(0xFF00FF00u));
+        const __m128i low = _mm_set1_epi32(0x000000FF);
+        for (; i + 4 <= pixels; i += 4)
+        {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
+            const __m128i swapped = _mm_or_si128(_mm_slli_epi32(_mm_and_si128(v, low), 16), _mm_and_si128(_mm_srli_epi32(v, 16), low));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4), _mm_or_si128(_mm_and_si128(v, greenAlpha), swapped));
+        }
+    #endif
+    for (; i < pixels; ++i)
+    {
+        dst[i * 4 + 0] = src[i * 4 + 2];
+        dst[i * 4 + 1] = src[i * 4 + 1];
+        dst[i * 4 + 2] = src[i * 4 + 0];
+        dst[i * 4 + 3] = src[i * 4 + 3];
+    }
+}
+
+void ScreenRecorder::WriteVideoFrame(const BYTE* pData, UINT rowPitch, LONGLONG ts, bool swapRedBlue)
 {
     ts -= m_pausedTicks * 10'000'000LL / m_qpcFreq.QuadPart;
     const UINT packed    = m_width * 4;
@@ -799,7 +886,10 @@ void ScreenRecorder::WriteVideoFrame(const BYTE* pData, UINT rowPitch, LONGLONG 
     if (FAILED(pBuf->Lock(&pDst, nullptr, nullptr))) { pBuf->Release(); return; }
 
     for (UINT row = 0; row < m_height; ++row)
-        memcpy(pDst + row * packed, pData + row * rowPitch, packed);
+    {
+        if (swapRedBlue) CopyRowSwapRedBlue(pDst + row * packed, pData + static_cast<size_t>(row) * rowPitch, m_width);
+        else             memcpy(pDst + row * packed, pData + static_cast<size_t>(row) * rowPitch, packed);
+    }
 
     pBuf->Unlock();
     pBuf->SetCurrentLength(frameBytes);
@@ -2208,6 +2298,16 @@ void ScreenRecorder::StopRecording()
 {
     if (!m_isRecording.exchange(false)) return;
     std::lock_guard<std::mutex> lock(m_mutex);
+    // Frames still in flight reach the file first: GPU copies into the encoder queue, then the queue is encoded and
+    // the encoder thread joined.  Only then may this thread touch the encoder.  (OpenGL read-backs still pending are
+    // skipped: they need the GL context, which this thread may not own.)
+#if defined(__USE_VULKAN__)
+    DrainVulkanCapture(true);
+#endif
+    StopEncodeThread();
+#if defined(__USE_OPENGL__)
+    m_glCaptureReset.store(true);
+#endif
 #if !HAS_FFMPEG && !HAS_MEDIACODEC
     LogScreenRecorderUnavailableOnce();
     m_isRecording.store(false);
@@ -2377,7 +2477,7 @@ void ScreenRecorder::WriteAudioFramesFFmpeg(bool flush)
 // sws. ts100ns is the frame timestamp in MF 100-ns units relative to the
 // recording start (kept for API symmetry with the Windows path -- the
 // video pts itself is the frame index, so timestamps stay evenly spaced).
-// Caller must hold m_mutex.
+// Called on the encoder thread only (RecEncodeLoop).
 void ScreenRecorder::WriteVideoFrameFFmpeg(const uint8_t* bgra, uint32_t width, uint32_t height, uint32_t rowPitch, LONGLONG ts100ns)
 {
     (void)ts100ns;
@@ -2417,16 +2517,162 @@ void ScreenRecorder::WriteVideoFrameFFmpeg(const uint8_t* bgra, uint32_t width, 
 #endif // HAS_FFMPEG
 
 // ---------------------------------------------------------------------------
+// Encoder thread (Linux / Android)
+// ---------------------------------------------------------------------------
+// The render thread only copies pixels into a free ring buffer; this thread converts and encodes them.  While a
+// recording runs it is the only user of the encoder state; StopRecording joins it before flushing.
+void ScreenRecorder::QueueVideoFrame(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t rowPitch,
+                                     LONGLONG ts100ns, bool swapRedBlue, bool bottomRowFirst, bool wait)
+{
+    if (!pixels || width == 0 || height == 0) return;
+    if (!m_recThread.joinable())                              // first frame of this recording
+    {
+        m_recHead = m_recCount = 0;
+        m_recQuit = false;
+        m_recThread = std::thread(&ScreenRecorder::RecEncodeLoop, this);
+    }
+    int index = 0;
+    {
+        std::unique_lock<std::mutex> queueLock(m_recMutex);
+        if (m_recCount >= kRecEncodeSlots)
+        {
+            if (!wait) return;                                // the encoder is behind: drop rather than stall the game
+            m_recSignal.wait(queueLock, [this] { return m_recCount < kRecEncodeSlots; });
+        }
+        index = (m_recHead + m_recCount) % kRecEncodeSlots;   // unchanged by the consumer (head + count is constant there)
+    }
+    // Filled outside the lock: the encoder cannot see this buffer until the count is raised.
+    RecEncodeFrame& frame = m_recFrame[index];
+    const size_t tight = static_cast<size_t>(width) * 4u;
+    frame.pixels.resize(tight * height);                      // allocates only for the first frames of a recording
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        const uint32_t from = bottomRowFirst ? height - 1u - y : y;
+        std::memcpy(frame.pixels.data() + tight * y, pixels + static_cast<size_t>(rowPitch) * from, tight);
+    }
+    frame.width = width; frame.height = height;
+    frame.timestamp = ts100ns;
+    frame.swapRedBlue = swapRedBlue;
+    {
+        std::lock_guard<std::mutex> queueLock(m_recMutex);
+        ++m_recCount;
+    }
+    m_recSignal.notify_all();
+}
+
+void ScreenRecorder::RecEncodeLoop()
+{
+    for (;;)
+    {
+        int index = 0;
+        {
+            std::unique_lock<std::mutex> queueLock(m_recMutex);
+            m_recSignal.wait(queueLock, [this] { return m_recCount > 0 || m_recQuit; });
+            if (m_recCount == 0) break;                       // told to stop and nothing left
+            index = m_recHead;
+        }
+        RecEncodeFrame& frame = m_recFrame[index];            // still counted, so the producer leaves it alone
+        if (frame.swapRedBlue)
+        {
+            uint8_t* px = frame.pixels.data();
+            for (size_t i = 0, n = frame.pixels.size(); i + 3 < n; i += 4)
+                std::swap(px[i], px[i + 2]);
+        }
+        // The encoders time video by frame index.  After dropped frames (or a slow game) jump to the index the
+        // capture time calls for, so the picture stays in step with the sound.
+        const LONGLONG due = frame.timestamp * static_cast<LONGLONG>(static_cast<uint32_t>(m_targetFPS)) / 10'000'000LL;
+        if (due > m_videoFrameIndex.load() + 1) m_videoFrameIndex.store(due);
+#if HAS_MEDIACODEC
+        WriteVideoFrameMediaCodec(frame.pixels.data(), frame.width, frame.height, frame.width * 4, frame.timestamp);
+#elif HAS_FFMPEG
+        WriteVideoFrameFFmpeg(frame.pixels.data(), frame.width, frame.height, frame.width * 4, frame.timestamp);
+#endif
+        {
+            std::lock_guard<std::mutex> queueLock(m_recMutex);
+            m_recHead = (m_recHead + 1) % kRecEncodeSlots;
+            --m_recCount;
+        }
+        m_recSignal.notify_all();
+    }
+}
+
+void ScreenRecorder::StopEncodeThread()
+{
+    if (m_recThread.joinable())
+    {
+        {
+            std::lock_guard<std::mutex> queueLock(m_recMutex);
+            m_recQuit = true;
+        }
+        m_recSignal.notify_all();
+        m_recThread.join();
+    }
+    for (RecEncodeFrame& frame : m_recFrame)                  // give the memory back between recordings
+        std::vector<uint8_t>().swap(frame.pixels);
+}
+
+// ---------------------------------------------------------------------------
 // CaptureFrame (OpenGL / Linux)
 // ---------------------------------------------------------------------------
 #if defined(__USE_OPENGL__)
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+// Drops every pending read-back and its GL objects.  GL thread only.
+void ScreenRecorder::ResetGLCapture()
+{
+    for (GlCaptureSlot& slot : m_glCapture)
+    {
+        if (slot.fence) glDeleteSync(reinterpret_cast<GLsync>(slot.fence));
+        if (slot.buffer) { const GLuint name = slot.buffer; glDeleteBuffers(1, &name); }
+        slot = GlCaptureSlot();
+    }
+    m_glCaptureNext = m_glCapturePending = 0;
+}
+
+// Hands the finished read-backs to the encoder, oldest first, without ever waiting.  GL thread, m_mutex held.
+void ScreenRecorder::DrainGLCapture()
+{
+    while (m_glCapturePending > 0)
+    {
+        GlCaptureSlot& slot = m_glCapture[(m_glCaptureNext + kGlCaptureSlots - m_glCapturePending) % kGlCaptureSlots];
+        const GLsync sync = reinterpret_cast<GLsync>(slot.fence);
+        const GLenum state = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);      // time-out 0: only asks
+        if (state == GL_TIMEOUT_EXPIRED) return;
+        glDeleteSync(sync);
+        slot.fence = nullptr;
+        --m_glCapturePending;
+        if (state == GL_WAIT_FAILED) continue;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.buffer);
+        const GLsizeiptr bytes = static_cast<GLsizeiptr>(slot.width) * slot.height * 4;
+        const void* pixels = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+        if (pixels)
+        {
+            #if defined(PLATFORM_ANDROID)
+                constexpr bool swapRedBlue = true;            // GLES has no BGRA read-back: the encoder thread swaps
+            #else
+                constexpr bool swapRedBlue = false;
+            #endif
+            // OpenGL's first row is the bottom one: the copy turns the picture over.
+            QueueVideoFrame(static_cast<const uint8_t*>(pixels), slot.width, slot.height, slot.width * 4, slot.timestamp, swapRedBlue, true, false);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);                // other glReadPixels calls must write to memory again
+    }
+}
+#endif
+
 void ScreenRecorder::CaptureFrame(UINT width, UINT height)
 {
-    if (!m_captureEnabled.load() || !m_isRecording.load()) return;
+    if (!m_isRecording.load()) return;
 #if !HAS_FFMPEG && !HAS_MEDIACODEC
     LogScreenRecorderUnavailableOnce();
     return;
-#else
+#elif defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_isRecording.load()) return;
+    if (m_glCaptureReset.exchange(false)) ResetGLCapture();
+    DrainGLCapture();
+    if (!m_captureEnabled.load()) return;
+
     // Throttle to target FPS with the steady clock (same logic as the
     // Windows QPC path, but in nanoseconds).
     const auto now = std::chrono::steady_clock::now();
@@ -2440,61 +2686,37 @@ void ScreenRecorder::CaptureFrame(UINT width, UINT height)
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             now - m_recordingStart).count() / 100) - m_pausedTicks;
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_isRecording.load()) return;
-
     // Clamp to even dimensions (required by the H.264 encoder)
-    UINT w = (width  > 0 ? width  : m_width)  & ~1u;
-    UINT h = (height > 0 ? height : m_height) & ~1u;
+    const UINT w = (width  > 0 ? width  : m_width)  & ~1u;
+    const UINT h = (height > 0 ? height : m_height) & ~1u;
     if (w == 0 || h == 0) return;
+    if (m_glCapturePending >= kGlCaptureSlots) return;        // the GPU is behind: drop this video frame
 
-    // Resize pixel buffer lazily
-    UINT rowBytes = w * 4;
-    if (w != m_glCaptureWidth || h != m_glCaptureHeight) {
-        m_glPixelBuffer.resize(static_cast<size_t>(rowBytes) * h);
-        m_glCaptureWidth  = w;
-        m_glCaptureHeight = h;
-    }
-
-    // Read back from the default framebuffer (origin = bottom-left in OpenGL).
-    // Desktop GL reads BGRA directly (the layout the encoder expects);
-    // GLES has no BGRA readback, so Android reads RGBA and swaps R/B below.
-#if defined(PLATFORM_LINUX)
-    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, m_glPixelBuffer.data());
-
-    // Flip rows: OpenGL origin is bottom-left; the encoder expects top-left
-    std::vector<BYTE> flipped(m_glPixelBuffer.size());
-    for (UINT y = 0; y < h; ++y)
-        memcpy(flipped.data() + y * rowBytes,
-               m_glPixelBuffer.data() + (h - 1u - y) * rowBytes,
-               rowBytes);
-#elif defined(PLATFORM_ANDROID)
-    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, m_glPixelBuffer.data());
-
-    // Flip rows and swap R/B (RGBA -> BGRA) in one pass.
-    std::vector<BYTE> flipped(m_glPixelBuffer.size());
-    for (UINT y = 0; y < h; ++y)
+    GlCaptureSlot& slot = m_glCapture[m_glCaptureNext];
+    if (!slot.buffer) { GLuint name = 0; glGenBuffers(1, &name); slot.buffer = name; }
+    if (!slot.buffer) return;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.buffer);
+    if (slot.width != w || slot.height != h)
     {
-        const BYTE* src = m_glPixelBuffer.data() + (h - 1u - y) * rowBytes;
-        BYTE* dst = flipped.data() + y * rowBytes;
-        for (UINT x = 0; x < w; ++x)
-        {
-            dst[x * 4 + 0] = src[x * 4 + 2];
-            dst[x * 4 + 1] = src[x * 4 + 1];
-            dst[x * 4 + 2] = src[x * 4 + 0];
-            dst[x * 4 + 3] = src[x * 4 + 3];
-        }
+        glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(w) * h * 4, nullptr, GL_STREAM_READ);
+        slot.width = w;
+        slot.height = h;
     }
+    // With a pack buffer bound the read goes into it and returns at once (origin = bottom-left in OpenGL).
+    // Desktop GL reads BGRA directly (the layout the encoder expects).
+    #if defined(PLATFORM_LINUX)
+        glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_BGRA_EXT, GL_UNSIGNED_BYTE, nullptr);
+    #else
+        glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    #endif
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    slot.fence = reinterpret_cast<void*>(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0));
+    if (!slot.fence) return;
+    slot.timestamp = ts100ns;
+    m_glCaptureNext = (m_glCaptureNext + 1) % kGlCaptureSlots;
+    ++m_glCapturePending;
 #else
-    // Other platforms: no GL readback wired in yet (Phase D).
-    return;
-#endif
-
-#if HAS_MEDIACODEC
-    WriteVideoFrameMediaCodec(flipped.data(), w, h, rowBytes, ts100ns);
-#else
-    WriteVideoFrameFFmpeg(flipped.data(), w, h, rowBytes, ts100ns);
-#endif
+    (void)width; (void)height;                                // other platforms: no GL read-back wired in yet (Phase D)
 #endif
 }
 #endif // __USE_OPENGL__
@@ -2502,17 +2724,31 @@ void ScreenRecorder::CaptureFrame(UINT width, UINT height)
 // ---------------------------------------------------------------------------
 // CaptureFrame (Vulkan / Linux)
 //
-// Submits a one-shot command buffer that:
+// Asynchronous: records a copy of the swap chain image into one of a few host-visible buffers and returns.  A later
+// call hands finished buffers to the encoder thread.  The submission waits on the present semaphore and signals it
+// again, so the order is render -> copy -> present on the GPU while the CPU never waits.
 //   1. Transitions the swap chain image  srcLayout -> TRANSFER_SRC_OPTIMAL
-//   2. Copies the image to a host-visible staging buffer
+//   2. Copies the image to the slot's buffer
 //   3. Transitions the image back to srcLayout
-// Then waits for completion and writes the pixel data to the video stream.
-//
-// The caller must have waited for the render fence before calling this so the
-// swap chain image is not still being written by the GPU.  The function holds
-// queueMutex only for the VkQueueSubmit call so the render thread can proceed.
+// The function holds queueMutex only for the vkQueueSubmit call.
 // ---------------------------------------------------------------------------
 #if defined(__USE_VULKAN__)
+// Hands finished copies to the encoder, oldest first.  `wait` (stopping) blocks for them.  Caller holds m_mutex.
+void ScreenRecorder::DrainVulkanCapture(bool wait)
+{
+    while (m_vkCapturePending > 0 && m_vkDevice)
+    {
+        VkCaptureSlot& slot = m_vkCapture[(m_vkCaptureNext + kVkCaptureSlots - m_vkCapturePending) % kVkCaptureSlots];
+        const VkResult state = wait ? vkWaitForFences(m_vkDevice, 1, &slot.fence, VK_TRUE, 5'000'000'000ull)
+                                    : vkGetFenceStatus(m_vkDevice, slot.fence);
+        if (state != VK_SUCCESS) return;
+        --m_vkCapturePending;
+        // The memory is HOST_COHERENT, so no explicit invalidation is needed.
+        QueueVideoFrame(static_cast<const uint8_t*>(slot.mapped), m_vkCaptureWidth, m_vkCaptureHeight, m_vkCaptureWidth * 4,
+                        slot.timestamp, slot.swapRedBlue, false, wait);
+    }
+}
+
 void ScreenRecorder::CaptureFrame(VkDevice         device,
                                    VkPhysicalDevice physDevice,
                                    VkCommandPool    cmdPool,
@@ -2522,13 +2758,21 @@ void ScreenRecorder::CaptureFrame(VkDevice         device,
                                    VkFormat         format,
                                    uint32_t         width,
                                    uint32_t         height,
-                                   std::mutex*      queueMutex)
+                                   std::mutex*      queueMutex,
+                                   VkSemaphore      presentSemaphore,
+                                   uint32_t         queueFamily)
 {
-    if (!m_captureEnabled.load() || !m_isRecording.load() || !device || !swapchainImage) return;
+    (void)cmdPool;                                            // this path uses its own pool (m_vkCapturePool)
+    if (!m_isRecording.load() || !device || !swapchainImage) return;
 #if !HAS_FFMPEG && !HAS_MEDIACODEC
     LogScreenRecorderUnavailableOnce();
     return;
 #else
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_isRecording.load()) return;
+    DrainVulkanCapture(false);                                // never waits
+    if (!m_captureEnabled.load() || !presentSemaphore || queueFamily == UINT32_MAX) return;
+
     // FPS throttle -- same steady-clock logic as the OpenGL path
     const auto now = std::chrono::steady_clock::now();
     const auto framePeriodNs = std::chrono::nanoseconds(m_framePeriod * 100);
@@ -2541,70 +2785,77 @@ void ScreenRecorder::CaptureFrame(VkDevice         device,
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             now - m_recordingStart).count() / 100) - m_pausedTicks;
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_isRecording.load()) return;
-
-    // Create / resize the staging buffer when dimensions change
-    const VkDeviceSize bufSize = static_cast<VkDeviceSize>(width) * height * 4;
-    if (m_vkStagingBuffer == VK_NULL_HANDLE ||
-        m_vkStagingWidth  != width          ||
-        m_vkStagingHeight != height)
+    // A new device or picture size: rebuild the pool and the slots.
+    if (m_vkDevice != device || m_vkCaptureWidth != width || m_vkCaptureHeight != height || !m_vkCapturePool)
     {
         CleanupVulkanCapture();
+        VkCommandPoolCreateInfo pci{};
+        pci.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT | VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pci.queueFamilyIndex = queueFamily;
+        if (vkCreateCommandPool(device, &pci, nullptr, &m_vkCapturePool) != VK_SUCCESS) return;
+        m_vkDevice        = device;
+        m_vkCaptureWidth  = width;
+        m_vkCaptureHeight = height;
+    }
+    if (m_vkCapturePending >= kVkCaptureSlots) return;        // the GPU is behind: drop this video frame
 
+    VkCaptureSlot& slot = m_vkCapture[m_vkCaptureNext];
+    if (!slot.buffer)
+    {
         VkBufferCreateInfo bi{};
         bi.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bi.size        = bufSize;
+        bi.size        = static_cast<VkDeviceSize>(width) * height * 4;
         bi.usage       = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (vkCreateBuffer(device, &bi, nullptr, &m_vkStagingBuffer) != VK_SUCCESS) return;
+        if (vkCreateBuffer(device, &bi, nullptr, &slot.buffer) != VK_SUCCESS) return;
 
         VkMemoryRequirements memReq{};
-        vkGetBufferMemoryRequirements(device, m_vkStagingBuffer, &memReq);
-
+        vkGetBufferMemoryRequirements(device, slot.buffer, &memReq);
         VkPhysicalDeviceMemoryProperties memProps{};
         vkGetPhysicalDeviceMemoryProperties(physDevice, &memProps);
 
-        uint32_t memIdx = UINT32_MAX;
+        // CPU-cached memory first: reading uncached memory back is many times slower.
         const VkMemoryPropertyFlags needed =
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
-            if ((memReq.memoryTypeBits & (1u << i)) &&
-                (memProps.memoryTypes[i].propertyFlags & needed) == needed) {
-                memIdx = i; break;
-            }
-        }
-        if (memIdx == UINT32_MAX) { CleanupVulkanCapture(); return; }
+        const VkMemoryPropertyFlags wanted[2] = { needed | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, needed };
+        uint32_t memIdx = UINT32_MAX;
+        for (int pass = 0; pass < 2 && memIdx == UINT32_MAX; ++pass)
+            for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i)
+                if ((memReq.memoryTypeBits & (1u << i)) &&
+                    (memProps.memoryTypes[i].propertyFlags & wanted[pass]) == wanted[pass]) {
+                    memIdx = i; break;
+                }
 
         VkMemoryAllocateInfo ai{};
         ai.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize  = memReq.size;
         ai.memoryTypeIndex = memIdx;
-        if (vkAllocateMemory(device, &ai, nullptr, &m_vkStagingMemory) != VK_SUCCESS) {
-            CleanupVulkanCapture(); return;
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool        = m_vkCapturePool;
+        cbai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (memIdx == UINT32_MAX ||
+            vkAllocateMemory(device, &ai, nullptr, &slot.memory) != VK_SUCCESS ||
+            vkBindBufferMemory(device, slot.buffer, slot.memory, 0) != VK_SUCCESS ||
+            vkMapMemory(device, slot.memory, 0, VK_WHOLE_SIZE, 0, &slot.mapped) != VK_SUCCESS ||
+            vkAllocateCommandBuffers(device, &cbai, &slot.cmd) != VK_SUCCESS ||
+            vkCreateFence(device, &fci, nullptr, &slot.fence) != VK_SUCCESS)
+        {
+            CleanupVulkanCapture();                           // releases the half-made slot too
+            return;
         }
-        vkBindBufferMemory(device, m_vkStagingBuffer, m_vkStagingMemory, 0);
-        vkMapMemory(device, m_vkStagingMemory, 0, bufSize, 0, &m_vkStagingMapped);
-        m_vkStagingWidth  = width;
-        m_vkStagingHeight = height;
-        m_vkDevice        = device;
     }
-
-    // Allocate a one-shot command buffer
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool        = cmdPool;
-    cbai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &cbai, &cmd) != VK_SUCCESS) return;
 
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &cbbi);
+    if (vkBeginCommandBuffer(slot.cmd, &cbbi) != VK_SUCCESS) return;      // (also resets the buffer)
 
-    // 1. Transition: srcLayout -> TRANSFER_SRC_OPTIMAL
+    // 1. Transition: srcLayout -> TRANSFER_SRC_OPTIMAL, after everything the render submission wrote
     VkImageMemoryBarrier toSrc{};
     toSrc.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     toSrc.oldLayout           = srcLayout;
@@ -2613,20 +2864,20 @@ void ScreenRecorder::CaptureFrame(VkDevice         device,
     toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     toSrc.image               = swapchainImage;
     toSrc.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-    toSrc.srcAccessMask       = VK_ACCESS_MEMORY_READ_BIT;
+    toSrc.srcAccessMask       = VK_ACCESS_MEMORY_WRITE_BIT;
     toSrc.dstAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(slot.cmd,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &toSrc);
 
-    // 2. Copy image -> staging buffer
+    // 2. Copy image -> the slot's buffer
     VkBufferImageCopy region{};
     region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     region.imageExtent      = { width, height, 1 };
-    vkCmdCopyImageToBuffer(cmd, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           m_vkStagingBuffer, 1, &region);
+    vkCmdCopyImageToBuffer(slot.cmd, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           slot.buffer, 1, &region);
 
-    // 3. Transition back: TRANSFER_SRC_OPTIMAL -> srcLayout
+    // 3. Transition back: TRANSFER_SRC_OPTIMAL -> srcLayout, and make the buffer readable by the CPU
     VkImageMemoryBarrier toPresent{};
     toPresent.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     toPresent.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -2637,78 +2888,73 @@ void ScreenRecorder::CaptureFrame(VkDevice         device,
     toPresent.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     toPresent.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
     toPresent.dstAccessMask       = VK_ACCESS_MEMORY_READ_BIT;
-    vkCmdPipelineBarrier(cmd,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        0, 0, nullptr, 0, nullptr, 1, &toPresent);
+    VkBufferMemoryBarrier toHost{};
+    toHost.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    toHost.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask       = VK_ACCESS_HOST_READ_BIT;
+    toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toHost.buffer              = slot.buffer;
+    toHost.size                = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(slot.cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, nullptr, 1, &toHost, 1, &toPresent);
 
-    vkEndCommandBuffer(cmd);
+    if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) return;
+    if (vkResetFences(device, 1, &slot.fence) != VK_SUCCESS) return;
 
-    // Create a local fence so we can wait for capture completion independently
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence captureFence = VK_NULL_HANDLE;
-    if (vkCreateFence(device, &fci, nullptr, &captureFence) != VK_SUCCESS) {
-        vkFreeCommandBuffers(device, cmdPool, 1, &cmd);
-        return;
-    }
-
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{};
-    si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &cmd;
-    // Serialise against the render thread's vkQueueSubmit via the shared queue mutex
-    if (queueMutex) {
-        std::lock_guard<std::mutex> qlock(*queueMutex);
-        vkQueueSubmit(queue, 1, &si, captureFence);
-    } else {
-        vkQueueSubmit(queue, 1, &si, captureFence);
+    si.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.waitSemaphoreCount   = 1;
+    si.pWaitSemaphores      = &presentSemaphore;
+    si.pWaitDstStageMask    = &waitStage;
+    si.commandBufferCount   = 1;
+    si.pCommandBuffers      = &slot.cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores    = &presentSemaphore;
+    {
+        // Serialise against the render thread's vkQueueSubmit via the shared queue mutex
+        std::unique_lock<std::mutex> queueLock;
+        if (queueMutex) queueLock = std::unique_lock<std::mutex>(*queueMutex);
+        if (vkQueueSubmit(queue, 1, &si, slot.fence) != VK_SUCCESS) return;
     }
-    // Wait for the copy to complete (outside the queue lock so the render thread can proceed)
-    vkWaitForFences(device, 1, &captureFence, VK_TRUE, UINT64_MAX);
-    vkDestroyFence(device, captureFence, nullptr);
-    vkFreeCommandBuffers(device, cmdPool, 1, &cmd);
 
-    // The staging buffer is HOST_COHERENT so no explicit invalidation is needed.
-    // Handle pixel format: the encoder expects BGRA byte order in memory.
-    // VK_FORMAT_B8G8R8A8_* -> bytes are [B,G,R,A] -> matches directly.
-    // VK_FORMAT_R8G8B8A8_* -> bytes are [R,G,B,A] -> swap R and B.
-    const bool needByteSwap = (format == VK_FORMAT_R8G8B8A8_UNORM  ||
-                                format == VK_FORMAT_R8G8B8A8_SRGB   ||
-                                format == VK_FORMAT_R8G8B8A8_SNORM  ||
-                                format == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
-    if (needByteSwap) {
-        uint8_t* px = static_cast<uint8_t*>(m_vkStagingMapped);
-        const size_t pixCount = static_cast<size_t>(width) * height;
-        for (size_t i = 0; i < pixCount; ++i)
-            std::swap(px[i * 4 + 0], px[i * 4 + 2]);
-    }
-#if HAS_MEDIACODEC
-    WriteVideoFrameMediaCodec(static_cast<const uint8_t*>(m_vkStagingMapped), width, height, width * 4, ts100ns);
-#else
-    WriteVideoFrameFFmpeg(static_cast<const uint8_t*>(m_vkStagingMapped), width, height, width * 4, ts100ns);
-#endif
+    slot.timestamp = ts100ns;
+    // The encoders expect BGRA bytes: RGBA swap chains are swapped on the encoder thread.
+    slot.swapRedBlue = (format == VK_FORMAT_R8G8B8A8_UNORM  ||
+                        format == VK_FORMAT_R8G8B8A8_SRGB   ||
+                        format == VK_FORMAT_R8G8B8A8_SNORM  ||
+                        format == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    m_vkCaptureNext = (m_vkCaptureNext + 1) % kVkCaptureSlots;
+    ++m_vkCapturePending;
 #endif
 }
 
+// Waits for copies still in flight, then releases the slots and the pool.  Pending pictures are discarded here
+// (StopRecording hands them to the encoder first).
 void ScreenRecorder::CleanupVulkanCapture()
 {
     VkDevice dev = m_vkDevice;
     if (!dev) return;
-    if (m_vkStagingMapped) {
-        vkUnmapMemory(dev, m_vkStagingMemory);
-        m_vkStagingMapped = nullptr;
+    for (; m_vkCapturePending > 0; --m_vkCapturePending)
+    {
+        VkCaptureSlot& slot = m_vkCapture[(m_vkCaptureNext + kVkCaptureSlots - m_vkCapturePending) % kVkCaptureSlots];
+        vkWaitForFences(dev, 1, &slot.fence, VK_TRUE, 5'000'000'000ull);
     }
-    if (m_vkStagingBuffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(dev, m_vkStagingBuffer, nullptr);
-        m_vkStagingBuffer = VK_NULL_HANDLE;
+    for (VkCaptureSlot& slot : m_vkCapture)
+    {
+        if (slot.mapped) vkUnmapMemory(dev, slot.memory);
+        if (slot.buffer != VK_NULL_HANDLE) vkDestroyBuffer(dev, slot.buffer, nullptr);
+        if (slot.memory != VK_NULL_HANDLE) vkFreeMemory(dev, slot.memory, nullptr);
+        if (slot.fence != VK_NULL_HANDLE) vkDestroyFence(dev, slot.fence, nullptr);
+        slot = VkCaptureSlot();
     }
-    if (m_vkStagingMemory != VK_NULL_HANDLE) {
-        vkFreeMemory(dev, m_vkStagingMemory, nullptr);
-        m_vkStagingMemory = VK_NULL_HANDLE;
-    }
-    m_vkStagingWidth  = 0;
-    m_vkStagingHeight = 0;
-    m_vkDevice        = VK_NULL_HANDLE;
+    if (m_vkCapturePool != VK_NULL_HANDLE) vkDestroyCommandPool(dev, m_vkCapturePool, nullptr);   // frees the command buffers
+    m_vkCapturePool = VK_NULL_HANDLE;
+    m_vkCaptureNext = 0;
+    m_vkCaptureWidth = m_vkCaptureHeight = 0;
+    m_vkDevice = VK_NULL_HANDLE;
 }
 #endif // __USE_VULKAN__
 

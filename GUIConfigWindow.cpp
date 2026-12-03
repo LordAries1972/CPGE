@@ -16,14 +16,18 @@
     #undef KeyCode
 #endif
 #include <thread>
+#include <atomic>                                                                // Render Angle confirm countdown state
+#include <chrono>
 
 #include "FXManager.h"
 #include "ThreadManager.h"
 #include "SoundManager.h"
 #include "GUIManager.h"
+#include "RenderAngle.h"                                                        // Video tab "Render Angle" row
 #include "WinSystem.h"
 #include "Debug.h"
 #include "Configuration.h"
+#include "SingleInstance.h"
 
 extern std::shared_ptr<Renderer> renderer;
 extern SoundManager soundManager;
@@ -34,6 +38,10 @@ extern HWND hwnd;
 // Forward-declared in main.cpp (no longer static)
 #if defined(PLATFORM_WINDOWS)
     void ApplySystemMasterVolume(int vol64);
+#endif
+
+#if defined(PLATFORM_ANDROID)
+    #include "AndroidApp.h"        // GetDisplayModes
 #endif
 
 // ---------------------------------------------------------------------------
@@ -71,6 +79,16 @@ static std::vector<DispMode> ScanDisplayModes()
         if (w >= 800 && h >= 600)
             out.push_back(DispMode{ w, h, 60 });
     }
+#elif defined(PLATFORM_ANDROID)
+    // The phone's own modes, as the system reports them.
+    for (const AndroidApp::DisplayModeInfo& m : AndroidApp::GetDisplayModes())
+    {
+        bool dup = false;
+        for (auto& e : out) if (e.w == m.width && e.h == m.height && e.hz == m.refreshHz) { dup = true; break; }
+        if (!dup) out.push_back(DispMode{ m.width, m.height, m.refreshHz });
+    }
+    if (out.empty())
+        out.push_back(DispMode{ config.myConfig.resolutionWidth, config.myConfig.resolutionHeight, 60 });
 #else
     if (out.empty())
     {
@@ -188,6 +206,7 @@ static void SpawnRelaunchForConfiguredRenderer()
     std::wstring cmdLine = L"cmd.exe /S /C \"ping -n 4 127.0.0.1 >nul & start \"\" /D \"" + dir + L"\" \"" + target + L"\"\"";
     std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
     buf.push_back(L'\0');
+    CpgeSingleInstance::Release();      // the new instance must find the single-instance lock free
 
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -242,6 +261,7 @@ static void SpawnRelaunchForConfiguredRenderer()
     // (sleep/execl/_exit) may run in the forked child of a multithreaded process.
     std::string targetStr = target.string();
 
+    CpgeSingleInstance::Release();      // the new instance must find the single-instance lock free (and the child must not inherit it)
     const pid_t pid = fork();
     if (pid < 0)
     {
@@ -272,6 +292,46 @@ static void SpawnRelaunchForConfiguredRenderer()
         L"[GUIConfigWindow] Relaunch: not supported on Android - restart the game manually.");
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// RenderAngleResetAndRestart - the way back from a rotated display (Render Angle 90 / 180 / 270).
+// Sets the angle to 0 (normal), saves GameConfig.cfg and restarts the program exactly like the
+// "Restart Game" button (a fresh process picks the angle up when its renderer starts).  Used by the
+// "Reset Angle" button in the configuration window (shown only while an angle is in use) and by the
+// emergency key Ctrl+Shift+Alt+0 in main.cpp, which works even when the mouse cannot reach the button.
+// ---------------------------------------------------------------------------
+void RenderAngleResetAndRestart()
+{
+    config.myConfig.renderAngle = 0;
+    config.saveConfig();
+    SpawnRelaunchForConfiguredRenderer();                                       // BEFORE closing: it must outlive this process
+    threadManager.threadVars.bIsShuttingDown.store(true);
+#if defined(PLATFORM_WINDOWS)
+    PostMessage(hwnd, WM_CLOSE, 0, 0);
+#else
+    g_cpgeQuitRequested.store(true);                                            // Linux / macOS: the main loop exits on the quit flag
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Render Angle CONFIRMATION (Video tab).  A new angle is applied at once; the user then has 5 s to look at it undisturbed, after which a
+// 30 s countdown asks "Keep this angle?" (Keep / Revert, in the row under the slider).  No answer = the last confirmed angle comes back,
+// like a desktop display-settings change, so a picture that cannot be read or used always recovers by itself.
+//   phase 0 = nothing pending, 1 = new angle showing (5 s look), 2 = waiting for Keep / Revert (30 s).
+// Written by the slider / buttons (GUI input thread) and timed by the window's onCustomRender (render thread): atomics only.
+// ---------------------------------------------------------------------------
+struct CfgAnglePreview
+{
+    std::atomic<int>       phase{ 0 };
+    std::atomic<int>       confirmed{ 0 };                                      // the angle that is kept if the user does not confirm
+    std::atomic<long long> t0Ms{ 0 };                                           // when the current phase began
+};
+static constexpr long long kCfgAngleLookMs    = 5000;                           // look at the new angle undisturbed
+static constexpr long long kCfgAngleConfirmMs = 30000;                          // then confirm within this, or it reverts
+static long long CfgNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ---------------------------------------------------------------------------
 // Local formatting helpers
@@ -339,7 +399,7 @@ void GUIManager::CreateConfigWindow()
     const float WX = (static_cast<float>(myRenderer->iOrigWidth)  - WW) / 2.0f;
     const float WY = (static_cast<float>(myRenderer->iOrigHeight) - WH) / 2.0f;
 
-    CreateMyWindow(WIN_NAME, GUIWindowType::Dialog,
+    CreateMyWindow(WIN_NAME, GUIWindowType::Vector,
         Vector2(WX, WY), Vector2(WW, WH),
         MyColor(0, 0, 0, 220),   // semi-opaque: was 128 (50% transparent), raised so 3D scene doesn't bleed through
         int(BlitObj2DIndexType::NONE));
@@ -365,16 +425,24 @@ void GUIManager::CreateConfigWindow()
     // -----------------------------------------------------------------------
     // Per-tab scroll infrastructure
     // ROW = 32, CONT_H = 370, top padding = 10
-    // tabContentH[i] = 10 + numRows[i] * 32  (total virtual content height)
+    // (*tabContentH)[i] = 10 + numRows[i] * 32  (total virtual content height)
     // -----------------------------------------------------------------------
     const float CFG_SCROLL_W = 18.0f;   // scrollbar width in pixels
-    const std::array<float, 5> tabContentH = {
-        10.0f + 6.0f  * 32.0f,   // Tab 0: debug + AI label + AI recall + AI adapt + restart countdown + recording (6)
+    // The Video tab is divided into titled GROUPS (see addSep): every group adds one title row (ROW) and, except the first, a small gap (kSepGap) above it.
+    const float kSepGap = 6.0f;
+    // RAISE kVideoRows WITH EVERY NEW VIDEO ROW: it sets how far the tab scrolls, so rows past it exist but can never be scrolled into view
+    // (Horiz / Vert Interleave, rows 46 and 47, were unreachable until this was raised from 45).
+    // +1 for "Render Angle" (desktop builds only; on mobile the extra row just leaves a little blank space at the end of the scroll).
+    constexpr int kVideoRows = 46, kVideoGroups = 10;      // (+1: the Render Angle confirm row; master has no Auto FOV / Interleave rows)
+    // Starting estimates only: once every tab is built, MeasureTabContent (below, before the scrollbar callbacks) raises each one to the
+    // real bottom of that tab's last control, so a row added without updating these counts can never be scrolled out of reach again.
+    auto tabContentH = std::make_shared<std::array<float, 5>>(std::array<float, 5>{
+        10.0f + 6.0f  * 32.0f,   // Tab 0: Game Play - debug, 4 AI rows, Enable Recording (mobile / Apple only) (6)
         10.0f + 8.0f  * 32.0f,   // Tab 1: 4 vols + music + TTS + TTSvol + mic (8)
-        10.0f + 42.0f * 32.0f,   // Tab 2 (42 = 36 + the six Vector rows: quality / auto target fps / detail distance / shadows / particles / effects; the 36 incl. emission toggle + intensity + MSAA samples): fov/renderer/disp/res/hz/aspect/vsync/aa/msaa/msaasmp/mip/shadows/shq/shspot/shpoint/shdist/refl/reflq/reflstr/reflblur/refllive/reflupd/planar/planarq/planarstr/planardist/planarmax/planarupd/bright/contrast/cull/tripbuf/near/far (33)
+        10.0f + kVideoRows * 32.0f + kVideoGroups * 32.0f + (kVideoGroups - 1) * kSepGap + 4.0f,   // Tab 2: 46 option rows + 10 group title rows + the gaps between the groups
         10.0f + 6.0f  * 32.0f,   // Tab 3: zoom/move/maxP/minP/joystick/joystick-rot (6)
         10.0f + 6.0f  * 32.0f,   // Tab 4: placeholder
-    };
+    });
     auto tabScrollY = std::make_shared<std::array<float, 5>>();
     tabScrollY->fill(0.0f);
 
@@ -384,16 +452,19 @@ void GUIManager::CreateConfigWindow()
     // Scroll the active tab by `delta` pixels (positive = scroll down / content moves up).
     // After shifting, controls that have left the content area are hidden so they
     // don't bleed over the tab buttons or bottom bar.
-    auto setTabScroll = [weakWin, actTab, tabScrollY, tabContentH, WY](float delta) {
+    auto setTabScroll = [weakWin, actTab, tabScrollY, tabContentH](float delta) {
         constexpr float kVisH    = 370.0f;   // CONT_H
-        const float     contTop  = WY + 28.0f + 26.0f;   // WY + TITLEBAR_HEIGHT + TAB_H
         int   t    = *actTab;
-        float maxS = std::max(0.0f, tabContentH[t] - kVisH);
+        float maxS = std::max(0.0f, (*tabContentH)[t] - kVisH);
         float nv   = std::clamp((*tabScrollY)[t] + delta, 0.0f, maxS);
         float shift = nv - (*tabScrollY)[t];
         if (std::abs(shift) < 0.5f) return;
         (*tabScrollY)[t] = nv;
-        if (auto w = weakWin.lock())
+        if (auto w = weakWin.lock()) {
+            // Re-read the live window position: dragging changes the screen
+            // coordinates, while the original centered WY is only a startup
+            // value.
+            const float contTop = w->position.y + TITLEBAR_HEIGHT + 26.0f;
             for (auto& c : w->controls)
                 if (c.id.size() >= 3 && c.id[0] == 't' &&
                     (c.id[1] - '0') == t && c.id[2] == '_') {
@@ -404,6 +475,7 @@ void GUIManager::CreateConfigWindow()
                     c.isVisible = !((c.position.y + c.size.y <= contTop) ||
                                     (c.position.y >= contTop + kVisH));
                 }
+        }
     };
 
     // -----------------------------------------------------------------------
@@ -498,7 +570,7 @@ void GUIManager::CreateConfigWindow()
     // Column map (screen coords, window at x=25):
     //   Col 0  label    :  35 .. 235   (LBL_W  = 200)
     //   Col 1  readout  : 240 .. 325   (SLR_VAL_W = 85)
-    //   Col 2  track    : 330 .. 715   (SLR_W  = 385)
+    //   Col 2  track    : 348 .. 715   (SLR_W  = 367; extra breathing room)
     const float LBL_W     = 200.0f;   // label column — same for ALL row types
     const float SLR_VAL_W = 85.0f;    // readout column
     const float ROW_H     = 26.0f;
@@ -514,11 +586,13 @@ void GUIManager::CreateConfigWindow()
     const float CY        = CONT_Y + 10.0f;
     const float ROW       = 32.0f;
 
-    const float SLR_X = CX + LBL_W + 5.0f + SLR_VAL_W + 5.0f;
+    constexpr float CONTROL_GAP = 18.0f;
+    const float SLR_X = CX + LBL_W + 5.0f + SLR_VAL_W + 5.0f + CONTROL_GAP;
     // Reserve CFG_SCROLL_W + 4 px (2 px gap each side) for the tab scrollbar
     const float SLR_W = (WX + WW - 10.0f - CFG_SCROLL_W - 4.0f) - SLR_X;
 
     auto VAL_X = [&]{ return CX + LBL_W + 5.0f; };  // 240
+    auto CONTROL_X = [&]{ return VAL_X() + CONTROL_GAP; };
 
     auto addLabel = [&](const std::string& id, float x, float y, float w, float h,
                         const std::wstring& text, float fs = 13.0f, bool vis = true) {
@@ -544,6 +618,12 @@ void GUIManager::CreateConfigWindow()
         c.hoverColor = MyColor(60, 60, 90, 255);        // always fully solid on hover
         c.bgTextureId = c.bgTextureHoverId = int(BlitObj2DIndexType::IMG_BUTTONUP1);
         c.txtColor = MyColor(210, 210, 210, 255);
+        // Configuration actions use the retained GUI button hit-testing but a
+        // vector-console gradient and bright hover state for clearer feedback.
+        c.useGradient = true;
+        c.gradientTopColor = MyColor(44, 92, 142, bgAlpha);
+        c.gradientBottomColor = MyColor(10, 24, 52, bgAlpha);
+        c.bold = true;
         c.label = lbl;  c.lblFontSize = fs;  c.isVisible = vis;
         c.onMouseBtnDown = onClick;
         configWindow->AddControl(c);
@@ -557,7 +637,7 @@ void GUIManager::CreateConfigWindow()
         GUIControl tc;
         tc.type             = GUIControlType::ToggleSlider;
         tc.id               = pfx + "_tog";
-        tc.position         = Vector2(VAL_X(), y);
+        tc.position         = Vector2(CONTROL_X(), y);
         tc.size             = Vector2(52.0f, ROW_H);
         tc.isVisible        = vis;
         tc.bgColor          = MyColor(0, 0, 0, 0);
@@ -581,11 +661,43 @@ void GUIManager::CreateConfigWindow()
         addLabel(pfx + "_val", VAL_X(), y, (WX + WW - 10.0f - CFG_SCROLL_W - 4.0f) - VAL_X(), ROW_H, val,  LBL_FS, vis);
     };
 
+    // GROUP SEPARATOR (Video tab).  A gold group title on its own row; the ANIMATED BAR under it is drawn by onCustomRender (it finds these "t2_sepN_lbl" controls, so the bar scrolls and is
+    // clipped with the tab).  The first group has no gap above it, the others get kSepGap.  `y` is advanced past the title row.
+    int sepCount = 0;
+    auto addSep = [&](float& y, const std::wstring& title, bool first) {
+        if (!first) y += kSepGap;
+        GUIControl c;
+        c.type = GUIControlType::TextArea; c.id = "t2_sep" + std::to_string(sepCount++) + "_lbl";
+        c.position = Vector2(CX, y);  c.size = Vector2((WX + WW - 10.0f - CFG_SCROLL_W - 4.0f) - CX, ROW_H);
+        c.bgColor = MyColor(0, 0, 0, 0);
+        c.hoverColor = MyColor(0, 0, 0, 0);
+        c.bgTextureId = c.bgTextureHoverId = int(BlitObj2DIndexType::NONE);
+        c.txtColor = MyColor(255, 214, 96, 255);
+        c.label = title;  c.lblFontSize = 13.0f;  c.isVisible = false;
+        configWindow->AddControl(c);
+        y += ROW;
+    };
+
     // Helper to update a label control in the window
     auto updLabel = [weakWin](const std::string& id, const std::wstring& txt) {
         if (auto w = weakWin.lock())
             for (auto& c : w->controls)
                 if (c.id == id) { c.label = txt; break; }
+    };
+
+    // Render Angle confirmation state (see CfgAnglePreview).  The confirmed angle starts as the one on screen when the window opens.
+    auto anglePv = std::make_shared<CfgAnglePreview>();
+    anglePv->confirmed = RenderAngle::Get();
+    // Put the last confirmed angle back: applied live, and the slider + its readout follow.
+    auto angleRevert = [weakWin, anglePv, updLabel]() {
+        const int a = anglePv->confirmed.load();
+        anglePv->phase = 0;
+        config.myConfig.renderAngle = a;
+        RenderAngle::Latch(a);
+        updLabel("t2_rangle_val", RenderAngle::Name(a));
+        if (auto w = weakWin.lock())
+            for (auto& c : w->controls)
+                if (c.id == "t2_rangle_sldr") { c.sliderValue = static_cast<float>(a); break; }
     };
 
     // label | readout | [==O==] horizontal slider
@@ -763,12 +875,14 @@ void GUIManager::CreateConfigWindow()
         addTogSlider("t0_airun", y, L"15 Second Restart Countdown:", config.myConfig.aiRestartCountdown, false, 0,
             [](bool on) { config.myConfig.aiRestartCountdown = on; });
         y += ROW;
-        // Video recording master enable (METAL_DESIGN.md §8, 2 Dec 2026):
-        // OFF hides the Game Menu recording entry and makes HOME a no-op;
-        // ON arms the menu / HOME toggle under the 60 fps gate.  Writes
-        // config.myConfig live, persisted by the existing Save path.
-        addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
-            [](bool on) { config.myConfig.enableRecording = on; });
+        // Video recording master enable (from the master CPGE Metal port): OFF hides the Game Menu recording entry and makes HOME a
+        // no-op; ON arms the menu / HOME toggle under the 60 fps gate.  Writes config.myConfig live, persisted by the existing Save path.
+        // Mobile / Apple only (RecordingGate::kMobileRecordingLimits): on Windows / Linux recording is always available, so the row is not shown there.
+        #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
+            addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
+                [](bool on) { config.myConfig.enableRecording = on; });
+            y += ROW;
+        #endif
 
     }
 
@@ -860,18 +974,54 @@ void GUIManager::CreateConfigWindow()
     {
         float y = CY;
 
-        // --- Field of View (applies live; no restart needed) ---
-        addSliderRow("t2_fov", y, L"Field of View:", false, 2,
-            20.0f, 120.0f, (float)config.myConfig.fov,
-            [](float v) { return CfgFmtFloat((long double)std::round(v), 1); },
-            [](float v) {
-                config.myConfig.fov = (long double)std::clamp(std::round(v), 20.0f, 120.0f);
-                config.applyLive();
-            });
-        y += ROW;
+        addSep(y, L"DISPLAY AND RENDERER", true);
+
+        // --- Render Angle (desktop only; see RenderAngle.h) - FIRST row of the Video tab (user request) ---
+        // Turns the whole picture 0 / 90 / 180 / 270 degrees for arcade (vertical monitor) and table cabinets.
+        // At 90 / 270 the games get a portrait screen.  LIVE PREVIEW: every step of the slider is applied at once (each renderer
+        // rebuilds its frame targets at the top of its next frame), so the user sees how the angle fits before keeping it.
+        // Save keeps it (no restart needed); Close puts back the angle that was in use when the window opened.
+        #if CPGE_RENDER_ANGLE_SUPPORTED
+            addSliderRow("t2_rangle", y, L"Render Angle:",
+                false, 2,
+                0.0f, 3.0f, (float)std::clamp(config.myConfig.renderAngle, 0, 3),
+                [](float v) -> std::wstring {
+                    return RenderAngle::Name(std::clamp((int)std::round(v), 0, 3));
+                },
+                [anglePv](float v) {
+                    const int a = std::clamp((int)std::round(v), 0, 3);
+                    if (a == RenderAngle::Get()) return;                    // no change
+                    config.myConfig.renderAngle = a;
+                    RenderAngle::Latch(a);                                  // the renderers pick it up on their next frame
+                    if (a == anglePv->confirmed.load()) { anglePv->phase = 0; return; }     // back on the confirmed angle: nothing to confirm
+                    anglePv->t0Ms  = CfgNowMs();                            // a new angle: 5 s to look, then the 30 s confirm countdown
+                    anglePv->phase = 1;
+                });
+            y += ROW;
+
+            // The confirmation row (hidden while nothing is pending - onCustomRender shows it and runs the countdown).
+            addLabel("t2_rang_cd", CX, y, 330.0f, ROW_H, L"", LBL_FS, false);
+            addButton("t2_rang_keep", CX + 340.0f, y + 2.0f, 100.0f, ROW_H - 4.0f, L"Keep", 13.0f, false,
+                [anglePv]() {
+                    soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
+                    anglePv->confirmed = RenderAngle::Get();                // this angle is now the one to keep
+                    anglePv->phase = 0;
+                });
+            addButton("t2_rang_back", CX + 450.0f, y + 2.0f, 100.0f, ROW_H - 4.0f, L"Revert", 13.0f, false,
+                [angleRevert]() {
+                    soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
+                    angleRevert();
+                });
+            y += ROW;
+        #endif
 
         // --- Renderer (always 4 entries on Windows; hidden on platforms with only 1) ---
-        if (RENDERER_COUNT > 1) {
+        #if defined(PLATFORM_ANDROID)
+            constexpr bool kChooseRenderer = false, kChooseDisplayMode = false;   // one renderer per APK; always full screen
+        #else
+            constexpr bool kChooseRenderer = true, kChooseDisplayMode = true;
+        #endif
+        if (kChooseRenderer && RENDERER_COUNT > 1) {
             int rendSliderStart = std::clamp(config.myConfig.rendererType, 0, RENDERER_COUNT - 1);
             addSliderRow("t2_renderer", y, L"Renderer:",
                 false, 2,
@@ -890,6 +1040,7 @@ void GUIManager::CreateConfigWindow()
         }
 
         // --- Display Mode (0=Windowed / 1=Borderless / 2=Full Screen) ---
+        if (kChooseDisplayMode) {
         addSliderRow("t2_disp", y, L"Screen Display:",
             false, 2,
             0.0f, 2.0f, (float)std::clamp(config.myConfig.displayMode, 0, 2),
@@ -901,6 +1052,7 @@ void GUIManager::CreateConfigWindow()
                 *needsVideoRestart = true;
             });
         y += ROW;
+        }
 
         // --- Resolution (slider left = lowest res, right = highest res) ---
         // uniqueRes is sorted largest-first, so invert: realIdx = (size-1) - sliderPos
@@ -981,7 +1133,9 @@ void GUIManager::CreateConfigWindow()
                     int i  = sz - 1 - std::clamp((int)std::round(v), 0, sz - 1);
                     *rateIdx = i;
                     config.myConfig.refreshRate = (*rateVec)[i];
-                    *needsVideoRestart = true;
+                    #if !defined(PLATFORM_ANDROID)
+                    *needsVideoRestart = true;              // Android applies the rate at once
+                    #endif
                 });
             y += ROW;
         }
@@ -1014,6 +1168,40 @@ void GUIManager::CreateConfigWindow()
                 *needsVideoRestart = true;
             });
         y += ROW;
+
+        addTogSlider("t2_tripbuf", y, L"Triple Buffering:", config.myConfig.buffering != 0, false, 2,
+            [needsVideoRestart](bool on) {
+                config.myConfig.buffering = on ? 1 : 0;
+                *needsVideoRestart = true;
+            });
+        y += ROW;
+
+        addSep(y, L"CAMERA AND FIELD OF VIEW", false);
+
+        // --- Field of View (applies live; no restart needed) ---
+        addSliderRow("t2_fov", y, L"Field of View:", false, 2,
+            20.0f, 120.0f, (float)config.myConfig.fov,
+            [](float v) { return CfgFmtFloat((long double)std::round(v), 1); },
+            [](float v) {
+                config.myConfig.fov = (long double)std::clamp(std::round(v), 20.0f, 120.0f);
+                config.applyLive();
+            });
+        y += ROW;
+
+        // --- Near / Far Plane (apply live; moved from Game Play tab) ---
+        addSliderRow("t2_near", y, L"Near Plane:", false, 2,
+            0.1f, 2.0f, (float)config.myConfig.nearPlane,
+            [](float v) { return CfgFmtFloat((long double)v, 2); },
+            [](float v) { config.myConfig.nearPlane = (long double)std::clamp(v, 0.1f, 2.0f); });
+        y += ROW;
+
+        addSliderRow("t2_far", y, L"Far Plane:", false, 2,
+            500.0f, 2000.0f, (float)config.myConfig.farPlane,
+            [](float v) { return CfgFmtInt((int)std::round(v)); },
+            [](float v) { config.myConfig.farPlane = (long double)std::clamp(std::round(v), 500.0f, 2000.0f); });
+        y += ROW;
+
+        addSep(y, L"ANTI-ALIASING", false);
 
         // --- Anti-Aliasing group: master switch -> MSAA -> MSAA sample count ---
         // MSAA is only available while Anti-Aliasing is on, and the sample count only while MSAA is on.
@@ -1048,12 +1236,23 @@ void GUIManager::CreateConfigWindow()
             });
         y += ROW;
 
+        addSep(y, L"3D MODEL MANAGEMENT", false);
+
         addTogSlider("t2_mip", y, L"Mip Mapping:", config.myConfig.MipMapping, false, 2,
             [needsVideoRestart](bool on) {
                 config.myConfig.MipMapping = on;
                 *needsVideoRestart = true;
             });
         y += ROW;
+
+        addTogSlider("t2_cull", y, L"Back Face Culling:", config.myConfig.BackCulling, false, 2,
+            [needsVideoRestart](bool on) {
+                config.myConfig.BackCulling = on;
+                *needsVideoRestart = true;
+            });
+        y += ROW;
+
+        addSep(y, L"SHADOWING", false);
 
         // --- Shadow options (see Lights.h BuildShadowFrame) ---
         // Shadows / Spot / Point / Distance are read every frame and apply live;
@@ -1096,6 +1295,39 @@ void GUIManager::CreateConfigWindow()
             [](float v) { return CfgFmtInt((int)std::round(v)); },
             [](float v) { config.myConfig.shadowDistance = (long double)std::clamp(std::round(v), 50.0f, 1000.0f); });
         y += ROW;
+
+        addTogSlider("t2_vqshadow", y, L"Vector Shadows:", config.myConfig.vectorShadows, false, 2,
+            [](bool on) { config.myConfig.vectorShadows = on; });
+        y += ROW;
+
+        addSep(y, L"LIGHTING AND EMISSION", false);
+
+        // --- Emission (applies live in every renderer; 1.00 = the model's authored emissive strength) ---
+        addTogSlider("t2_emis", y, L"Emission:", config.myConfig.emissionEnabled, false, 2,
+            [refreshVideoLocks](bool on) {
+                config.myConfig.emissionEnabled = on;
+                refreshVideoLocks();
+            });
+        y += ROW;
+
+        addSliderRow("t2_emisint", y, L"Emission Intensity:", false, 2,
+            0.0f, 3.0f, (float)std::clamp(config.myConfig.emissionIntensity, 0.0L, 3.0L),
+            [](float v) { return CfgFmtFloat((long double)v, 2); },
+            [](float v) { config.myConfig.emissionIntensity = (long double)std::clamp(v, 0.0f, 3.0f); });
+        y += ROW;
+
+        // Vector Lighting: how finely the vector shading is stepped and how much tone it carries (a sky / ground gradient on every face, cool shadows, warm highlights, edge depth), and how many
+        // gradient steps the games' own lit floors, walls and light pools use.  Applies live; see g_vlq in main.cpp.
+        addSliderRow("t2_vlight", y, L"Vector Lighting:", false, 2,
+            0.0f, 3.0f, (float)std::clamp(config.myConfig.vectorLighting, 0, 3),
+            [](float v) -> std::wstring {
+                static const wchar_t* kVectorLightNames[4] = { L"Low", L"Medium", L"High", L"Ultra" };
+                return kVectorLightNames[std::clamp((int)std::round(v), 0, 3)];
+            },
+            [](float v) { config.myConfig.vectorLighting = std::clamp((int)std::round(v), 0, 3); });
+        y += ROW;
+
+        addSep(y, L"SCENE REFLECTIONS", false);
 
         // --- Scene reflection options (see "Scene Reflections" in Lights.h) ---
         // Everything applies live except Quality (cube map size), which needs a video restart.
@@ -1148,6 +1380,8 @@ void GUIManager::CreateConfigWindow()
             [](float v) { config.myConfig.reflectionUpdate = std::clamp((int)std::round(v), 0, 2); });
         y += ROW;
 
+        addSep(y, L"PLANAR REFLECTIONS", false);
+
         // --- Planar reflection options (see "Planar Reflections" in Lights.h) ---
         // Everything applies live except Quality (mirror render target size), which needs a video restart.
         addTogSlider("t2_planar", y, L"Planar Reflections:", config.myConfig.planarEnabled, false, 2,
@@ -1198,6 +1432,8 @@ void GUIManager::CreateConfigWindow()
             [](float v) { config.myConfig.planarUpdate = std::clamp((int)std::round(v), 0, 2); });
         y += ROW;
 
+        addSep(y, L"IMAGE ADJUSTMENT", false);
+
         // --- Display image adjustment (persisted in GameConfig.cfg; 1.00 = neutral) ---
         addSliderRow("t2_bright", y, L"Brightness:", false, 2,
             0.5f, 1.5f, (float)std::clamp(config.myConfig.brightness, 0.5L, 1.5L),
@@ -1211,19 +1447,7 @@ void GUIManager::CreateConfigWindow()
             [](float v) { config.myConfig.contrast = (long double)std::clamp(v, 0.5f, 1.5f); });
         y += ROW;
 
-        // --- Emission (applies live in every renderer; 1.00 = the model's authored emissive strength) ---
-        addTogSlider("t2_emis", y, L"Emission:", config.myConfig.emissionEnabled, false, 2,
-            [refreshVideoLocks](bool on) {
-                config.myConfig.emissionEnabled = on;
-                refreshVideoLocks();
-            });
-        y += ROW;
-
-        addSliderRow("t2_emisint", y, L"Emission Intensity:", false, 2,
-            0.0f, 3.0f, (float)std::clamp(config.myConfig.emissionIntensity, 0.0L, 3.0L),
-            [](float v) { return CfgFmtFloat((long double)v, 2); },
-            [](float v) { config.myConfig.emissionIntensity = (long double)std::clamp(v, 0.0f, 3.0f); });
-        y += ROW;
+        addSep(y, L"VECTOR SYSTEM", false);
 
         // --- Vector system quality (ALL of these apply live - the vector demo reads them every frame - and persist in GameConfig.cfg) ---
         // Auto adapts the detail to hold the target frame rate; Low / Medium / High are fixed levels.  See VecQualityUpdate in main.cpp.
@@ -1237,6 +1461,10 @@ void GUIManager::CreateConfigWindow()
                 config.myConfig.vectorQuality = std::clamp((int)std::round(v), 0, 3);
                 refreshVideoLocks();                                   // refresh the live Video dependencies
             });
+        y += ROW;
+
+        addTogSlider("t2_vqoptimise", y, L"Auto Optimise Each Game:", config.myConfig.vectorAutoOptimizeGames, false, 2,
+            [](bool on) { config.myConfig.vectorAutoOptimizeGames = on; });
         y += ROW;
 
         // Overall frame-rate target; Auto additionally fits detail to this budget.
@@ -1257,10 +1485,6 @@ void GUIManager::CreateConfigWindow()
             [](float v) { config.myConfig.vectorDetailDist = (long double)std::clamp(v, 0.5f, 2.0f); });
         y += ROW;
 
-        addTogSlider("t2_vqshadow", y, L"Vector Shadows:", config.myConfig.vectorShadows, false, 2,
-            [](bool on) { config.myConfig.vectorShadows = on; });
-        y += ROW;
-
         addSliderRow("t2_vqpart", y, L"Explosion Particles:", false, 2,
             0.25f, 1.0f, (float)std::clamp(config.myConfig.vectorParticles, 0.25L, 1.0L),
             [](float v) { return CfgFmtFloat((long double)v, 2); },
@@ -1270,32 +1494,6 @@ void GUIManager::CreateConfigWindow()
         addTogSlider("t2_vqfx", y, L"Vector Effects:", config.myConfig.vectorEffects, false, 2,
             [](bool on) { config.myConfig.vectorEffects = on; });
         y += ROW;
-
-        addTogSlider("t2_cull", y, L"Back Face Culling:", config.myConfig.BackCulling, false, 2,
-            [needsVideoRestart](bool on) {
-                config.myConfig.BackCulling = on;
-                *needsVideoRestart = true;
-            });
-        y += ROW;
-
-        addTogSlider("t2_tripbuf", y, L"Triple Buffering:", config.myConfig.buffering != 0, false, 2,
-            [needsVideoRestart](bool on) {
-                config.myConfig.buffering = on ? 1 : 0;
-                *needsVideoRestart = true;
-            });
-        y += ROW;
-
-        // --- Near / Far Plane (apply live; moved from Game Play tab) ---
-        addSliderRow("t2_near", y, L"Near Plane:", false, 2,
-            0.1f, 2.0f, (float)config.myConfig.nearPlane,
-            [](float v) { return CfgFmtFloat((long double)v, 2); },
-            [](float v) { config.myConfig.nearPlane = (long double)std::clamp(v, 0.1f, 2.0f); });
-        y += ROW;
-
-        addSliderRow("t2_far", y, L"Far Plane:", false, 2,
-            500.0f, 2000.0f, (float)config.myConfig.farPlane,
-            [](float v) { return CfgFmtInt((int)std::round(v)); },
-            [](float v) { config.myConfig.farPlane = (long double)std::clamp(std::round(v), 500.0f, 2000.0f); });
 
         // --- Parent / child availability: a child row is greyed out and inert while its parent option is off ---
         *videoLocks = [setRowEnabled]() {
@@ -1323,6 +1521,7 @@ void GUIManager::CreateConfigWindow()
 
             // Target FPS controls frame pacing for every quality level; Auto also adapts detail.
             setRowEnabled("t2_vqfps", true);
+            setRowEnabled("t2_vqoptimise", c.vectorQuality == 0);
         };
         (*videoLocks)();
     }
@@ -1396,6 +1595,9 @@ void GUIManager::CreateConfigWindow()
         [this, WIN_NAME, revertCfg]() {
             soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
             config.myConfig = *revertCfg;
+            #if CPGE_RENDER_ANGLE_SUPPORTED
+                RenderAngle::Latch(revertCfg->renderAngle);                 // Close cancels a previewed Render Angle: back to the angle in use at open
+            #endif
             config.applyLive();
             auto* self = this;
             const auto win = WIN_NAME;
@@ -1664,10 +1866,30 @@ void GUIManager::CreateConfigWindow()
                 });
         }, 102);
 
+    // RESET ANGLE - only while the picture is rotated (Render Angle 90 / 180 / 270 in use or just chosen): puts the angle back to
+    // 0 (normal), saves and restarts, so the original display can always be restored in one click.  The same reset is on the keyboard
+    // as Ctrl+Shift+Alt+0 (main.cpp) for when the pointer cannot reach this button.
+#if CPGE_RENDER_ANGLE_SUPPORTED
+    if (RenderAngle::Active() || config.myConfig.renderAngle != 0)
+    {
+        addButton("btn_angle0", WX + 500.0f, BTM_Y, 110.0f, 34.0f, L"Reset Angle", 13.0f, true,
+            [this, WIN_NAME]() {
+                soundManager.PlayImmediateSFX(SFX_ID::SFX_BEEP);
+                auto* self = this;
+                const auto win = WIN_NAME;
+                self->ApplyWindowFadeCallback(GUIWindowFadeType::FadeOut, 0.35f, win,
+                    [self, win]() {
+                        self->RemoveWindow(win);
+                        RenderAngleResetAndRestart();
+                    });
+            }, 102);
+    }
+#endif
+
 #if defined(__USE_OPENGL__) || defined(__USE_VULKAN__)
     for (auto& c : configWindow->controls) {
         if (c.type == GUIControlType::Button &&
-            (c.id == "btn_close" || c.id == "btn_save" || c.id == "btn_restart"))
+            (c.id == "btn_close" || c.id == "btn_save" || c.id == "btn_restart" || c.id == "btn_angle0"))
             c.bold = true;
     }
 #endif
@@ -1690,6 +1912,16 @@ void GUIManager::CreateConfigWindow()
             c.clipContent = true;
     }
     configWindow->m_hasClip  = true;
+    // MEASURED SCROLL RANGE: every tab's content height = the bottom of its lowest control (ids "tN_...") below the content top, plus a
+    // little padding.  Controls are still at their unscrolled positions here.  Taking the max with the estimate keeps any deliberate extra space.
+    for (const auto& c : configWindow->controls)
+        if (c.id.size() >= 3 && c.id[0] == 't' && c.id[2] == '_')
+        {
+            const int t = c.id[1] - '0';
+            if (t >= 0 && t < 5)
+                (*tabContentH)[t] = std::max((*tabContentH)[t], c.position.y + c.size.y - CONT_Y + 16.0f);
+        }
+
     configWindow->m_clipPos  = Vector2(WX, CONT_Y + 4.0f);
     configWindow->m_clipSize = Vector2(WW, CONT_H - 9.0f);
 
@@ -1719,10 +1951,45 @@ void GUIManager::CreateConfigWindow()
 
         // onCustomRender: all positions derived from weakWin at render time so that
         // window dragging keeps titlebar, circle button, and scrollbar in sync.
+        // The game screen size the window was last centred on.  A live Render Angle change turns the screen (portrait <-> landscape), so the
+        // window is re-centred on the new screen the first frame the renderer reports it - otherwise it could hang off the edge.
+        auto cfgLastScreen = std::make_shared<std::pair<int, int>>(0, 0);
         configWindow->onCustomRender = [weakWin, actTab, tabScrollY, tabContentH,
-                                         CFG_SCROLL_W, SCROLL_H, lastScrollClick](Renderer* r) {
+                                         CFG_SCROLL_W, SCROLL_H, lastScrollClick, cfgLastScreen, anglePv, angleRevert](Renderer* r) {
             auto w = weakWin.lock();
             if (!w) return;
+            // ---- Render Angle confirmation: 5 s look, then a 30 s "keep?" countdown that reverts on its own (see CfgAnglePreview) ----
+            {
+                int ph = anglePv->phase.load();
+                long long el = CfgNowMs() - anglePv->t0Ms.load();
+                if (ph == 1 && el >= kCfgAngleLookMs) { anglePv->t0Ms = CfgNowMs(); anglePv->phase = 2; ph = 2; el = 0; }
+                if (ph == 2 && el >= kCfgAngleConfirmMs) { angleRevert(); ph = 0; }
+                std::wstring txt;
+                if (ph == 1) txt = L"New angle - have a look ... " + std::to_wstring((kCfgAngleLookMs - el + 999) / 1000) + L" s";
+                else if (ph == 2) txt = L"Keep this angle?  Reverting in " + std::to_wstring((kCfgAngleConfirmMs - el + 999) / 1000) + L" s";
+                const float contTop = w->position.y + TITLEBAR_HEIGHT + 26.0f;
+                for (auto& c : w->controls)
+                {
+                    const bool isCd = (c.id == "t2_rang_cd"), isBtn = (c.id == "t2_rang_keep" || c.id == "t2_rang_back");
+                    if (!isCd && !isBtn) continue;
+                    const bool inView = (c.position.y + c.size.y > contTop) && (c.position.y < contTop + 370.0f);     // inside the scrolled content area
+                    c.isVisible = (*actTab == 2) && inView && (isCd ? ph != 0 : ph == 2);
+                    if (isCd) c.label = txt;
+                }
+            }
+            if (r && r->iOrigWidth > 0 && r->iOrigHeight > 0 && (r->iOrigWidth != cfgLastScreen->first || r->iOrigHeight != cfgLastScreen->second))
+            {
+                if (cfgLastScreen->first > 0)                                // not the first frame: the screen really changed shape
+                {
+                    const Vector2 target((std::max)(0.0f, (static_cast<float>(r->iOrigWidth)  - w->size.x) * 0.5f),
+                                         (std::max)(0.0f, (static_cast<float>(r->iOrigHeight) - w->size.y) * 0.5f));
+                    const Vector2 delta = target - w->position;
+                    w->position = target;
+                    for (auto& c : w->controls) c.position += delta;        // the controls hold screen positions (see MoveWindow)
+                    w->m_clipPos += delta;                                   // and so does the content clip rectangle
+                }
+                *cfgLastScreen = { r->iOrigWidth, r->iOrigHeight };
+            }
 
             // const, not constexpr: `const float` is not usable in a constant
             // expression on GCC (MSVC accepts it as an extension).
@@ -1732,6 +1999,7 @@ void GUIManager::CreateConfigWindow()
             const float wy  = w->position.y;
             const float ww  = w->size.x;
             const float wh  = w->size.y;
+            const float anim = static_cast<float>(GetTickCount64()) * 0.001f;
 
             // Fade-alpha scaler — applied to every alpha value so the chrome
             // (titlebar, close button, scrollbar) tracks the window fade.
@@ -1739,6 +2007,106 @@ void GUIManager::CreateConfigWindow()
             auto sc = [fa](uint8_t a) -> uint8_t {
                 return (uint8_t)((float)a * fa);
             };
+
+            // Vector-style animated telemetry field.  It is intentionally a
+            // bounded set of thin 2D strokes (no allocations) so the chrome
+            // remains inexpensive even while the Video tab is scrolling.
+            const float sweep = std::fmod(anim * 52.0f, ww + 180.0f) - 90.0f;
+            for (int row = 0; row < 9; ++row) {
+                const float yy = wy + kTH + 31.0f + row * 43.0f;
+                const float phase = std::sin(anim * 1.7f + row * 0.9f) * 0.5f + 0.5f;
+                r->DrawLine(wx + 5.0f, yy, wx + ww - 18.0f, yy,
+                    MyColor(34, 88, 135, sc(static_cast<uint8_t>(18.0f + phase * 18.0f))), 1.0f, true);
+            }
+            r->DrawLine(wx + sweep, wy + kTH + 2.0f, wx + sweep + 78.0f, wy + wh - 10.0f,
+                MyColor(70, 190, 255, sc(42)), 1.0f, true);
+
+            // GROUP SEPARATORS of the Video tab: a dim rule under every group title with a bright pulse travelling along it (a sharp leading edge and a long fading tail; each group is a little
+            // out of step with the next) and a pulsing gold diamond at the right end.  Found through the "t2_sepN_lbl" title controls, so the bars follow the scrolling and are skipped while
+            // scrolled out of the content area.  About 16 short lines per group: bounded, no allocation.
+            if (*actTab == 2) {
+                const float contTop = wy + kTH + 26.0f, contBot = contTop + kVisH, xr = wx + ww - CFG_SCROLL_W - 14.0f;
+                int sepIdx = 0;
+                for (const auto& c : w->controls) {
+                    if (c.id.compare(0, 6, "t2_sep") != 0) continue;
+                    const int n = sepIdx++;
+                    const float by = c.position.y + c.size.y - 3.0f, x0 = c.position.x, span = xr - x0;
+                    if (by < contTop + 2.0f || by > contBot - 2.0f || span < 20.0f) continue;
+                    r->DrawLine(x0, by, xr, by, MyColor(40, 110, 170, sc(110)), 1.0f, true);                       // the rule
+                    const float head = std::fmod(anim * 0.40f + static_cast<float>(n) * 0.173f, 1.25f) - 0.125f;      // the pulse's position across the bar (0..1, overshooting both ends)
+                    constexpr int kSeg = 16;
+                    for (int s = 0; s < kSeg; ++s) {
+                        const float u = (static_cast<float>(s) + 0.5f) / static_cast<float>(kSeg), d = head - u;
+                        const float a = (d >= 0.0f) ? std::exp(-d * 6.0f) : std::exp(d * 30.0f);                  // fading tail behind the head, a sharp edge in front of it
+                        if (a < 0.05f) continue;
+                        const float xa = x0 + span * (static_cast<float>(s) / static_cast<float>(kSeg)), xb = x0 + span * (static_cast<float>(s + 1) / static_cast<float>(kSeg));
+                        r->DrawLine(xa, by, xb, by,
+                            MyColor(static_cast<uint8_t>(70.0f + 185.0f * a * a), static_cast<uint8_t>(190.0f + 65.0f * a), 255, sc(static_cast<uint8_t>(255.0f * a))), 2.5f, true);
+                    }
+                    const float pul = 0.5f + 0.5f * std::sin(anim * 3.0f + static_cast<float>(n));
+                    const MyColor cap(255, 220, 90, sc(static_cast<uint8_t>(120.0f + 120.0f * pul)));
+                    constexpr float cs = 3.5f;
+                    r->DrawLine(xr - cs, by, xr, by - cs, cap, 1.5f, true); r->DrawLine(xr, by - cs, xr + cs, by, cap, 1.5f, true);
+                    r->DrawLine(xr + cs, by, xr, by + cs, cap, 1.5f, true); r->DrawLine(xr, by + cs, xr - cs, by, cap, 1.5f, true);
+                }
+            }
+
+            // Vector windows own their entire chrome.  Keep the legacy
+            // rectangle implementation below for non-vector callers, but do
+            // not draw it for Configuration: this path is the complete
+            // vector frame, tabs, close glyph and scrollbar.
+            if (w->IsVectorWindow()) {
+                const float pulse = 0.5f + 0.5f * std::sin(anim * 2.4f);
+                const MyColor neon(60, 205, 255, sc(static_cast<uint8_t>(110.0f + pulse * 120.0f)));
+                r->DrawLine(wx, wy, wx + ww, wy, neon, 3.0f, true);
+                r->DrawLine(wx, wy + wh, wx + ww, wy + wh, neon, 3.0f, true);
+                r->DrawLine(wx, wy, wx, wy + wh, neon, 3.0f, true);
+                r->DrawLine(wx + ww, wy, wx + ww, wy + wh, neon, 3.0f, true);
+                r->DrawLine(wx + 2.0f, wy + kTH, wx + ww - 2.0f, wy + kTH,
+                    MyColor(90, 155, 220, sc(180)), 1.0f, true);
+                // Travelling perimeter energy: each segment fades with a
+                // phase offset, making the frame feel alive without flashing.
+                constexpr int kBorderSegs = 12;
+                for (int seg = 0; seg < kBorderSegs; ++seg) {
+                    const float phase = anim * 1.8f + static_cast<float>(seg) * 0.72f;
+                    const float glow = 0.5f + 0.5f * std::sin(phase);
+                    const uint8_t a = sc(static_cast<uint8_t>(55.0f + glow * 170.0f));
+                    const MyColor edgeCol(70, static_cast<uint8_t>(155.0f + glow * 80.0f), 255, a);
+                    const float u0 = static_cast<float>(seg) / kBorderSegs;
+                    const float u1 = static_cast<float>(seg + 1) / kBorderSegs;
+                    r->DrawLine(wx + ww * u0, wy, wx + ww * u1, wy, edgeCol, 2.5f, true);
+                    r->DrawLine(wx + ww * u0, wy + wh, wx + ww * u1, wy + wh, edgeCol, 2.5f, true);
+                    r->DrawLine(wx, wy + wh * u0, wx, wy + wh * u1, edgeCol, 2.5f, true);
+                    r->DrawLine(wx + ww, wy + wh * u0, wx + ww, wy + wh * u1, edgeCol, 2.5f, true);
+                }
+                // The title is centred in the full titlebar; the close glyph
+                // occupies the edge but does not bias the heading left.
+                MyVectorText::DrawBanner(*r, L"SYSTEM CONFIGURATION", wx + ww * 0.5f,
+                    wy + kTH * 0.52f, 11.0f, MyColor(226, 245, 255, sc(230)), anim, 100.0f);
+
+                const float closeX = wx + ww - 25.0f, closeY = wy + 5.0f;
+                r->DrawRectangle(Vector2(closeX, closeY), Vector2(20.0f, 18.0f),
+                    MyColor(75, 18, 42, sc(220)), true);
+                r->DrawLine(closeX + 5.0f, closeY + 4.0f, closeX + 15.0f, closeY + 14.0f, neon, 1.5f, true);
+                r->DrawLine(closeX + 15.0f, closeY + 4.0f, closeX + 5.0f, closeY + 14.0f, neon, 1.5f, true);
+
+                const float tabW = ww / 5.0f;
+                const float tabX = wx + static_cast<float>(*actTab) * tabW;
+                r->DrawLine(tabX + 4.0f, wy + kTH + 25.0f, tabX + tabW - 4.0f,
+                    wy + kTH + 25.0f, MyColor(255, 220, 80, sc(230)), 2.0f, true);
+
+                const float contY = wy + kTH + 26.0f, scrollX = wx + ww - CFG_SCROLL_W - 7.0f;
+                const float scrollY = contY + 5.0f, scrollH = SCROLL_H;
+                const float contentH = (*tabContentH)[*actTab], maxS = std::max(0.0f, contentH - 370.0f);
+                const float thumbH = maxS > 0.0f ? std::max(24.0f, scrollH * (370.0f / contentH)) : scrollH - 4.0f;
+                const float thumbY = maxS > 0.0f ? scrollY + 1.0f + (scrollH - 2.0f - thumbH) * ((*tabScrollY)[*actTab] / maxS) : scrollY + 2.0f;
+                r->DrawRectangle(Vector2(scrollX, scrollY), Vector2(CFG_SCROLL_W, scrollH), MyColor(7, 18, 34, sc(220)), true);
+                r->DrawRectangle(Vector2(scrollX + 2.0f, thumbY), Vector2(CFG_SCROLL_W - 4.0f, thumbH),
+                    MyColor(36, 120, 190, sc(maxS > 0.0f ? 230 : 120)), true);
+                r->DrawLine(scrollX + 2.0f, thumbY, scrollX + CFG_SCROLL_W - 2.0f, thumbY,
+                    MyColor(142, 235, 255, sc(210)), 1.0f, true);
+                return;
+            }
 
             // ── SMOOTH GRADIENT TITLEBAR (per-pixel linear interpolation, 1px bands) ──
             {
@@ -1789,6 +2157,14 @@ void GUIManager::CreateConfigWindow()
             r->DrawRectangle(Vector2(wx + ww - 1.0f, wy), Vector2(1.0f, kTH),
                 MyColor(4, 5, 14, sc(220)), true);
 
+            // Animated 45-degree corner ticks make the window read as vector
+            // instrumentation rather than a conventional rectangular dialog.
+            const float pulse = 0.5f + 0.5f * std::sin(anim * 2.4f);
+            const MyColor tick(65, 210, 255, sc(static_cast<uint8_t>(90.0f + pulse * 120.0f)));
+            const float tickL = 18.0f;
+            r->DrawLine(wx + 2.0f, wy + 2.0f, wx + 2.0f + tickL, wy + 2.0f + tickL, tick, 1.5f, true);
+            r->DrawLine(wx + ww - 2.0f, wy + 2.0f, wx + ww - 2.0f - tickL, wy + 2.0f + tickL, tick, 1.5f, true);
+
             // Title text — left-aligned, vertically centred, 16pt pseudo-bold
             {
                 constexpr float kTitleFS = 16.0f;
@@ -1797,6 +2173,10 @@ void GUIManager::CreateConfigWindow()
                     Vector2(wx + 9.0f, tbTextY-3), MyColor(22, 22, 22, sc(160)), kTitleFS);
                 r->DrawMyText(L"System Configuration",
                     Vector2(wx + 8.0f, tbTextY-4), MyColor(255, 228, 90, sc(255)), kTitleFS);
+                // A small animated vector-stroke signature sits in the glass
+                // header; the regular title remains as a backend-safe label.
+                MyVectorText::DrawBanner(*r, L"CONFIG", wx + ww * 0.52f, wy + kTH * 0.52f,
+                    9.0f, MyColor(110, 220, 255, sc(150)), anim, 100.0f);
             }
 
             // ── RECTANGULAR CLOSE BUTTON ──────────────────────────────────
@@ -1836,8 +2216,17 @@ void GUIManager::CreateConfigWindow()
             const float scrollX = wx + ww - CFG_SCROLL_W - 7.0f;
             const float scrollY = contY + 5.0f;
 
+            // Selected tab receives a moving vector highlight after the
+            // retained controls have rendered, keeping the effect in sync
+            // with the active settings page without changing hit testing.
+            const float tabW = ww / 5.0f;
+            const float tabX = wx + static_cast<float>(*actTab) * tabW;
+            const float tabGlow = 0.55f + 0.45f * std::sin(anim * 3.0f);
+            r->DrawLine(tabX + 4.0f, wy + kTH + 25.0f, tabX + tabW - 4.0f, wy + kTH + 25.0f,
+                MyColor(255, 220, 80, sc(static_cast<uint8_t>(110.0f + tabGlow * 120.0f))), 2.0f, true);
+
             int   t         = *actTab;
-            float contentH  = tabContentH[t];
+            float contentH  = (*tabContentH)[t];
             float scrollOff = (*tabScrollY)[t];
             float maxS      = std::max(0.0f, contentH - kVisH);
             const bool hasScroll = (maxS > 0.0f);
@@ -1966,7 +2355,7 @@ void GUIManager::CreateConfigWindow()
             );
 
             int   t    = *actTab;
-            float maxS = std::max(0.0f, tabContentH[t] - kVisH);
+            float maxS = std::max(0.0f, (*tabContentH)[t] - kVisH);
             if (maxS <= 0.0f) return;
             float rel    = (my - scrollY) / SCROLL_H;
             float target = std::clamp(rel * maxS, 0.0f, maxS);

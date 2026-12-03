@@ -469,6 +469,12 @@ public:
     void StopPlayerTimer(int playerID);                                 // Stop player event timer
     void UpdatePlayerTimer(int playerID);                               // Update player timer calculations
 
+    // Live progress of the player a game is driving; call as often as once per frame (no allocation after the first
+    // call, no logging).  Activates the slot if needed and keeps score, best score, lives, level and state current.
+    // One call per player ID, so split-screen or network players use the same path.
+    void UpdatePlayerProgress(int playerID, uint64_t score, uint64_t bestScore, int lives, int level, PlayerState state);
+    void SuspendPlayer(int playerID);                                   // the player is not the one being played (attract mode, replay): record kept
+
     // Collision Detection System
     bool InitializeCollisionBitmap(int playerID, int width, int height);    // Initialize player collision bitmap
     void ClearCollisionBitmap(int playerID);                                // Clear collision bitmap data

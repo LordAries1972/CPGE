@@ -22,12 +22,14 @@
 #include "Debug.h"
 #include "ThreadManager.h"
 #include "Vectors.h"
+#include "FastTrig.h"                     // inline table sine / cosine behind FAST_SIN / FAST_COS
 
 #if defined(__USE_DIRECTX_11__) || defined(__USE_DIRECTX_12__)
     #include <DirectXMath.h>
     using namespace DirectX;
 #endif
 
+#include <cmath>
 #include <vector>
 #include <array>
 #include <unordered_map>
@@ -38,7 +40,6 @@
 // Constants and Configuration
 //==============================================================================
 const int TRIG_TABLE_SIZE = 65536;                                             // 2^16 for high precision trigonometric lookups
-const int SQRT_TABLE_SIZE = 32768;                                             // Square root lookup table size
 
 const int COLOR_CONVERSION_TABLE_SIZE = 256;                                   // Color component lookup table size (0-255)
 const int INTERPOLATION_TABLE_SIZE = 1024;                                     // Interpolation coefficient table size
@@ -47,7 +48,6 @@ const int YUV_LOOKUP_SIZE = 256;                                               /
 
 // Precision factors for lookup table indexing
 const float TRIG_PRECISION_FACTOR = static_cast<float>(TRIG_TABLE_SIZE) / (2.0f * XM_PI);
-const float SQRT_PRECISION_FACTOR = static_cast<float>(SQRT_TABLE_SIZE) / 1000.0f;
 const float INTERP_PRECISION_FACTOR = static_cast<float>(INTERPOLATION_TABLE_SIZE);
 
 // Inverse trigonometric lookup table sizes and precision factors
@@ -238,8 +238,9 @@ public:
     // Get both sine and cosine values simultaneously for efficiency
     void FastSinCos(float angle, float& outSin, float& outCos) const;
 
-    // Fast square root lookup for values 0-1000 with interpolation
-    float FastSqrt(float value) const;
+    // Square root.  Inline and exact: on every supported CPU std::sqrt is a single instruction, quicker than a table lookup.  Negative values (and NaN) give 0.
+    // (The former 0..1000 table had no interpolation, so every input below about 0.03 returned 0, which broke short-distance physics and normalising.)
+    float FastSqrt(float value) const { return value > 0.0f ? std::sqrt(value) : 0.0f; }
 
     //==========================================================================
     // Inverse Trigonometric Lookup Methods
@@ -533,7 +534,6 @@ private:
 
     // Trigonometric lookup tables
     std::vector<TrigonometricData> m_trigonometricTable;
-    std::vector<float> m_sqrtTable;
 
     // Inverse trigonometric lookup tables
     std::vector<InverseTrigonometricData> m_inverseTrigonometricTable;
@@ -590,8 +590,8 @@ private:
 // Global Access Macros for Convenience
 //==============================================================================
 #define FAST_MATH MathPrecalculation::GetInstance()
-#define FAST_SIN(angle) FAST_MATH.FastSin(angle)
-#define FAST_COS(angle) FAST_MATH.FastCos(angle)
+#define FAST_SIN(angle) FastTrig::SinF(angle)
+#define FAST_COS(angle) FastTrig::CosF(angle)
 #define FAST_TAN(angle) FAST_MATH.FastTan(angle)
 #define FAST_SQRT(value) FAST_MATH.FastSqrt(value)
 #define FAST_LERP(start, end, t) FAST_MATH.FastLerp(start, end, t)

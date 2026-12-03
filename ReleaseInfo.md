@@ -55,7 +55,7 @@ lets make this Engine great!
 #### 2026
 
 - [December 2026](#december-2026---metal-render-platform-macos--ios)
-  - [02](#december-02-2026)
+  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026)
 - [November 2026](#november-2026---vector-system-merged-into-the-base-engine)
   - [11](#november-11-2026) · [23](#november-23-2026) · [24](#november-24-2026)
 - [October 2026](#october-2026---shadows-reflections--engine-merge)
@@ -4410,6 +4410,44 @@ Excluded / preserved by design, same as July 07: TSOO's identity constants (`MY_
 
 
 ### December 2026 - Metal render platform (macOS + iOS)
+
+#### December 04, 2026
+
+Second engine-level (non-game) merge from the Vector Demo system (the vector games project, CPGE2026-Vectors). The engine files were compared line by line; every line only master had was an older form of code the Vectors copy had since replaced, so those files were copied whole, and the files that mix engine and game code were merged by hand. **Uncompiled on every platform**, so expect a first-compile pass. Games, the Vectors `main.cpp`, `KBHandlersCode.cpp`, `BuildInfo.h`, `resource.h`, `MySteam`, `MyUtils` and `PortableMediaPlayer` stay in the games project.
+
+- **System Configuration window:** `GUIConfigWindow.cpp` is now the Vector Demo system's window, drawn through GUIManager as a `GUIWindowType::Vector` window (the animated vector frame, gradient buttons, gold-thumb scrollbar and group separators). It replaces any older hand-drawn copy. Game-only rows (Jumpman threats, Street Thug start level, Auto Fire, Demo Play Length, Auto FOV) and the Interleave rows, which only the games' frame loop reads, are left out. New in the window:
+  - **Measured scroll range:** each tab's scroll height is raised to the real bottom of its lowest `tN_` control, so a new row can always be scrolled into view.
+  - **Enable Recording row:** shown on Android / macOS / iOS only. Windows and Linux always allow recording.
+  - **Render Angle row** (first row of the Video tab) with a live preview, a 5 s look followed by a 30 s Keep / Revert countdown that reverts on its own, and a **Reset Angle** button (shown while an angle is in use) that resets to 0, saves and restarts.
+- **Render Angle (new `RenderAngle.h`):** rotates the whole picture by 0 / 90 / 180 / 270 degrees for arcade (vertical monitor) and table cabinets. The scene is drawn to a canvas and turned in a final rotate pass in all five renderers (`DX11Renderer`, `DX12Renderer` + `DX12RenderFrame`, `DXRenderFrame`, `OpenGLRenderer` + `OpenGLRenderFrame` + `windows-opengl-render.cpp`, `VULKAN_Renderer` + `VULKAN_RenderFrame`, `METALRenderer` + `METAL_RenderFrame`); `Renderer.h` includes it. New `MyConfig::renderAngle` (0-3, clamped on load, not checksummed). Desktop builds only (`CPGE_RENDER_ANGLE_SUPPORTED`).
+  - `main.cpp`: `RenderAnglePointerToCanvas` maps the GUI pointer from window pixels to canvas pixels on Windows (WM_MOUSEMOVE), Linux (X11 motion), Android and Apple. It does nothing at 0 degrees.
+  - `main.cpp`: new `AppleApp_SetPointerSpace` bridge (called by `AppleApp.mm` with the view's pixel size).
+  - `main.cpp`: emergency key **Ctrl+Shift+Alt+0** resets the angle to 0, saves and restarts (`RenderAngleResetAndRestart`, `GUIConfigWindow.cpp`).
+- **OpenGL batched 2D:** all OpenGL 2D drawing goes through one batched stream (`Batch2DQuad / Tri / Fan / Outline / ThickSegment`, `DrawFilledPolygonBatch`). Any raw GL or texture delete must call `renderer->Flush2D()` first; `FXManager.cpp` now does this before its raw-GL fade.
+- **GPU 2D / anti-aliasing:** `VectorAA.h` gains `VectorAAOffScope` (exact-pixel fills with no feather or MSAA seam stroke), honoured by `Gpu2DShapes.inl`, `Vulkan2DQueue.inl` and `linux-android-vulkan-2d.cpp`.
+- **Recording gate:** `RecordingGate.h` adds `kMobileRecordingLimits`. The 60 fps gate and the Enable Recording switch apply on Android / Apple only. On Windows and Linux, HOME and the menu entry always work (`GUIWindows.cpp`).
+- **Vector shapes:** `VectorShapes.cpp` adds a 1280-face rock level (subdiv 3) with more craters, small pits, fracture grooves and boulders.
+- **`GamingAI.h/.cpp`:** kept identical to the games project (boss firing order `ChooseBossPattern`, Squadron Fighter / Time Agent / High Rise Agent pace and pilot policies, `kAiLastArcadeScene` 48). `Vectors.h` is kept identical too.
+- **Build lists:** `RenderAngle.h` added to `CrossPlatformGameEngine.vcxproj` and `.filters` (header only, so CMake needs no change).
+
+**Documentation updated in the same task:** new `Docs/RenderAngle-Example-Usage.md`; `Docs/GUIManager-Example-Usage.md` (System Configuration window); `Docs/OpenGLRenderer`, `VulkanRenderer`, `MetalRenderer`, `Gpu2D`, `ScreenRecorder` and `GamingAI` docs copied from the games project.
+
+#### December 03, 2026
+
+Engine-level (non-game) updates merged from the vector games project (CPGE2026-Vectors, 3-way against the shared commit `e3dfcba`). **Uncompiled on every platform** — expect a first-compile pass. Games, `main.cpp`, `KBHandlersCode.cpp`, `BuildInfo.h` / `Version.id`, `resource.h` and the icon stay in the games project.
+
+- **Vector system:** `VectorRender.h/.cpp` — radix painter's sort in `MyVectorRender::Flush` (LSD 11/11/10-bit passes over a packed depth+index key, static buffers; 3-5x faster than `std::sort` on frames of 512+ faces, stable), display brightness / contrast LUT, `vectorLighting` levels, per-game Auto optimisation, new universal helpers `MyVR::DrawThickSegment` and `MyVR::DrawCloud2D`; this engine's symbol glyphs (`GetSymbolGlyph`, 12-stroke `Glyph`, lower case as capitals) kept. `VectorShapes.h/.cpp` — every new vector model (plus `DominionMeshes.inl`, included by `VectorShapes.cpp`) and the in-place `BevelMesh(Mesh&, float)` beside this engine's `BevelMesh(const Mesh&, ...)`, `FindStrobePoints` and `BuildProceduralShip`. `Vectors.h/.cpp` — high-score tables with demo bests, time tables and replay ids (`kMaxGames` 46). New `FastTrig.h` (table sine / cosine), `VectorCompat.h` + `VectorPlatform.h` (Win32-name shims and pointer state for non-Windows vector code).
+- **Maths and physics:** `MathPrecalculation.h/.cpp` (`FastSqrt` exact inline, `FAST_SIN` / `FAST_COS` on `FastTrig`, the lookup counter compiled only where it is wanted) and `Physics.h/.cpp` moved onto the precalculated tables; `MyRandomizer.h` additions.
+- **Universal GPU 2D fast path:** `DX11Gpu2D.inl`, `DX12Gpu2D.inl`, `Gpu2DShapes.inl` (included by the DirectX renderers), `Vulkan2DQueue.inl` + `Vulkan2DShaders.h` + `linux-android-vulkan-2d.cpp` (one shared Vulkan 2D queue for Windows, Linux and Android — replaces the Linux-only blit queue and the Android stubs), new `Renderer` virtuals with defaults (`BeginGpu2D`, `EndGpu2D`, `Get2DStats`, `SetOverlayViewport`, `QueryWindowExtent`, per-stage frame timings). See `Docs/Gpu2D-Example-Usage.md`.
+- **Renderers and platform layers:** DX11 / DX12 / OpenGL / Vulkan / Metal renderer and frame files, `windows-*` / `linux-*` / `android-*` render files, `AndroidApp` (asset install, display modes), `AppleApp` (writable working directory, `InstallAssets`), `WinSystem.h`, `SystemInfo.h` (`/about` system information), `ConsoleWindow`, `GUIManager` (vector HUD / panel kit), `GUIWindows`, `FXManager`, `Lights`, `SoundManager` (sample banks), `WinMediaPlayer` (`requestTrack` with fades), `ScreenRecorder` (asynchronous capture readback), `Joystick`, `KeyboardHandler.h`, `GamePlayer`, `ITPlayer`, `MPTMPlayer`, `TTSManager`, `AdaptiveQuality.h`.
+- **Recording gate:** gates the manual `screenRecorder` only; a game's automatic high-score capture (`gameplayRecorder`) is never stopped by it, by HOME or by the menu.
+- **Configuration:** first-run renderer validation, Android starts with the debug display on, the config checksum is computed in `double` (it never matched on reload on arm64 / x86 Linux, where `long double` is wider), new `vectorLighting` and `vectorAutoOptimizeGames` (read by `VectorRender`). The games' own options (Auto FOV, Auto Fire, Demo Play Length, minimap, building-map quality, Jumpman / Street Thug settings) are not part of the base engine; `GUIConfigWindow.cpp` follows (Game Play tab 6 rows, Video tab 44 option rows).
+- **New `SingleInstance.h/.cpp`:** one running CPGE per machine (`CpgeSingleInstance::Acquire / Release / ShowAlreadyRunning`); `GUIConfigWindow` releases it before a renderer restart. Not yet called from this engine's `main.cpp`.
+- **`GamingAI.h/.cpp` (second pass, same day):** the games project's AI is now the engine's - the SIALS strategic layer (planner, behaviour trees, LOD / budget / worker, validator), the demo stall watchdog (`ObserveDemoStall`, `AIDemoUnstick` incl. Reposition), Demo Play Length (`DemoTimeLimit(minutes)`), board-search deadlines, every game policy (board games, racing / vehicle `PlanVehicle`, RTS `PlanRtsStrategy`, space dogfight / landing / missions, factions) and the session-history format. This engine's `SteadyAim` / `StepWarp` (+ `AISteadyAim`, `AISteadyAimFacts`, `AIWarpMemory`, `AIWarpFacts`) were folded into the games project first, so both carry one identical GamingAI. See `Docs/GamingAI-Example-Usage.md`, `Docs/GamingAI-History-Example-Usage.md` and the new `Docs/MasterAI-SIALS.md`.
+- **`Includes.h`:** `PLAYER_2` is now defined (it was commented out) and the commented `DEFINE_SIALS_SELFTEST` switch runs the strategic-AI self test at start-up when enabled (leave it off for release builds).
+- **Build lists:** root `CMakeLists.txt` now builds `windows-opengl-render.cpp` / `windows-vulkan-render.cpp` (they were missing) and `SingleInstance.cpp`; `Linux/CMakeLists.txt` adds `SingleInstance.cpp`, `linux-android-vulkan-2d.cpp` and `${CMAKE_DL_LIBS}` on Android; `Metal/CMakeLists.txt` adds `SingleInstance.cpp`; the Visual Studio project and filters list every new file.
+
+**Documentation updated in the same task:** `Docs/Gpu2D-Example-Usage.md` and `Docs/MasterAI-SIALS.md` (new), GamingAI and GamingAI-History, and the engine docs from the games project — About-CPGE, AppleApp, Debug, GUIManager, GamePlayer, Joystick, KeyboardHandler, MathPrecalculation, MyRandomizer, Physics, ScreenRecorder, SoundManager, Vectors, VulkanRenderer.
 
 #### December 02, 2026
 

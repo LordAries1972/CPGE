@@ -575,6 +575,9 @@ void MetalRenderer::Initialize(NativeWindowHandle hwnd, NativeInstanceHandle hIn
         layer->setDisplaySyncEnabled(true);
         layer->setFramebufferOnly(false);   // the recorder reads the drawable back; see the recording worker
         ResizeMetalLayer(m_renderTargetWidth, m_renderTargetHeight);
+        // Render Angle: latch once, then every size-dependent resource below is built at the canvas size.
+        m_angle = RenderAngle::Latch(config.myConfig.renderAngle);
+        ApplyRenderAngleSize(m_renderTargetWidth, m_renderTargetHeight);
 
         // 4. MSAA choice (config + device support).
         m_msaaSamples = 1;
@@ -668,6 +671,9 @@ bool MetalRenderer::CreateDepthResources()
         msaaDesc->release();
         if (!m_msaaColorTexture) return false;
     }
+    // Render Angle canvas at the same size (no-op at 0 deg).  If it cannot be made the angle drops to 0 and the sizes
+    // return to physical, so rebuild depth / MSAA at that size.
+    if (!CreateRenderAngleResources()) return CreateDepthResources();
     return true;
 }
 
@@ -966,6 +972,7 @@ void MetalRenderer::Cleanup()
 
     if (m_depthTexture) { static_cast<MTL::Texture*>(m_depthTexture)->release(); m_depthTexture = nullptr; }
     if (m_msaaColorTexture) { static_cast<MTL::Texture*>(m_msaaColorTexture)->release(); m_msaaColorTexture = nullptr; }
+    ReleaseRenderAngleResources();
     if (m_quadVertexBuffer) { static_cast<MTL::Buffer*>(m_quadVertexBuffer)->release(); m_quadVertexBuffer = nullptr; }
     if (m_samplerLinear) { static_cast<MTL::SamplerState*>(m_samplerLinear)->release(); m_samplerLinear = nullptr; }
     if (m_samplerLinearClamp) { static_cast<MTL::SamplerState*>(m_samplerLinearClamp)->release(); m_samplerLinearClamp = nullptr; }
@@ -1002,7 +1009,8 @@ bool MetalRenderer::Resize(uint32_t width, uint32_t height)
 {
     if (m_bHasCleanedUp) return false;
     if (width == 0 || height == 0) return false;
-    if (width == m_renderTargetWidth && height == m_renderTargetHeight) return true;
+    // Render Angle: compare against the PHYSICAL size (m_renderTargetWidth is the swapped canvas at 90 / 270).
+    if (width == (m_angle ? m_anglePhysW : m_renderTargetWidth) && height == (m_angle ? m_anglePhysH : m_renderTargetHeight)) return true;
 
     wasResizing.store(true);
     threadManager.threadVars.bIsResizing.store(true);
@@ -1019,10 +1027,11 @@ bool MetalRenderer::Resize(uint32_t width, uint32_t height)
     iOrigHeight = static_cast<int>(height);
 
     ResizeMetalLayer(width, height);
+    ApplyRenderAngleSize(width, height);             // Render Angle: canvas size from here on (identity at 0 deg)
     CreateDepthResources();
-    CreateOverlayResources(width, height);
-    myCamera.UpdateResolution(width, height,
-        (height > 0) ? static_cast<float>(width) / static_cast<float>(height) : (16.0f / 9.0f));
+    CreateOverlayResources(m_renderTargetWidth, m_renderTargetHeight);
+    myCamera.UpdateResolution(m_renderTargetWidth, m_renderTargetHeight,
+        (m_renderTargetHeight > 0) ? static_cast<float>(m_renderTargetWidth) / static_cast<float>(m_renderTargetHeight) : (16.0f / 9.0f));
 
     threadManager.threadVars.bIsResizing.store(false);
     wasResizing.store(false);
@@ -2766,6 +2775,138 @@ void MetalRenderer::FlushTextCache()
     for (MetalTextCacheEntry& e : m_textCache)
         DestroyMetalTexture(e.texture);
     m_textCache.clear();
+}
+
+// ---- Render Angle (see RenderAngle.h) -------------------------------------------------------------------------
+// macOS path (iOS always latches 0).  The drawable keeps the physical size; the canvas, depth, MSAA, overlays,
+// camera and iOrigWidth / iOrigHeight use the canvas size (portrait at 90 / 270).  Metal's framebuffer origin is
+// top-left, so the D3D table in RenderAngle.h applies unchanged.
+
+// Physical drawable size -> canvas size for everything the frame draws.  Identity at angle 0.
+void MetalRenderer::ApplyRenderAngleSize(uint32_t physW, uint32_t physH)
+{
+    m_anglePhysW = physW;
+    m_anglePhysH = physH;
+    RenderAngle::SetPresentSize(static_cast<int>(physW), static_cast<int>(physH));     // for the pointer mapping (macOS)
+    uint32_t cw = physW, ch = physH;
+    if (m_angle != 0)
+        RenderAngle::CanvasSize<uint32_t>(physW, physH, cw, ch);
+    m_renderTargetWidth  = cw;
+    m_renderTargetHeight = ch;
+    iOrigWidth  = static_cast<int>(cw);
+    iOrigHeight = static_cast<int>(ch);
+}
+
+// Canvas texture at m_renderTargetWidth x m_renderTargetHeight (+ the rotate pipeline, built once).  Returns false
+// only when the angle had to be dropped; the caller then rebuilds at the physical size.
+bool MetalRenderer::CreateRenderAngleResources()
+{
+    if (m_angle == 0) return true;
+    MTL::Device* device = static_cast<MTL::Device*>(m_device);
+    if (!device) return true;
+
+    if (!m_anglePipeline)
+    {
+        const std::string src =
+            "#include <metal_stdlib>\n"
+            "using namespace metal;\n"
+            "#define ANGLE " + std::to_string(m_angle) + "\n"
+            "struct AngleVOut { float4 pos [[position]]; };\n"
+            "vertex AngleVOut angleVS(uint vid [[vertex_id]])\n"
+            "{\n"
+            "    float2 uv = float2(float((vid << 1) & 2), float(vid & 2));\n"
+            "    AngleVOut o; o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); return o;\n"
+            "}\n"
+            "fragment float4 angleFS(AngleVOut in [[stage_in]], texture2d<float> canvas [[texture(0)]])\n"
+            "{\n"
+            "    int cw = int(canvas.get_width()), ch = int(canvas.get_height());\n"
+            "    int2 p = int2(in.pos.xy);\n"
+            "#if ANGLE == 1\n"
+            "    int2 c = int2(p.y, ch - 1 - p.x);\n"                            // 90 CW : canvas top -> window right
+            "#elif ANGLE == 2\n"
+            "    int2 c = int2(cw - 1 - p.x, ch - 1 - p.y);\n"
+            "#else\n"
+            "    int2 c = int2(cw - 1 - p.y, p.x);\n"                            // 270 CW: canvas top -> window left
+            "#endif\n"
+            "    return canvas.read(uint2(c));\n"
+            "}\n";
+        NS::Error* error = nullptr;
+        MTL::Library* lib = device->newLibrary(NS::String::string(src.c_str(), NS::UTF8StringEncoding), nullptr, &error);
+        MTL::Function* vs = lib ? lib->newFunction(NS::String::string("angleVS", NS::UTF8StringEncoding)) : nullptr;
+        MTL::Function* fs = lib ? lib->newFunction(NS::String::string("angleFS", NS::UTF8StringEncoding)) : nullptr;
+        if (vs && fs)
+        {
+            MTL::RenderPipelineDescriptor* pd = MTL::RenderPipelineDescriptor::alloc()->init();
+            pd->setVertexFunction(vs);
+            pd->setFragmentFunction(fs);
+            pd->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);   // the layer's format
+            pd->setSampleCount(1);
+            m_anglePipeline = device->newRenderPipelineState(pd, &error);
+            pd->release();
+        }
+        if (vs)  vs->release();
+        if (fs)  fs->release();
+        if (lib) lib->release();
+    }
+
+    if (m_angleCanvas) { static_cast<MTL::Texture*>(m_angleCanvas)->release(); m_angleCanvas = nullptr; }
+    if (m_anglePipeline)
+    {
+        MTL::TextureDescriptor* desc = MTL::TextureDescriptor::texture2DDescriptor(
+            MTL::PixelFormatBGRA8Unorm, m_renderTargetWidth, m_renderTargetHeight, false);
+        desc->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        m_angleCanvas = device->newTexture(desc);
+        desc->release();
+    }
+    if (m_anglePipeline && m_angleCanvas) return true;
+
+    debug.logLevelMessage(LogLevel::LOG_ERROR, L"[MetalRenderer] Render Angle resources unavailable - rendering unrotated.");
+    ReleaseRenderAngleResources();
+    m_angle = RenderAngle::Latch(0);
+    ApplyRenderAngleSize(m_anglePhysW, m_anglePhysH);                           // back to the physical size
+    return false;
+}
+
+// Rotated copy of the finished canvas into the drawable, in its own encoder on the frame's command buffer (after the
+// main encoder, before presentDrawable / the recorder read-back).
+void MetalRenderer::EncodeRenderAngle(void* commandBuffer, void* drawableTexture)
+{
+    if (m_angle == 0 || !m_angleCanvas || !m_anglePipeline || !commandBuffer || !drawableTexture) return;
+    MTL::CommandBuffer* cmd = static_cast<MTL::CommandBuffer*>(commandBuffer);
+    MTL::RenderPassDescriptor* rpd = MTL::RenderPassDescriptor::renderPassDescriptor();      // autoreleased (frame pool)
+    MTL::RenderPassColorAttachmentDescriptor* ca = rpd->colorAttachments()->object(0);
+    ca->setTexture(static_cast<MTL::Texture*>(drawableTexture));
+    ca->setLoadAction(MTL::LoadActionDontCare);                                 // every pixel is written
+    ca->setStoreAction(MTL::StoreActionStore);
+    MTL::RenderCommandEncoder* enc = cmd->renderCommandEncoder(rpd);
+    if (!enc) return;
+    enc->setRenderPipelineState(static_cast<MTL::RenderPipelineState*>(m_anglePipeline));
+    enc->setFragmentTexture(static_cast<MTL::Texture*>(m_angleCanvas), 0);
+    enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
+    enc->endEncoding();
+}
+
+// LIVE Render Angle change (Video tab preview; Close restores the old angle).  Top of a frame, before the drawable is taken.  The rotate
+// pipeline has the angle compiled in, so it is released with the canvas; the size-dependent targets are then rebuilt for the new angle from the
+// physical drawable size (ApplyRenderAngleSize), exactly as Resize does.
+void MetalRenderer::ApplyRenderAngleChange()
+{
+    if (m_anglePhysW == 0 || m_anglePhysH == 0) return;
+    WaitForGPUToFinish();
+    m_angle = RenderAngle::Get();
+    ReleaseRenderAngleResources();
+    ApplyRenderAngleSize(m_anglePhysW, m_anglePhysH);
+    CreateDepthResources();                                                     // depth + MSAA + canvas (CreateRenderAngleResources)
+    CreateOverlayResources(m_renderTargetWidth, m_renderTargetHeight);
+    myCamera.UpdateResolution(m_renderTargetWidth, m_renderTargetHeight,
+        (m_renderTargetHeight > 0) ? static_cast<float>(m_renderTargetWidth) / static_cast<float>(m_renderTargetHeight) : (16.0f / 9.0f));
+}
+
+void MetalRenderer::ReleaseRenderAngleResources()
+{
+    if (m_angleCanvas)   { static_cast<MTL::Texture*>(m_angleCanvas)->release();                m_angleCanvas   = nullptr; }
+    if (m_anglePipeline) { static_cast<MTL::RenderPipelineState*>(m_anglePipeline)->release(); m_anglePipeline = nullptr; }
 }
 
 #pragma warning(pop)

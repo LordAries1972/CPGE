@@ -50,6 +50,10 @@
     #endif
 #endif
 
+#if !defined(PLATFORM_WINDOWS)
+    #include "Vulkan2DShaders.h"       // precompiled 2D shaders (no shaderc on Android)
+#endif
+
 // ---------------------------------------------------------------------------------------------------------------
 // Externals
 // ---------------------------------------------------------------------------------------------------------------
@@ -157,6 +161,7 @@ void VulkanRenderer::Initialize(NativeWindowHandle hwnd, NativeInstanceHandle hI
     exceptionHandler.RecordFunctionCall("VulkanRenderer::Initialize");
 
     InitPlatformWindow(hwnd, hInstance);
+    m_angle = RenderAngle::Latch(config.myConfig.renderAngle);                 // Render Angle: fixed until the next video restart
 
     CreateInstance();
     if (k_enableValidation) SetupDebugMessenger();
@@ -326,6 +331,24 @@ void VulkanRenderer::Initialize(NativeWindowHandle hwnd, NativeInstanceHandle hI
 void VulkanRenderer::Cleanup()
 {
     if (m_bHasCleanedUp) return;
+
+    // STOP THE WORKER THREADS FIRST (as the DirectX renderers do): the render and loader threads use the objects released below,
+    // so they must be joined before anything is destroyed.  On Linux / Android WinMain has already joined them, and these calls
+    // then return at once.
+    threadManager.threadVars.bIsShuttingDown.store(true);                       // ends the render loop after its current frame
+    try {
+        threadManager.StopThread(THREAD_LOADER);
+        threadManager.TerminateThread(THREAD_LOADER);
+        #ifdef RENDERER_IS_THREAD
+            threadManager.StopThread(THREAD_RENDERER);
+            threadManager.TerminateThread(THREAD_RENDERER);                     // joins: no frame can be running after this line
+        #endif
+    }
+    catch (const std::exception& e) {
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[VulkanRenderer] Could not stop a worker thread: " +
+            std::wstring(e.what(), e.what() + std::strlen(e.what())));
+    }
+
     m_bHasCleanedUp = true;
     bHasCleanedUp.store(true);
 
@@ -376,6 +399,7 @@ void VulkanRenderer::Cleanup()
     // Pipelines
     if (m_2dPipelineMS     != VK_NULL_HANDLE) { vkDestroyPipeline(m_device, m_2dPipelineMS, nullptr); m_2dPipelineMS = VK_NULL_HANDLE; }
     if (m_3dPipelineMS     != VK_NULL_HANDLE) { vkDestroyPipeline(m_device, m_3dPipelineMS, nullptr); m_3dPipelineMS = VK_NULL_HANDLE; }
+    DestroyRenderAnglePipeline();                                           // Render Angle pipeline / layouts / sampler
     if (m_2dPipeline       != VK_NULL_HANDLE) vkDestroyPipeline(m_device, m_2dPipeline, nullptr);
     if (m_2dPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(m_device, m_2dPipelineLayout, nullptr);
     if (m_3dPipeline       != VK_NULL_HANDLE) vkDestroyPipeline(m_device, m_3dPipeline, nullptr);
@@ -625,14 +649,17 @@ void VulkanRenderer::CreateLogicalDevice()
     }
 
     VkPhysicalDeviceFeatures features{};
-    features.samplerAnisotropy = VK_TRUE;
-    features.fillModeNonSolid  = VK_TRUE;  // wireframe support
     {
-        // Sample-rate shading (shades every MSAA sample for the 3D pipeline) is optional; only enabled when present.
+        // Every optional feature is enabled only when the device reports it: asking for a missing one makes
+        // vkCreateDevice fail (Mali GPUs on Android have no fillModeNonSolid).
         VkPhysicalDeviceFeatures supported{};
         vkGetPhysicalDeviceFeatures(m_physicalDevice, &supported);
-        m_sampleShadingOk = (supported.sampleRateShading == VK_TRUE);
-        features.sampleRateShading = m_sampleShadingOk ? VK_TRUE : VK_FALSE;
+        m_anisotropyOk    = (supported.samplerAnisotropy == VK_TRUE);
+        m_wireframeOk     = (supported.fillModeNonSolid  == VK_TRUE);  // without it wireframe mode draws filled
+        m_sampleShadingOk = (supported.sampleRateShading == VK_TRUE);  // shades every MSAA sample for the 3D pipeline
+        features.samplerAnisotropy = supported.samplerAnisotropy;
+        features.fillModeNonSolid  = supported.fillModeNonSolid;
+        features.sampleRateShading = supported.sampleRateShading;
     }
 
     // Build device extension list — start with required extensions, then add optional ones.
@@ -687,8 +714,19 @@ VkPresentModeKHR VulkanRenderer::ChooseSwapPresentMode(const std::vector<VkPrese
     // Respect VSync config
     bool vsync = GetPlatformVSyncEnabled();
     if (!vsync)
-        for (auto& m : avail)
-            if (m == VK_PRESENT_MODE_MAILBOX_KHR) return m;
+    {
+        // MAILBOX (no tearing, no blocking) first.  Many drivers do not offer it, and falling straight back to FIFO left
+        // VSync ON whatever the setting said, so IMMEDIATE (may tear) comes next.
+        for (const VkPresentModeKHR wanted : { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR })
+            for (auto& m : avail)
+                if (m == wanted)
+                {
+                    debug.logLevelMessage(LogLevel::LOG_INFO, wanted == VK_PRESENT_MODE_MAILBOX_KHR
+                        ? L"[VulkanRenderer] Present mode: MAILBOX (VSync off)." : L"[VulkanRenderer] Present mode: IMMEDIATE (VSync off).");
+                    return m;
+                }
+    }
+    debug.logLevelMessage(LogLevel::LOG_INFO, L"[VulkanRenderer] Present mode: FIFO (VSync).");
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
@@ -745,7 +783,16 @@ void VulkanRenderer::CreateSwapChain(uint32_t width, uint32_t height)
     } else {
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     }
+#if defined(PLATFORM_ANDROID)
+    // The frame is drawn upright in window (landscape) coordinates.  Declaring currentTransform would tell the
+    // compositor it is already rotated for the portrait panel (picture shown sideways and stretched), so
+    // IDENTITY is requested and the compositor does the rotation.  vkQueuePresentKHR then reports
+    // VK_SUBOPTIMAL_KHR every frame, which VULKAN_RenderFrame.cpp ignores on Android.
+    ci.preTransform   = (sc.capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+        ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : sc.capabilities.currentTransform;
+#else
     ci.preTransform   = sc.capabilities.currentTransform;
+#endif
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode    = mode;
     ci.clipped        = VK_TRUE;
@@ -778,8 +825,19 @@ void VulkanRenderer::CreateSwapChain(uint32_t width, uint32_t height)
     vkGetSwapchainImagesKHR(m_device, m_swapchain, &imgCount, m_swapchainImages.data());
     m_swapchainFormat = fmt.format;
     m_swapchainExtent = ext;
-    m_renderTargetWidth  = static_cast<int>(ext.width);
-    m_renderTargetHeight = static_cast<int>(ext.height);
+    m_anglePresentExtent = ext;                                             // real size: rotate pass, recorder, re-creation
+    RenderAngle::SetPresentSize(static_cast<int>(ext.width), static_cast<int>(ext.height));     // for the pointer mapping (Linux)
+    // Render Angle: the rotate pipeline is built first; if it cannot be (e.g. no shaderc) the angle drops to 0 here,
+    // before anything has been sized for a canvas.  At 90 / 270 everything downstream sees the swapped (portrait) size.
+    if (m_angle != 0 && !EnsureRenderAnglePipeline(fmt.format))
+    {
+        debug.logLevelMessage(LogLevel::LOG_ERROR, L"[VulkanRenderer] Render Angle pipeline unavailable - rendering unrotated.");
+        m_angle = RenderAngle::Latch(0);
+    }
+    if (m_angle != 0 && RenderAngle::SwapsAxes())
+        m_swapchainExtent = VkExtent2D{ ext.height, ext.width };
+    m_renderTargetWidth  = static_cast<int>(m_swapchainExtent.width);
+    m_renderTargetHeight = static_cast<int>(m_swapchainExtent.height);
     iOrigWidth  = m_renderTargetWidth;
     iOrigHeight = m_renderTargetHeight;
 
@@ -793,6 +851,7 @@ void VulkanRenderer::CreateImageViews()
     m_swapchainImageViews.resize(m_swapchainImages.size());
     for (size_t i = 0; i < m_swapchainImages.size(); ++i)
         m_swapchainImageViews[i] = CreateImageView(m_swapchainImages[i], m_swapchainFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+    CreateRenderAngleImages();                                              // Render Angle canvases (no-op at 0 deg)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1404,8 +1463,14 @@ VkShaderModule VulkanRenderer::CreateShaderModuleFromSPIRV(const std::vector<uin
 void VulkanRenderer::CreateGraphicsPipelines()
 {
     // ---- 2D pipeline ----
-    VkShaderModule vert2D = CreateShaderModuleFromGLSL(k_glsl2DVert, VK_SHADER_STAGE_VERTEX_BIT);
-    VkShaderModule frag2D = CreateShaderModuleFromGLSL(k_glsl2DFrag, VK_SHADER_STAGE_FRAGMENT_BIT);
+    #if defined(PLATFORM_WINDOWS)
+        VkShaderModule vert2D = CreateShaderModuleFromGLSL(k_glsl2DVert, VK_SHADER_STAGE_VERTEX_BIT);
+        VkShaderModule frag2D = CreateShaderModuleFromGLSL(k_glsl2DFrag, VK_SHADER_STAGE_FRAGMENT_BIT);
+    #else
+        // Precompiled, so 2D drawing never depends on a runtime shader compiler.
+        VkShaderModule vert2D = CreateShaderModuleFromSPIRV(std::vector<uint32_t>(std::begin(k_spv2DVert), std::end(k_spv2DVert)));
+        VkShaderModule frag2D = CreateShaderModuleFromSPIRV(std::vector<uint32_t>(std::begin(k_spv2DFrag), std::end(k_spv2DFrag)));
+    #endif
 
     if (vert2D == VK_NULL_HANDLE || frag2D == VK_NULL_HANDLE) {
         debug.logLevelMessage(LogLevel::LOG_WARNING, L"[VulkanRenderer] 2D pipeline skipped — no shader modules.");
@@ -1520,6 +1585,40 @@ void VulkanRenderer::CreateGraphicsPipelines()
                 m_2dPipelineMS = VK_NULL_HANDLE;
         }
 
+        #if defined(PLATFORM_WINDOWS)
+        {
+            // Premultiplied-alpha variants (same strip topology): the Direct2D layer composited over GPU 2D shapes.
+            blendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            pci.renderPass          = m_renderPass;
+            if (vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_2dPremulPipeline) != VK_SUCCESS)
+                m_2dPremulPipeline = VK_NULL_HANDLE;
+            if (m_renderPassMS != VK_NULL_HANDLE && m_msaaSamples != VK_SAMPLE_COUNT_1_BIT) {
+                ms.rasterizationSamples = m_msaaSamples;
+                pci.renderPass          = m_renderPassMS;
+                if (vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_2dPremulPipelineMS) != VK_SUCCESS)
+                    m_2dPremulPipelineMS = VK_NULL_HANDLE;
+            }
+            blendAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        }
+        #endif
+
+            // The 2D queue draws independent triangles (Vulkan2DQueue.inl).
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            pci.renderPass          = m_renderPass;
+            if (vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_2dListPipeline) != VK_SUCCESS)
+            {
+                m_2dListPipeline = VK_NULL_HANDLE;
+                debug.logLevelMessage(LogLevel::LOG_WARNING, L"[VulkanRenderer] 2D triangle pipeline creation failed: no 2D drawing.");
+            }
+            if (m_renderPassMS != VK_NULL_HANDLE && m_msaaSamples != VK_SAMPLE_COUNT_1_BIT) {
+                ms.rasterizationSamples = m_msaaSamples;
+                pci.renderPass          = m_renderPassMS;
+                if (vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_2dListPipelineMS) != VK_SUCCESS)
+                    m_2dListPipelineMS = VK_NULL_HANDLE;
+            }
+
         vkDestroyShaderModule(m_device, vert2D, nullptr);
         vkDestroyShaderModule(m_device, frag2D, nullptr);
     }
@@ -1558,7 +1657,7 @@ void VulkanRenderer::CreateGraphicsPipelines()
 
         VkPipelineRasterizationStateCreateInfo rast3D{};
         rast3D.sType       = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-        rast3D.polygonMode = bWireframeMode ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        rast3D.polygonMode = (bWireframeMode && m_wireframeOk) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
         rast3D.cullMode    = VK_CULL_MODE_NONE;                    // All faces rendered; doubleSided support handled via material state
         rast3D.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rast3D.lineWidth   = 1.0f;
@@ -1705,9 +1804,11 @@ void VulkanRenderer::CreateFramebuffers()
     m_framebuffers.resize(m_swapchainImageViews.size());
     for (size_t i = 0; i < m_swapchainImageViews.size(); ++i) {
         // 1 sample: [swapchain, depth].  MSAA: [msaa colour, msaa depth, swapchain (resolve target)].
+        // Render Angle: the main pass targets the canvas for this image instead of the swapchain image.
+        const VkImageView colourView = (m_angle != 0 && i < m_angleViews.size()) ? m_angleViews[i] : m_swapchainImageViews[i];
         std::array<VkImageView, 3> attachments = msaa
-            ? std::array<VkImageView, 3>{ m_msaaColorView, m_depthImageView, m_swapchainImageViews[i] }
-            : std::array<VkImageView, 3>{ m_swapchainImageViews[i], m_depthImageView, VK_NULL_HANDLE };
+            ? std::array<VkImageView, 3>{ m_msaaColorView, m_depthImageView, colourView }
+            : std::array<VkImageView, 3>{ colourView, m_depthImageView, VK_NULL_HANDLE };
         VkFramebufferCreateInfo ci{};
         ci.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         ci.renderPass      = msaa ? m_renderPassMS : m_renderPass;
@@ -1718,6 +1819,7 @@ void VulkanRenderer::CreateFramebuffers()
         ci.layers          = 1;
         vkCreateFramebuffer(m_device, &ci, nullptr, &m_framebuffers[i]);
     }
+    CreateRenderAngleFramebuffers();                                        // Render Angle rotate targets (no-op at 0 deg)
 }
 
 void VulkanRenderer::CreateDescriptorPool()
@@ -1814,6 +1916,7 @@ void VulkanRenderer::CreateOverlayResources(uint32_t width, uint32_t height)
 // ---------------------------------------------------------------------------------------------------------------
 void VulkanRenderer::CleanupSwapChain()
 {
+    DestroyRenderAngleSwapResources();                                      // Render Angle canvases / framebuffers / sets
     for (auto fb : m_framebuffers) vkDestroyFramebuffer(m_device, fb, nullptr);
     m_framebuffers.clear();
 
@@ -1843,6 +1946,9 @@ void VulkanRenderer::CleanupSwapChain()
 void VulkanRenderer::RecreateSwapChain(uint32_t width, uint32_t height)
 {
     if (width == 0 || height == 0) return;
+    // While quitting, the window (and so the surface) is being destroyed under the render thread: rebuilding would only fail.
+    // Leaving the current swap chain alone lets Cleanup() release it in the normal order.
+    if (threadManager.threadVars.bIsShuttingDown.load()) return;
     WaitForGPUToFinish();
     CleanupSwapChain();
 
@@ -1851,6 +1957,7 @@ void VulkanRenderer::RecreateSwapChain(uint32_t width, uint32_t height)
         CreateSwapChain(width, height);
     }
     catch (const std::runtime_error& e) {
+        if (threadManager.threadVars.bIsShuttingDown.load()) return;      // quit started while we were rebuilding
         std::string msg(e.what());
         if (msg.find("Surface lost") != std::string::npos ||
             msg.find("Surface capabilities invalid") != std::string::npos)
@@ -1885,8 +1992,8 @@ bool VulkanRenderer::Resize(uint32_t width, uint32_t height)
 {
     if (m_bHasCleanedUp) return false;
     if (width == 0 || height == 0) return false;
-    m_prevWindowedWidth  = static_cast<uint32_t>(m_renderTargetWidth);
-    m_prevWindowedHeight = static_cast<uint32_t>(m_renderTargetHeight);
+    m_prevWindowedWidth  = PresentWidthVK();                                // physical size (the canvas is swapped at 90 / 270)
+    m_prevWindowedHeight = PresentHeightVK();
 
     wasResizing.store(true);
     threadManager.threadVars.bIsResizing.store(true);
@@ -1905,6 +2012,19 @@ bool VulkanRenderer::Resize(uint32_t width, uint32_t height)
         // Lock acquired (or timed out after 2 s) — render thread is not mid-frame.
     }
 
+    RebuildForSize(width, height);
+
+    threadManager.threadVars.bIsResizing.store(false);
+    wasResizing.store(false);
+
+    debug.logLevelMessage(LogLevel::LOG_INFO,
+        L"[VulkanRenderer] Resize complete: " + std::to_wstring(width) + L"x" + std::to_wstring(height));
+    return true;
+}
+
+// Rebuilds the swap chain and every size-dependent resource.  The caller guarantees no frame is being recorded.
+void VulkanRenderer::RebuildForSize(uint32_t width, uint32_t height)
+{
     WaitForGPUToFinish();
 
     m_renderTargetWidth  = static_cast<int>(width);
@@ -1929,14 +2049,9 @@ bool VulkanRenderer::Resize(uint32_t width, uint32_t height)
     if (m_bgStagingMemory != VK_NULL_HANDLE) vkFreeMemory(m_device, m_bgStagingMemory, nullptr);
     m_bgStagingBuffer = VK_NULL_HANDLE;
     m_bgStagingMemory = VK_NULL_HANDLE;
-    CreateOverlayResources(width, height);
-
-    threadManager.threadVars.bIsResizing.store(false);
-    wasResizing.store(false);
-
-    debug.logLevelMessage(LogLevel::LOG_INFO,
-        L"[VulkanRenderer] Resize complete: " + std::to_wstring(width) + L"x" + std::to_wstring(height));
-    return true;
+    // Render Angle: the overlays cover the canvas (CreateSwapChain set m_renderTargetWidth / Height to it).
+    if (m_angle != 0) CreateOverlayResources(static_cast<uint32_t>(m_renderTargetWidth), static_cast<uint32_t>(m_renderTargetHeight));
+    else              CreateOverlayResources(width, height);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2028,7 +2143,7 @@ bool VulkanRenderer::SetDisplayMode()
         config.myConfig.refreshRate);
 }
 
-bool VulkanRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int /*refreshHz*/)
+bool VulkanRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int refreshHz)
 {
     // Sequence per the CPGE guideline:
     //   1. WaitForGPUIdle  2. Release exclusive (if held)  3. Change Win32 window
@@ -2047,6 +2162,9 @@ bool VulkanRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int
         case DisplayMode::BorderlessFullscreen:
             m_requestExclusiveMode = false;
             ReleaseFullScreenExclusiveIfActive();
+        #if defined(PLATFORM_WINDOWS)
+            if (m_isExclusiveFullscreen && !SetWindowedScreen()) return false;      // exclusive mode only exists on Windows
+        #endif
             result = SetFullScreen();
             break;
 
@@ -2054,7 +2172,7 @@ bool VulkanRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int
             if (width > 0 && height > 0) {
                 m_requestExclusiveMode = true;  // CreateSwapChain picks this up
                 ReleaseFullScreenExclusiveIfActive();
-                result = SetFullExclusive(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+                result = SetFullExclusive(static_cast<uint32_t>(width), static_cast<uint32_t>(height), refreshHz);
                 // Acquire VK exclusive ownership after swapchain is rebuilt.
                 if (result) AcquireFullScreenExclusiveIfAvailable();
             } else {
@@ -2180,8 +2298,8 @@ VulkanTexture VulkanRenderer::CreateTextureFromRGBA(const uint8_t* pixels, uint3
     si.addressModeU  = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     si.addressModeV  = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     si.addressModeW  = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    si.anisotropyEnable = VK_TRUE;
-    si.maxAnisotropy    = 16.0f;
+    si.anisotropyEnable = m_anisotropyOk ? VK_TRUE : VK_FALSE;
+    si.maxAnisotropy    = 16.0f;                                        // ignored when anisotropy is disabled
     si.borderColor       = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
     si.unnormalizedCoordinates = VK_FALSE;
     si.compareEnable   = VK_FALSE;
@@ -2226,8 +2344,8 @@ VkSampler VulkanRenderer::GetSamplerForWrap(int wrapU, int wrapV)
     si.addressModeU     = vkWrap(wrapU);
     si.addressModeV     = vkWrap(wrapV);
     si.addressModeW     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    si.anisotropyEnable = VK_TRUE;
-    si.maxAnisotropy    = 16.0f;
+    si.anisotropyEnable = m_anisotropyOk ? VK_TRUE : VK_FALSE;
+    si.maxAnisotropy    = 16.0f;                                        // ignored when anisotropy is disabled
     si.borderColor      = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
     si.unnormalizedCoordinates = VK_FALSE;
     si.compareEnable    = VK_FALSE;
@@ -3739,5 +3857,298 @@ void VulkanRenderer::Clear2DBlitQueue()
 // ---------------------------------------------------------------------------------------------------------------
 // Validation layer check
 // ---------------------------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------------------------
+// Render Angle (see RenderAngle.h) - Vulkan path for Windows / Linux (Android latches 0, so none of this runs there).
+//
+//   frame:  main render pass -> canvas[imageIndex] (final layout PRESENT_SRC, exactly as the swapchain image was)
+//           barrier canvas PRESENT_SRC -> SHADER_READ_ONLY
+//           rotate render pass -> swapchain image (UNDEFINED -> PRESENT_SRC), one full-screen triangle, texelFetch
+//   The canvas of image i is only rewritten after image i is acquired again, i.e. after the present that waited on
+//   the rotate pass reading it - so one canvas per swapchain image needs no extra synchronisation.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Render pass, descriptor set layout, pipeline layout, sampler and pipeline.  They depend only on the swapchain
+// format, so a resize keeps them; called from CreateSwapChain() before anything is sized for a canvas.
+bool VulkanRenderer::EnsureRenderAnglePipeline(VkFormat format)
+{
+    if (m_anglePipeline != VK_NULL_HANDLE && m_angleFormat == format) return true;
+    DestroyRenderAnglePipeline();
+
+    // Render pass: overwrite the whole swapchain image, leave it ready to present.
+    VkAttachmentDescription colour{};
+    colour.format         = format;
+    colour.samples        = VK_SAMPLE_COUNT_1_BIT;
+    colour.loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE;                  // every pixel is written
+    colour.storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
+    colour.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    colour.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    colour.initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
+    colour.finalLayout    = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference colourRef{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint    = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments    = &colourRef;
+    VkSubpassDependency dep{};
+    dep.srcSubpass    = VK_SUBPASS_EXTERNAL;                                  // the acquire semaphore waits at this stage
+    dep.dstSubpass    = 0;
+    dep.srcStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.srcAccessMask = 0;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rp{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rp.attachmentCount = 1;  rp.pAttachments  = &colour;
+    rp.subpassCount    = 1;  rp.pSubpasses    = &sub;
+    rp.dependencyCount = 1;  rp.pDependencies = &dep;
+    if (vkCreateRenderPass(m_device, &rp, nullptr, &m_angleRenderPass) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
+
+    // One combined image sampler (the canvas).  texelFetch ignores the sampler's filter; NEAREST keeps it honest.
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding         = 0;
+    binding.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dsl{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dsl.bindingCount = 1;  dsl.pBindings = &binding;
+    if (vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_angleSetLayout) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
+    VkPipelineLayoutCreateInfo pl{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pl.setLayoutCount = 1;  pl.pSetLayouts = &m_angleSetLayout;
+    if (vkCreatePipelineLayout(m_device, &pl, nullptr, &m_anglePipeLayout) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
+
+    VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    si.magFilter    = VK_FILTER_NEAREST;
+    si.minFilter    = VK_FILTER_NEAREST;
+    si.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod       = 0.0f;
+    if (vkCreateSampler(m_device, &si, nullptr, &m_angleSampler) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
+
+    // Shaders.  Vulkan framebuffers have a top-left origin, so the D3D table in RenderAngle.h applies unchanged.
+    static const char* kVS =
+        "#version 450\n"
+        "void main()\n"
+        "{\n"
+        "    vec2 uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n"
+        "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    const std::string fs =
+        "#version 450\n"
+        "#define ANGLE " + std::to_string(m_angle) + "\n"
+        "layout(set = 0, binding = 0) uniform sampler2D uCanvas;\n"
+        "layout(location = 0) out vec4 fragColor;\n"
+        "void main()\n"
+        "{\n"
+        "    ivec2 sz = textureSize(uCanvas, 0);\n"
+        "    ivec2 p  = ivec2(gl_FragCoord.xy);\n"
+        "#if ANGLE == 1\n"
+        "    ivec2 c = ivec2(p.y, sz.y - 1 - p.x);\n"                           // 90 CW : canvas top -> window right
+        "#elif ANGLE == 2\n"
+        "    ivec2 c = ivec2(sz.x - 1 - p.x, sz.y - 1 - p.y);\n"
+        "#else\n"
+        "    ivec2 c = ivec2(sz.x - 1 - p.y, p.x);\n"                           // 270 CW: canvas top -> window left
+        "#endif\n"
+        "    fragColor = texelFetch(uCanvas, c, 0);\n"                           // sRGB canvas -> sRGB target: exact copy
+        "}\n";
+    VkShaderModule vsMod = CreateShaderModuleFromGLSL(kVS, VK_SHADER_STAGE_VERTEX_BIT);
+    VkShaderModule fsMod = CreateShaderModuleFromGLSL(fs,  VK_SHADER_STAGE_FRAGMENT_BIT);
+    if (vsMod == VK_NULL_HANDLE || fsMod == VK_NULL_HANDLE)
+    {
+        if (vsMod != VK_NULL_HANDLE) vkDestroyShaderModule(m_device, vsMod, nullptr);
+        if (fsMod != VK_NULL_HANDLE) vkDestroyShaderModule(m_device, fsMod, nullptr);
+        DestroyRenderAnglePipeline();
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage  = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vsMod;
+    stages[0].pName  = "main";
+    stages[1].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage  = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fsMod;
+    stages[1].pName  = "main";
+    VkPipelineVertexInputStateCreateInfo   vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };      // no vertex buffer
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo      vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1;  vp.scissorCount = 1;                                // dynamic: survives resizes
+    VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode    = VK_CULL_MODE_NONE;
+    rs.frontFace   = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth   = 1.0f;
+    VkPipelineMultisampleStateCreateInfo   ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState    cba{};
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo    cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1;  cb.pAttachments = &cba;
+    const VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo       dyn{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dyn.dynamicStateCount = 2;  dyn.pDynamicStates = dynStates;
+
+    VkGraphicsPipelineCreateInfo gp{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gp.stageCount          = 2;
+    gp.pStages             = stages;
+    gp.pVertexInputState   = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState      = &vp;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState   = &ms;
+    gp.pColorBlendState    = &cb;
+    gp.pDynamicState       = &dyn;
+    gp.layout              = m_anglePipeLayout;
+    gp.renderPass          = m_angleRenderPass;
+    gp.subpass             = 0;
+    const VkResult pr = vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gp, nullptr, &m_anglePipeline);
+    vkDestroyShaderModule(m_device, vsMod, nullptr);
+    vkDestroyShaderModule(m_device, fsMod, nullptr);
+    if (pr != VK_SUCCESS) { m_anglePipeline = VK_NULL_HANDLE; DestroyRenderAnglePipeline(); return false; }
+
+    m_angleFormat = format;
+    return true;
+}
+
+// One canvas per swapchain image at the canvas size (m_swapchainExtent), same format as the swapchain.
+void VulkanRenderer::CreateRenderAngleImages()
+{
+    if (m_angle == 0) return;
+    const size_t n = m_swapchainImages.size();
+    m_angleImages.assign(n, VK_NULL_HANDLE);
+    m_angleMemory.assign(n, VK_NULL_HANDLE);
+    m_angleViews.assign(n, VK_NULL_HANDLE);
+    for (size_t i = 0; i < n; ++i)
+    {
+        CreateImage(m_swapchainExtent.width, m_swapchainExtent.height, m_swapchainFormat, VK_IMAGE_TILING_OPTIMAL,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, m_angleImages[i], m_angleMemory[i]);
+        m_angleViews[i] = CreateImageView(m_angleImages[i], m_swapchainFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+}
+
+// Rotate-pass framebuffers on the real swapchain image views + one descriptor set per canvas (own small pool, so
+// the engine's main descriptor pool budget is untouched).
+void VulkanRenderer::CreateRenderAngleFramebuffers()
+{
+    if (m_angle == 0 || m_angleRenderPass == VK_NULL_HANDLE) return;
+    const uint32_t n = static_cast<uint32_t>(m_swapchainImageViews.size());
+
+    m_angleFramebuffers.assign(n, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        VkFramebufferCreateInfo ci{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        ci.renderPass      = m_angleRenderPass;
+        ci.attachmentCount = 1;
+        ci.pAttachments    = &m_swapchainImageViews[i];
+        ci.width           = m_anglePresentExtent.width;
+        ci.height          = m_anglePresentExtent.height;
+        ci.layers          = 1;
+        vkCreateFramebuffer(m_device, &ci, nullptr, &m_angleFramebuffers[i]);
+    }
+
+    VkDescriptorPoolSize size{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, n };
+    VkDescriptorPoolCreateInfo dp{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets       = n;
+    dp.poolSizeCount = 1;
+    dp.pPoolSizes    = &size;
+    if (vkCreateDescriptorPool(m_device, &dp, nullptr, &m_angleDescPool) != VK_SUCCESS) return;
+
+    std::vector<VkDescriptorSetLayout> layouts(n, m_angleSetLayout);
+    m_angleSets.assign(n, VK_NULL_HANDLE);
+    VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool     = m_angleDescPool;
+    ai.descriptorSetCount = n;
+    ai.pSetLayouts        = layouts.data();
+    if (vkAllocateDescriptorSets(m_device, &ai, m_angleSets.data()) != VK_SUCCESS) { m_angleSets.clear(); return; }
+    for (uint32_t i = 0; i < n && i < m_angleViews.size(); ++i)
+    {
+        VkDescriptorImageInfo ii{ m_angleSampler, m_angleViews[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        w.dstSet          = m_angleSets[i];
+        w.dstBinding      = 0;
+        w.descriptorCount = 1;
+        w.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo      = &ii;
+        vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    }
+}
+
+// Records the rotate pass for this frame's image.  The main pass left the canvas in PRESENT_SRC (its colour
+// attachment's final layout), so one barrier makes it readable.
+void VulkanRenderer::RecordRenderAngle(VkCommandBuffer cmd, uint32_t imageIndex)
+{
+    if (m_angle == 0 || m_anglePipeline == VK_NULL_HANDLE) return;
+    if (imageIndex >= m_angleFramebuffers.size() || imageIndex >= m_angleSets.size() || imageIndex >= m_angleImages.size()) return;
+
+    VkImageMemoryBarrier toRead{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    toRead.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    toRead.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+    toRead.oldLayout           = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    toRead.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toRead.image               = m_angleImages[imageIndex];
+    toRead.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &toRead);
+
+    VkRenderPassBeginInfo rb{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rb.renderPass        = m_angleRenderPass;
+    rb.framebuffer       = m_angleFramebuffers[imageIndex];
+    rb.renderArea.extent = m_anglePresentExtent;
+    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+
+    VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(m_anglePresentExtent.width), static_cast<float>(m_anglePresentExtent.height), 0.0f, 1.0f };
+    VkRect2D   scissor{ { 0, 0 }, m_anglePresentExtent };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_anglePipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_anglePipeLayout, 0, 1, &m_angleSets[imageIndex], 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);                                                    // swapchain image -> PRESENT_SRC
+}
+
+// LIVE Render Angle change (Video tab preview; Close restores the old angle).  Called at the top of a frame, before the image is acquired, so
+// nothing is being recorded.  The rotate pipeline has the angle compiled in, so it is destroyed; RebuildForSize at the PHYSICAL size then
+// re-creates the swapchain (CreateSwapChain rebuilds the pipeline and swaps the extent for the new angle), canvases, framebuffers and overlays.
+void VulkanRenderer::ApplyRenderAngleChange()
+{
+    const uint32_t pw = m_anglePresentExtent.width, ph = m_anglePresentExtent.height;
+    if (pw == 0 || ph == 0) return;
+    WaitForGPUToFinish();
+    m_angle = RenderAngle::Get();
+    DestroyRenderAnglePipeline();
+    RebuildForSize(pw, ph);
+    if (iOrigWidth > 0 && iOrigHeight > 0)
+        myCamera.UpdateResolution(static_cast<uint32_t>(iOrigWidth), static_cast<uint32_t>(iOrigHeight), static_cast<float>(iOrigWidth) / static_cast<float>(iOrigHeight));
+}
+
+void VulkanRenderer::DestroyRenderAngleSwapResources()
+{
+    for (auto fb : m_angleFramebuffers) if (fb != VK_NULL_HANDLE) vkDestroyFramebuffer(m_device, fb, nullptr);
+    m_angleFramebuffers.clear();
+    if (m_angleDescPool != VK_NULL_HANDLE) { vkDestroyDescriptorPool(m_device, m_angleDescPool, nullptr); m_angleDescPool = VK_NULL_HANDLE; }
+    m_angleSets.clear();                                                        // freed with the pool
+    for (auto v : m_angleViews)  if (v != VK_NULL_HANDLE) vkDestroyImageView(m_device, v, nullptr);
+    for (auto im : m_angleImages) if (im != VK_NULL_HANDLE) vkDestroyImage(m_device, im, nullptr);
+    for (auto m : m_angleMemory) if (m != VK_NULL_HANDLE) vkFreeMemory(m_device, m, nullptr);
+    m_angleViews.clear();
+    m_angleImages.clear();
+    m_angleMemory.clear();
+}
+
+void VulkanRenderer::DestroyRenderAnglePipeline()
+{
+    if (m_device == VK_NULL_HANDLE) return;
+    DestroyRenderAngleSwapResources();
+    if (m_anglePipeline   != VK_NULL_HANDLE) { vkDestroyPipeline(m_device, m_anglePipeline, nullptr);                 m_anglePipeline   = VK_NULL_HANDLE; }
+    if (m_anglePipeLayout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(m_device, m_anglePipeLayout, nullptr);         m_anglePipeLayout = VK_NULL_HANDLE; }
+    if (m_angleSetLayout  != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(m_device, m_angleSetLayout, nullptr);     m_angleSetLayout  = VK_NULL_HANDLE; }
+    if (m_angleSampler    != VK_NULL_HANDLE) { vkDestroySampler(m_device, m_angleSampler, nullptr);                   m_angleSampler    = VK_NULL_HANDLE; }
+    if (m_angleRenderPass != VK_NULL_HANDLE) { vkDestroyRenderPass(m_device, m_angleRenderPass, nullptr);             m_angleRenderPass = VK_NULL_HANDLE; }
+    m_angleFormat = VK_FORMAT_UNDEFINED;
+}
 
 #endif // __USE_VULKAN__

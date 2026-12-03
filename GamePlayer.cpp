@@ -2150,3 +2150,33 @@ void GamePlayer::LogNetworkOperation(const std::string& operation, int playerID)
 #endif
 
 #pragma warning(pop)
+
+// Mirrors a running game's facts into the player record (see GamePlayer.h).
+void GamePlayer::UpdatePlayerProgress(int playerID, uint64_t score, uint64_t bestScore, int lives, int level, PlayerState state) {
+    if (!ValidatePlayerID(playerID) || !m_isInitialized.load()) return;
+
+    PlayerInfo& player = m_players[playerID];
+    if (!m_playerSlotActive[playerID]) {
+        // First use of this slot.  A name or difficulty already set by a menu is kept.
+        player.playerID = playerID;
+        if (player.playerName == "Unknown") player.playerName = "Player " + std::to_string(playerID + 1);
+        m_playerSlotActive[playerID] = true;
+    }
+
+    player.score = score;
+    player.highScore = (bestScore > score) ? bestScore : score;       // best for the game being played
+    player.lives = (lives > 0) ? lives : 0;
+    player.level = (level > 1) ? level : 1;
+    player.currentState = state;
+    player.isActive = (state == PlayerState::ACTIVE);                  // same rule as SetPlayerState
+    player.isDead = (state == PlayerState::DEAD);
+
+    if (m_gameStatus.GetCurrentLevel() != player.level) m_gameStatus.SetCurrentLevel(player.level);
+}
+
+// Marks a player as not currently being played, leaving the record as it was.
+void GamePlayer::SuspendPlayer(int playerID) {
+    if (!IsPlayerValid(playerID)) return;
+    m_players[playerID].currentState = PlayerState::SPECTATING;
+    m_players[playerID].isActive = false;
+}

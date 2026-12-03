@@ -31,7 +31,11 @@ struct MyConfig {
                                         // Loaded with j.value() and NOT part of calculateChecksum() so older configs keep validating.
     bool MipMapping = true;
     bool BackCulling = true;
-    bool showDebugInfo = false;
+    #if defined(PLATFORM_ANDROID)
+        bool showDebugInfo = true;      // phones: the frame-rate display starts on (Settings > Game Play turns it off)
+    #else
+        bool showDebugInfo = false;
+    #endif
 
     long double fov = 60.0f;
     long double zoomSensitivity = 0.005f;
@@ -119,6 +123,12 @@ struct MyConfig {
     long double brightness       = 1.0;
     long double contrast         = 1.0;
 
+    // Render Angle (Video tab, desktop builds only - see RenderAngle.h).  Turns the whole picture in 90 degree steps
+    // for arcade cabinets (vertical monitor) and table cabinets (180).  0=0  1=90 CW  2=180  3=270 CW.
+    // Latched when the renderer starts, so a change needs a video restart.  Same persistence rules as the shadow
+    // settings (j.value default 0, clamped on load, NOT part of calculateChecksum()).
+    int         renderAngle      = 0;
+
     // Emission (Video tab).  Applied by every renderer when it uploads the material's emissive strength:
     //   final strength = material emissiveStrength (as authored) * EmissionScale()
     //   emissionEnabled   : false = emissive glow off (scale 0)
@@ -133,6 +143,7 @@ struct MyConfig {
     // Docs/Vectors-Example-Usage.md).  EVERY one of these applies live - no restart.  Same persistence rules as the
     // shadow settings (j.value defaults, clamped on load, NOT part of calculateChecksum()).
     //   vectorQuality    : 0=Auto (adapts to hold vectorTargetFps)  1=Low  2=Medium  3=High (fixed detail levels)
+    //   vectorAutoOptimizeGames: opt-in Auto-only per-game fits for lighting, distance, shadows and cosmetic effects
     //   vectorTargetFps  : overall frame cap for ALL quality levels; Auto also adapts detail to this target (20 - 240; UI: 30 / 60 / 90 / 120)
     //   vectorDetailDist : 0.5 - 2.0, how far away models keep their detail (1 = normal, 2 = detail stays twice as far, 0.5 = dots sooner)
     //   vectorShadows    : drop shadows under vector models (also dropped automatically by Auto when the machine is struggling)
@@ -143,26 +154,20 @@ struct MyConfig {
     bool        aiRecallRecent = true;
     bool        aiAdaptiveStrategies = true;
     bool        aiRestartCountdown = true;
-
-    // Video recording master enable (Game Play tab, "Enable Recording:",
-    // METAL_DESIGN.md §8, 2 Dec 2026).  When OFF, neither recorder can start
-    // and the menu entry is hidden; when ON, the menu / HOME toggle can start
-    // screenRecorder (gameplayRecorder's high-score start lives in Daniel's
-    // unmerged vector system and is out of scope for the CPGE base).
-    // Default is OFF on mobile / Apple GPUs and ON elsewhere, decided on
-    // Daniel's behalf (his instruction: OFF on Android and macOS; iOS OFF by
-    // the same mobile-GPU reasoning, Windows/Linux ON to preserve current
-    // HOME-recording behaviour).  The default applies only when the key is
-    // absent from GameConfig.cfg (first run / old config) — a saved choice is
-    // never overwritten.  Same persistence rules as the AI fields above
-    // (j.value defaults, NOT part of calculateChecksum()).
+    // Video recording master enable (Game Play tab, "Enable Recording:", from the master CPGE Metal port, 2 Dec 2026).
+    // When OFF, neither recorder can start and the Game Menu recording entry is hidden; when ON, the menu / HOME toggle can
+    // start screenRecorder.  Default OFF on mobile / Apple GPUs (Android, macOS, iOS) and ON on Windows / Linux, which keeps
+    // the existing HOME-recording behaviour there.  The default only applies when the key is absent from GameConfig.cfg
+    // (first run / old config) - a saved choice is never overwritten.  NOT part of calculateChecksum() (same rule as the AI fields).
     #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-        bool    enableRecording = false;   // Android / macOS / iOS: OFF
+        bool    enableRecording = false;    // Android / macOS / iOS: OFF
     #else
-        bool    enableRecording = true;    // Windows / Linux: ON (no-regression default)
+        bool    enableRecording = true;     // Windows / Linux: ON (no-regression default)
     #endif
 
+    int         vectorLighting    = 2;           // Vector Lighting (Video tab): 0 Low (flat, coarse bands) 1 Medium 2 High (smooth bands, sky / ground gradient, cool shadows) 3 Ultra (finest steps, strongest toning)
     int         vectorQuality     = 0;
+    bool        vectorAutoOptimizeGames = false; // Auto only: fit live cosmetic options independently for each game
     int         vectorTargetFps   = 60;
     long double vectorDetailDist  = 1.0;
     bool        vectorShadows     = true;

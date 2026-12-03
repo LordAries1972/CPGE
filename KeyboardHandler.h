@@ -409,6 +409,10 @@ public:
     // How many fresh presses of a native key the handler has seen since start-up (OS auto-repeat is not counted; the generic Windows modifier codes sum both sides).  A consumer
     // that keeps its own "last count I saw" gets an exact press edge no matter how often, or from which thread, anyone calls UpdateKeyStates() - the demo does this (KeyEdge).
     uint32_t GetPlatformKeyPressCount(uint32_t platformKey) const;
+    // The same running count addressed by portable KeyCode (used by the Linux / Android game shims).
+    uint32_t GetKeyPressCount(KeyCode code) const {
+        return (code == KeyCode::KEY_UNKNOWN) ? 0u : m_keyStates[static_cast<uint32_t>(code) % m_keyStates.size()].pressSeq.load();
+    }
 
     // Reconcile the key states with the OS (Windows): corrects any press / release the hook missed.  Throttled internally (at most every 2 ms), so it is safe to call from
     // several places or from a tight loop.  UpdateKeyStates() calls it too.

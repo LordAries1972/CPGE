@@ -6,6 +6,7 @@
 //-------------------------------------------------------------------------------------------------
 
 #include "Includes.h"
+#include "MyRandomizer.h"             // the engine's random streams
 #include "Physics.h"
 #include "Debug.h"
 #include "ExceptionHandler.h"
@@ -42,7 +43,7 @@ bool Physics::AccumulateProjectileHit(float& accumulated, float power)
 bool Physics::LimitProjectileStep(float& dx, float& dy, float& dz, float& remaining)
 {
     if (remaining <= 0.0f) { dx = dy = dz = 0; remaining = 0; return false; }
-    const float distance = std::sqrt(dx*dx + dy*dy + dz*dz);
+    const float distance = FAST_SQRT(dx*dx + dy*dy + dz*dz);
     if (distance >= remaining) {
         const float scale = distance > 0 ? remaining / distance : 0;
         dx *= scale; dy *= scale; dz *= scale; remaining = 0; return false;
@@ -70,7 +71,7 @@ namespace GamePhysics
         float support=heights[0];
         for (int i=0;i<count;++i) {
             const float x=-radius+2.0f*radius*static_cast<float>(i)/static_cast<float>(count-1);
-            support=(std::max)(support,heights[i]+std::sqrt((std::max)(0.0f,radius*radius-x*x)));
+            support=(std::max)(support,heights[i]+FAST_SQRT((std::max)(0.0f,radius*radius-x*x)));
         }
         return support;
     }
@@ -97,7 +98,7 @@ namespace GamePhysics
     }
     void PushObject(SwayState& b, float x, float z, float radius, float ax, float az, float avx, float avz, float mass, float dt)
     {
-        const float dx = x - ax, dz = z - az, distance = std::hypot(dx, dz);
+        const float dx = x - ax, dz = z - az, distance = FAST_SQRT(dx * dx + dz * dz);
         if (distance >= radius || distance < 0.001f || dt <= 0) return;
         const float into = (avx * dx + avz * dz) / distance;
         if (into <= 0) return;
@@ -107,10 +108,10 @@ namespace GamePhysics
     }
     int BlastObject(SwayState& b, float x, float y, float z, float bx, float by, float bz, float radius, float energy, float mass, float toughness)
     {
-        const float dx = x - bx, dy = y - by, dz = z - bz, distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float dx = x - bx, dy = y - by, dz = z - bz, distance = FAST_SQRT(dx * dx + dy * dy + dz * dz);
         if (radius <= 0 || distance >= radius || energy <= 0) return 0;
         const float f = 1.0f - distance / radius, strength = energy * f * f;
-        const float length = (std::max)(0.01f, std::hypot(dx, dz));
+        const float length = (std::max)(0.01f, FAST_SQRT(dx * dx + dz * dz));
         const float kick = strength * 12.0f / (std::max)(mass, 1.0f);
         b.vx = (std::clamp)(b.vx + dz / length * kick, -90.0f, 90.0f);
         b.vz = (std::clamp)(b.vz - dx / length * kick, -90.0f, 90.0f);
@@ -122,8 +123,8 @@ namespace GamePhysics
     }
     void LaunchRockFragment(Tumbler& body, float x, float y, float z, float bx, float bz, float energy, unsigned seed)
     {
-        const auto direction = FAST_MATH.GetUnitSphereDirection(seed * 1664525u + 1013904223u);
-        const float speed = (std::clamp)(std::sqrt((std::max)(0.0f, energy)) * 0.45f, 1.5f, 8.0f);
+        const auto direction = FAST_MATH.GetUnitSphereDirection(MyRandomizer::LcgNext(seed));
+        const float speed = (std::clamp)(FAST_SQRT((std::max)(0.0f, energy)) * 0.45f, 1.5f, 8.0f);
         TumbleLaunch(body, x, y, z, (x - bx) + direction.x * 2.0f, (z - bz) + direction.z * 2.0f,
             speed, speed * (0.35f + std::fabs(direction.y) * 0.6f), 150.0f, seed);
     }
@@ -136,6 +137,34 @@ float Physics::GroundVehicleSpeedStep(float speed, float target, float maximum, 
     speed = (std::clamp)(speed, 0.0f, maximum); dt = (std::clamp)(dt, 0.0f, 0.1f);
     const float rate = maximum / (target < speed ? 1.25f : (tracked ? 4.5f : 2.8f));
     return speed + (std::clamp)(target - speed, -rate * dt, rate * dt);
+}
+
+float Physics::VehicleYawRate(float forwardSpeed, float steerRad, float wheelbase, float maxLateralAccel)
+{
+    if (!std::isfinite(forwardSpeed) || !std::isfinite(steerRad) || !std::isfinite(wheelbase) || wheelbase < 0.1f) return 0.0f;
+    const float yaw = forwardSpeed / wheelbase * FAST_TAN((std::clamp)(steerRad, -1.2f, 1.2f));
+    const float limit = (std::max)(0.0f, maxLateralAccel) / (std::max)(0.5f, std::fabs(forwardSpeed));         // yaw rate x speed = lateral acceleration
+    return (std::clamp)(yaw, -limit, limit);
+}
+float Physics::FrictionCircleLateral(float gripAccel, float longitudinalAccel)
+{
+    gripAccel = (std::max)(0.0f, gripAccel); const float used = 0.6f * longitudinalAccel;
+    const float lateral = FAST_SQRT((std::max)(0.0f, gripAccel * gripAccel - used * used));
+    return (std::max)(lateral, 0.5f * gripAccel);
+}
+float Physics::CornerSpeed(float radius, float grip, float usage)
+{
+    return FAST_SQRT((std::max)(0.0f, usage) * (std::max)(0.05f, grip) * 9.81f * (std::max)(0.5f, radius));
+}
+float Physics::PursuitCornerSpeed(float lateral, float forward, float grip, float usage)
+{
+    const float d2 = (std::max)(1.0f, lateral * lateral + forward * forward), curvature = 2.0f * std::fabs(lateral) / d2;
+    if (curvature < 1.0e-4f) return 1.0e9f;                                                                       // a straight line: no limit
+    return CornerSpeed(1.0f / curvature, grip, usage);
+}
+float Physics::StopSpeed(float decel, float distance)
+{
+    return FAST_SQRT((std::max)(0.0f, 2.0f * (std::max)(0.0f, decel) * (std::max)(0.0f, distance)));
 }
 
 //==============================================================================
@@ -577,7 +606,8 @@ float GravityField::CalculateGravityForce(float distance) const
     if (isBlackHole && distance < radius)
     {
         float factor = 1.0f - (distance / radius);
-        force *= std::exp(factor * 5.0f); // Exponential increase as we approach black hole
+        // e^(5 f) = e^5 * e^(-5 (1 - f)), so the interpolated decay table covers it (the argument stays within 0..5)
+        force *= 148.413159f * FAST_MATH.FastDecay(1.0f - factor, 5.0f); // Exponential increase as we approach black hole
     }
     
     return force;
@@ -2261,14 +2291,14 @@ std::vector<PhysicsParticle> Physics::CreateExplosion(const PhysicsVector3D& cen
            
            // Set particle position at explosion center with small random offset
            particle.position = center + PhysicsVector3D(
-               (static_cast<float>(rand()) / RAND_MAX - 0.5f) * 0.2f,
-               (static_cast<float>(rand()) / RAND_MAX - 0.5f) * 0.2f,
-               (static_cast<float>(rand()) / RAND_MAX - 0.5f) * 0.2f
+               (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax - 0.5f) * 0.2f,
+               (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax - 0.5f) * 0.2f,
+               (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax - 0.5f) * 0.2f
            );
            
            // Calculate random direction for explosion
-           float theta = static_cast<float>(rand()) / RAND_MAX * 2.0f * XM_PI; // Azimuth angle
-           float phi = static_cast<float>(rand()) / RAND_MAX * XM_PI; // Elevation angle
+           float theta = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 2.0f * XM_PI; // Azimuth angle
+           float phi = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * XM_PI; // Elevation angle
            
            PhysicsVector3D direction(
                FAST_SIN(phi) * FAST_COS(theta),
@@ -2277,12 +2307,12 @@ std::vector<PhysicsParticle> Physics::CreateExplosion(const PhysicsVector3D& cen
            );
            
            // Set particle velocity based on explosion force and direction
-           float speed = explosionForce * (0.5f + static_cast<float>(rand()) / RAND_MAX * 0.5f); // Random speed variation
+           float speed = explosionForce * (0.5f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.5f); // Random speed variation
            particle.velocity = direction * speed;
            
            // Set particle properties
-           particle.life = particleLifetime * (0.8f + static_cast<float>(rand()) / RAND_MAX * 0.4f); // Random lifetime variation
-           particle.mass = 0.1f + static_cast<float>(rand()) / RAND_MAX * 0.1f; // Random mass variation
+           particle.life = particleLifetime * (0.8f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.4f); // Random lifetime variation
+           particle.mass = 0.1f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.1f; // Random mass variation
            particle.drag = DEFAULT_AIR_RESISTANCE;
            particle.isActive = true;
            
@@ -2700,7 +2730,7 @@ CollisionManifold Physics::GenerateCollisionManifold(PhysicsBody& bodyA, Physics
             contact.penetrationDepth = combinedRadius - distance;
             contact.position = bodyA.position + direction * 0.5f; // Midpoint
             contact.restitution = std::min(bodyA.restitution, bodyB.restitution);
-            contact.friction = std::sqrt(bodyA.friction * bodyB.friction); // Combined friction
+            contact.friction = FAST_SQRT(bodyA.friction * bodyB.friction); // Combined friction
 
             manifold.AddContact(contact);
             manifold.normal = contact.normal;
@@ -3723,7 +3753,7 @@ void Physics::ResolveCollisionResponse(CollisionManifold& manifold)
             float combinedRestitution = std::min(manifold.bodyA->restitution, manifold.bodyB->restitution);
 
             // Calculate combined friction coefficient
-            float combinedFriction = std::sqrt(manifold.bodyA->friction * manifold.bodyB->friction);
+            float combinedFriction = FAST_SQRT(manifold.bodyA->friction * manifold.bodyB->friction);
 
             // Calculate impulse magnitude using conservation of momentum
             // Impulse = -(1 + e) * v_sep / (1/m1 + 1/m2)
@@ -3940,15 +3970,15 @@ namespace GamePhysics
     void TumbleLaunch(Tumbler& b, float x, float y, float z, float dirX, float dirZ, float speed, float up, float spinDegPerSec, unsigned seed)
     {
         b = Tumbler();
-        const float l = std::sqrt(dirX * dirX + dirZ * dirZ);
+        const float l = FAST_SQRT(dirX * dirX + dirZ * dirZ);
         const float nx = (l > 1.0e-5f) ? dirX / l : 1.0f, nz = (l > 1.0e-5f) ? dirZ / l : 0.0f;
         b.px = x; b.py = y; b.pz = z;
         b.vx = nx * speed; b.vz = nz * speed; b.vy = up;
         // three cheap hashes of the seed give each body its own tumble axis
-        auto h = [](unsigned s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return static_cast<float>(s & 0xFFFF) / 32768.0f - 1.0f; };
+        auto h = [](unsigned s) { MyRandomizer::XorStep(s); return static_cast<float>(s & 0xFFFF) / 32768.0f - 1.0f; };
         unsigned s = seed * 2654435761u + 12345u;
-        b.wx = h(s) * spinDegPerSec; s = s * 1664525u + 1013904223u;
-        b.wy = h(s) * spinDegPerSec; s = s * 1664525u + 1013904223u;
+        b.wx = h(s) * spinDegPerSec; MyRandomizer::LcgStep(s);
+        b.wy = h(s) * spinDegPerSec; MyRandomizer::LcgStep(s);
         b.wz = h(s) * spinDegPerSec;
     }
 

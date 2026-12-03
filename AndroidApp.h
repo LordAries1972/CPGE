@@ -22,6 +22,8 @@
 
 #include <android_native_app_glue.h>   // struct android_app, AAssetManager
 #include <string>
+#include <functional>
+#include <vector>
 
 namespace AndroidApp
 {
@@ -45,6 +47,19 @@ std::string GetInternalDataPath();
 // The current ANativeWindow, or nullptr before APP_CMD_INIT_WINDOW (and
 // again after APP_CMD_TERM_WINDOW).
 ANativeWindow* GetNativeWindow();
+
+// First-run install of the game data: copies every file listed in the APK's cpge_assets.txt to
+// <internal storage>/Assets and makes internal storage the working directory, so code that opens
+// "./Assets/..." by path finds it.  Only new or changed entries are copied afterwards, so files
+// the game has since written are kept.  `keepAlive` runs between files (pump the event queue).
+bool InstallAssets(const std::function<void()>& keepAlive);
+
+// A mode of the device's own display, as reported by the system.
+struct DisplayModeInfo { int width, height, refreshHz; };
+// Every mode the screen supports (Display.getSupportedModes); empty if it cannot be queried.
+std::vector<DisplayModeInfo> GetDisplayModes();
+// Asks the system to run the screen at `hz` for the game window (Android 11+; earlier versions ignore it).  Any thread.
+void SetFrameRate(float hz);
 
 } // namespace AndroidApp
 

@@ -25,6 +25,7 @@
 21. [Performance Considerations](#performance-considerations)
 22. [Common Pitfalls](#common-pitfalls)
 23. [Complete Working Examples](#complete-working-examples)
+24. [Vector windows and HUD panels](#vector-windows-and-hud-panels)
 
 ---
 
@@ -168,6 +169,8 @@ void OnMouseWheel(int d)  { guiManager.HandleMouseWheel(d); }
 | `Standard` | Normal draggable window |
 | `Alert` | Alert/notification window |
 | `Dialog` | Non-draggable dialog (title bar drag is a no-op) |
+| `Graphic` | Explicit legacy/bitmap-backed window surface |
+| `Vector` | Animated vector-surface window; manager-owned FX background and vector button/slider/toggle skins, with the normal callback/input contract |
 
 ### `GUIWindowOverlayType`
 
@@ -355,7 +358,7 @@ After calling `GetWindow`, you can read and write these members directly:
 | Member | Type | Description |
 |---|---|---|
 | `name` | `std::string` | Lookup key; set at construction |
-| `type` | `GUIWindowType` | Standard / Alert / Dialog |
+| `type` | `GUIWindowType` | Standard / Alert / Dialog / Graphic / Vector |
 | `overlayType` | `GUIWindowOverlayType` | 2D (default) or 3D |
 | `position` | `Vector2` | Top-left screen position |
 | `size` | `Vector2` | Width × height in pixels |
@@ -1012,6 +1015,16 @@ win->onCustomRender = [weakWin](Renderer* r) {
 
 > The `onCustomRender` callback is invoked **outside** any scissor rect (the clip rect is always popped before calling it), so custom content can draw anywhere on screen without being clipped.
 
+### Vector chrome
+
+`GUIManager.h` includes `VectorRender.h` alongside `Vectors.h`, so windows can
+share the engine's vector text and stroke primitives without introducing a
+second renderer.  The Configuration window uses this path for its animated
+telemetry field, 45-degree corner ticks, pulsing selected-tab underline, and
+fade-aware neon frame.  Keep these effects bounded (a small fixed number of
+lines per frame) and derive positions from the live window position so dragging
+and all four render backends remain correct.
+
 ---
 
 ## Custom Input Extensions
@@ -1167,7 +1180,13 @@ Creates the full-screen right-side game menu panel (named `"GameMenuWindow"`) wi
 guiManager.CreateConfigWindow();
 ```
 
-Opens the tabbed System Configuration dialog (named `"ConfigWindow"`) covering Game Play, Audio, Video, Controls, and Key Mapping settings. Modal. Includes live scrolling, per-tab clip rects, a custom-rendered 3D title bar, a circular close button, and a video-restart notification flow.
+Opens the tabbed System Configuration dialog (named `"ConfigWindow"`) covering Game Play, Audio, Video, Controls, and Key Mapping settings. Modal. Since 2026-12-04 the engine uses the Vector Demo system's version of the window: it is a `GUIWindowType::Vector` window, so GUIManager draws the animated vector frame (`DrawVectorWindow`) and the controls take the vector style (gradient buttons, gold-thumb scrollbar, separators). Includes live scrolling, per-tab clip rects, a video-restart notification flow, and:
+
+* **Measured scroll range:** before the scrollbar callbacks are set, each tab's content height is raised to the bottom of its lowest control whose id has the form `tN_...` (N = tab index). Give every new row a `tN_` id so the tab can always scroll to it, and still raise the estimate constants (`kVideoRows` etc.).
+* **Enable Recording** (Game Play tab): shown on Android / macOS / iOS only (`RecordingGate::kMobileRecordingLimits`). Windows and Linux always allow recording.
+* **Render Angle** (first Video row, desktop builds only, see `RenderAngle-Example-Usage.md`): every slider step applies at once. After 5 s a 30 s "Keep this angle?" countdown (`t2_rang_cd`, Keep / Revert buttons) runs and reverts by itself if there is no answer. Close also cancels a previewed angle. While an angle is in use, a **Reset Angle** button (`btn_angle0`) calls `RenderAngleResetAndRestart()` (angle 0, save, restart). The same reset is on **Ctrl+Shift+Alt+0** in `main.cpp`. If the angle turns the screen, the window re-centres itself on the next frame.
+
+The **Video** tab is divided into ten titled groups - Display and Renderer, Camera and Field of View, Anti-Aliasing, 3D Model Management, Shadowing, Lighting and Emission, Scene Reflections, Planar Reflections, Image Adjustment, Vector System - each introduced by a gold title row (`addSep`, controls `t2_sepN_lbl`) with an animated separator bar (a travelling pulse and a pulsing end diamond) drawn by the window's `onCustomRender`; the bars follow the tab's scrolling and are skipped when scrolled out of view.
 
 ---
 
@@ -1751,3 +1770,138 @@ guiManager.CreateSaveDialog(
 ---
 
 *End of GUIManager-Example-Usage.md*
+
+### Window-open hook (panel-open sound)
+`GUIManager::s_windowOpenHook` (`void (*)(int windowType)`, nullptr = silent) is called when a GUI window is created (`CreateMyWindow`: start menu, game / difficulty selection, system configuration ...; the argument is the `GUIWindowType`) and, with -1, when a non-lite vector window (`DrawVectorWindow`) starts its open animation after not being drawn for 0.4 s.  The demo sets it (main.cpp `WinOpenSfx`) to play `Samples/hitechwinopen.wav` (`kSfxWinOpen`), skipping alerts; the Arcade Select / Game Setup panel (ArcadeMenu.inl) plays it on its own opening edge.  It runs on the opening thread and must be quick.
+
+## Panel windows and the GUI animation system
+`GUIWindowType::Panel`, `GUIManager::CreatePanelWindow`, `VectorWindowType::Panel`, the `GUIAnim` helpers, `DrawVectorScrollbar` and `DrawVectorSearchBar` are described in [HowToPlay-Example-Usage.md](HowToPlay-Example-Usage.md).
+
+## Vector windows and HUD panels
+
+All in-game chrome is drawn by the static vector kit: fill a `VectorWindowParams` and call
+`GUIManager::DrawVectorWindow(renderer, params)`. No `GUIManager` instance is needed.
+
+### The boundary between a window and a panel
+
+`GUIManager::IsVectorPanel(type)` is the single test.
+
+| | Window types | HUD panel types |
+|---|---|---|
+| Values | `Standard`, `Map`, `Menu`, `Dialog`, `Panel` | `Flat`, `Hud`, `Instrument` |
+| Meaning | Something that opens over the game | Permanent screen furniture |
+| `open` | Grows out of its centre line | `<= 0` hides it; otherwise drawn in full |
+| Rectangle | Grows into `x, y, w, h` | Exactly `x, y, w, h` (the `Hud` tab extends `screenH * 0.014` past its inner edge) |
+| Open sound (`s_windowOpenHook`) | Yes, unless `lite` or `silent` | Never |
+| `s_panelDrawnHook` (prompts keep clear) | Yes | No |
+| `intensity`, `cornerRadius`, `lite`, `bodyAlpha`, `showTab`, `silent` | Used | Ignored |
+
+`VectorWindowType::Panel` is on the **window** side despite its name: it is the animated glass
+frame, marked as an information panel. `GUIWindowType::Panel` is something else again: a managed
+window whose frame is drawn by the vector kit.
+
+Drawing either kind takes no input. Focus, z-order, dragging, modality and callbacks belong only to
+a managed `GUIWindow` (`CreateMyWindow` / `CreatePanelWindow`).
+
+### Parameters for the HUD panel types
+
+| Field | Default | Used by | Purpose |
+|---|---|---|---|
+| `fill` | `(8, 10, 20, 205)` | `Flat` | Body colour; alpha 0 = edge only |
+| `border` | `2.0f` | `Flat` | Edge thickness in pixels; 0 = no edge |
+| `mirrored` | `false` | `Hud` | `false` = top band, `true` = bottom band |
+| `screenH` | `720.0f` | `Hud` | Screen height; scales corners, tab, ticks and lamps |
+
+`accent` is the `Flat` edge colour and the tint of `Hud` and `Instrument`. `time` (seconds)
+animates `Hud` and `Instrument`.
+
+Functions:
+
+* `DrawVectorFlat(r, x, y, w, h, fill, edge, border = 2.0f)`: shorthand for `Flat`.
+* `VectorInstrumentHeader(h)`: header height of an `Instrument` of height `h`, `min(h * 0.15, 22)`.
+* `IsVectorPanel(type)`: `constexpr`, true for the HUD panel types.
+
+None of the three HUD panel types allocates.
+
+### Example: flat box and edge-only frame
+
+```cpp
+// A status box
+GUIManager::DrawVectorFlat(r, 20.0f, 600.0f, 240.0f, 90.0f, MyColor(8, 10, 20, 205), MyColor(90, 100, 140, 255));
+
+// A 1.5 px selection frame with a see-through middle
+GUIManager::DrawVectorFlat(r, x, y, w, h, MyColor(0, 0, 0, 0), MyColor(255, 215, 120, 255), 1.5f);
+```
+
+### Example: top and bottom HUD bands
+
+```cpp
+VectorWindowParams hud;
+hud.type    = VectorWindowType::Hud;
+hud.x       = W * 0.015f;   hud.w = W * 0.97f;
+hud.y       = H * 0.010f;   hud.h = H * 0.17f;     // top band
+hud.screenH = H;
+hud.accent  = MyColor(90, 190, 230, 255);
+hud.time    = hudSeconds;
+GUIManager::DrawVectorWindow(r, hud);
+
+hud.mirrored = true;                                // the same band at the bottom of the screen
+hud.y = H * 0.80f;          hud.h = H * 0.19f;
+GUIManager::DrawVectorWindow(r, hud);
+```
+
+### Example: instrument with a title
+
+```cpp
+VectorWindowParams pod;
+pod.type = VectorWindowType::Instrument;
+pod.x = x; pod.y = y; pod.w = w; pod.h = h;
+pod.accent = MyColor(70, 220, 150, 255);
+pod.time = hudSeconds;
+GUIManager::DrawVectorWindow(r, pod);
+
+const float header = GUIManager::VectorInstrumentHeader(h);
+r.DrawMyText(L"RADAR", Vector2(x + w * 0.04f, y + header * 0.2f), pod.accent, header * 0.62f);
+// gauges start at y + header + 2
+```
+
+### Example: an opening window
+
+```cpp
+VectorWindowParams win;
+win.type = VectorWindowType::Menu;
+win.x = W * 0.25f; win.y = H * 0.25f; win.w = W * 0.50f; win.h = H * 0.50f;
+win.open = GUIAnim::Clamp01(secondsSinceOpened / 0.4f);
+win.time = hudSeconds;
+GUIManager::DrawVectorWindow(r, win);
+if (win.open >= 0.9f) { /* draw the content and the DrawVectorControl rows */ }
+```
+
+### Example: a managed window with a HUD panel frame
+
+```cpp
+VectorWindowParams style;
+style.type = VectorWindowType::Flat;
+style.accent = MyColor(255, 215, 120, 255);
+if (auto win = guiManager.CreatePanelWindow("ScoreBox", Vector2(20, 20), Vector2(240, 90), style))
+{
+    win->onCustomRender = [](Renderer* r) { /* content */ };
+    win->isVisible = true;
+}
+```
+
+A HUD panel frame has no open or close animation. Use a window type when a managed window should
+grow and shrink.
+
+### Where the games use them
+
+| Game helper | Type |
+|---|---|
+| `DrawTechHudFrame` (main.cpp, shared top HUD) | `Hud` |
+| `SoDrawBottomFrame` (Soldier On, Street Thug) | `Hud`, mirrored |
+| `CrPanel` (Dungeon Crawl), `RcPanel` (Racing) | `Flat` |
+| `SoFrame` / `SxFrame` (outlines in Soldier On, Street Thug, System Explorer) | `Flat`, edge only |
+| `SxPodFrame` (System Explorer cockpit) | `Instrument` |
+
+New game code should call the engine directly rather than add another local frame helper.
+

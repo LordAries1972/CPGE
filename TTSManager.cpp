@@ -1613,6 +1613,14 @@ bool TTSManager::Initialize() {
     if (!localClass || !CheckJni(env, L"CpgeTts loadClass"))
         return fail(L"TTSManager::Initialize() - CpgeTts class not found (is classes.dex in the APK?)");
     at->ttsClass = static_cast<jclass>(env->NewGlobalRef(localClass));
+    // Bind the utterance callback explicitly: NativeActivity loads this library with dlopen, so ART never
+    // searches it for Java_... symbols and the first finished utterance would crash with UnsatisfiedLinkError.
+    const JNINativeMethod nativeMethods[] = {
+        { const_cast<char*>("nativeOnUtteranceDone"), const_cast<char*>("(Ljava/lang/String;)V"),
+          reinterpret_cast<void*>(&Java_com_ultimanium_cpge_CpgeTts_nativeOnUtteranceDone) }
+    };
+    if (env->RegisterNatives(at->ttsClass, nativeMethods, 1) != JNI_OK || !CheckJni(env, L"CpgeTts RegisterNatives"))
+        return fail(L"TTSManager::Initialize() - Could not register the CpgeTts native callback");
     // Cache the static method IDs (a missing one is a build mismatch
     // between the Java helper and this file — fail loudly, not silently).
     at->mInit = env->GetStaticMethodID(at->ttsClass, "init", "(Landroid/content/Context;)Z");

@@ -65,16 +65,24 @@ Not measured: nothing here was profiled or run, because this repository is compi
 
 ### The settings (Options > Video tab, "Vector ..." rows)
 
-All six apply **immediately** (no restart) and are saved in `GameConfig.cfg`, restored at start-up by `Configuration::loadConfig()`. Older config files without the keys load with the defaults. The keys are not part of the config checksum.
+These controls apply **immediately** (no restart) and are saved in `GameConfig.cfg`, restored at start-up by `Configuration::loadConfig()`. Older config files without the keys load with the defaults. The keys are not part of the config checksum.
 
 | Row | Config field | Range / default | Effect |
 |---|---|---|---|
 | Vector Quality | `vectorQuality` | Auto / Low / Medium / High, default Auto | Auto adapts to hold the target FPS; Low / Medium / High fix the detail at 0.25 / 0.6 / 1.0. |
+| Auto Optimise Each Game | `vectorAutoOptimizeGames` | off by default; available with Auto quality | Remembers independent game fits while the process runs and temporarily reduces cosmetic costs under sustained load. |
+| Vector Lighting | `vectorLighting` | Low / Medium / High / Ultra, default High | How finely vector shading is stepped (6 / 10 / 22 / 48 brightness steps per face, unless a game asks for its own) and how much tone it carries: a sky / ground gradient on every face, edge depth, cool blue-violet shadows and warm highlights (strength 0 / 0.5 / 1 / 1.6). The games' own lit surfaces follow it: Dungeon flags and walls are built from 1 / 2 / 3 pieces across (and 1 / 2 / 3 layers up a wall), Street Thug light pools use fewer or more nested discs and its colour snapping gets finer. Applies live (`g_vlq`, set in `VecQualityUpdate`). |
 | Target FPS | `vectorTargetFps` | 30 / 60 / 90 / 120, default 60 | Overall frame cap in every quality mode; Auto also adapts detail to this budget. |
 | Detail Distance | `vectorDetailDist` | 0.5 - 2.0, default 1.0 | How far away models keep their full detail. 2.0 = twice as far; 0.5 = dots and culling sooner. |
 | Vector Shadows | `vectorShadows` | on / off, default on | Drop shadows under models. Shadow hysteresis turns them off below detail 0.25 and on above 0.35. |
 | Explosion Particles | `vectorParticles` | 0.25 - 1.0, default 1.0 | Share of debris cubes, sparks and smoke created per blast (the effect size classes are unchanged). |
 | Vector Effects | `vectorEffects` | on / off, default on | Shock-wave rings, fireballs and smoke on top of the debris cubes. |
+
+Soldier On and Street Thug also expose **Building Map** in their startup windows (Soldier On: `Q`; Street Thug: select the row and use left/right). Compact, Large and Huge change the fixed-size map/interior generation bounds; changing the value while a game is running rebuilds the current map on the next safe update. The renderer's visible-vector capacity is 65,536 polygons so the larger districts do not truncate late submissions.
+
+Street Thug's startup window now uses the same curved, animated `GUIManager::DrawVectorWindow` panel as the System Explorer galaxy map (it grows from its centre line, then the light band sweeps it), and has a **Minimap** row (On / Off). Off hides the radar in the in-game HUD; the full TAB map is unaffected.
+
+The **Minimap** option is shared by every game that has a start window and a minimap / radar: one saved setting (`config.myConfig.showMiniMap`, JSON key `showMiniMap`, default on), read with `MiniMapOn()` and flipped with `ToggleMiniMap()` (both in main.cpp). Where it lives: Street Thug (MINIMAP row), Soldier On (`M` or click on the options page; radar), System Explorer (MINIMAP row; the cockpit RADAR screen shows "RADAR OFF"), Racing (`M` on the car-select screen; the track map / PRO radar).
 
 How a detail level (0.1 - 1.0) becomes behaviour (`VecQualityUpdate` in `main.cpp`, once per frame):
 
@@ -95,6 +103,46 @@ DX11/DX12/OpenGL/Vulkan. Fixed quality does not disable the frame cap. VSync and
 actual CPU/GPU throughput can limit achieved FPS; no current runtime capture proves
 60 FPS. See [the audio and performance audit](Vector-Audio-Performance-Audit.md)
 for the source changes, per-game sound coverage and manual verification procedure.
+
+**Optional per-game optimisation (2026-11-15, uncompiled).** In Video settings,
+select **Vector Quality: Auto**, enable **Auto Optimise Each Game**, and choose
+**Target FPS**. The switch is saved, applies live, and is disabled for fixed quality
+modes. With it off, the existing Auto detail governor remains in use.
+
+With the option on, `AdaptiveGameQuality` keeps up to 64 independent game profiles
+in fixed storage. It reuses the measured fit when returning to a game, without
+allowing a heavy game to lower another game's quality. Video context changes
+(renderer, client size, lighting, effects, particles, distance, AA or VSync) or a
+changed target invalidate the affected fit. Fits last until the process exits;
+only the preference, not the measurements, is saved to disk.
+
+The existing frame-time governor controls detail and particles. Four hysteretic
+tiers additionally cap lighting at Ultra / High / Medium / Low, scale detail
+distance by 1 / 0.85 / 0.7 / 0.5, omit shadows at the two lowest tiers, and omit
+optional vector effects at the lowest tier. User-disabled features stay disabled.
+Healthy frames cautiously restore quality; a failed upward probe increases its
+cooldown. The system changes effective drawing options, without rewriting your
+saved choices or changing mission rules, difficulty, display mode, resolution,
+VSync or GPU resources during a frame.
+
+Sampling uses raw frame intervals during foreground gameplay, excluding pause,
+options, game-menu capture, scene fades and the first frame after resuming or
+switching. Three consecutive foreground frames of 250 ms or more count as
+sustained overload; an isolated long frame does not. On Windows the adaptive
+budget respects the current monitor refresh when VSync is enabled; the refresh
+query is cached for two seconds. The selected FPS cap itself is unchanged.
+
+The reusable `MyVectorRender` path accepts the same option through
+`QualitySettings` / `UpdateQualityFromConfig`. Its caller supplies a stable game
+ID and an active-gameplay flag; platform-specific presentation ceilings can be
+supplied through `QualitySettings::targetFps`. `Quality::lighting` exposes the
+effective lighting limit to game-owned lit surfaces.
+
+Validation is static and model-based only. A manual build and per-game timing
+captures are still needed to establish achieved FPS and visual quality. Games
+whose bottleneck lies outside these cosmetic paths may remain below target.
+`python -B Scripts/validate-auto-game-quality.py` checks configuration/UI wiring,
+both render paths, sample guards, fixed storage and the tier-budget invariants.
 
 ### Where each setting reaches in the games
 
@@ -522,7 +570,7 @@ CreatureSet monsters;  BuildCreatures(monsters);             // grunt, ghost, de
 | Colour / noise | `Shade`, `LerpColor`, `Hash3`, `ValueNoise3`, `Fbm3`, `PlanetPaint` |
 | Primitives | `BuildCubeMesh`, `BuildOctahedronMesh`, `BuildDiscMesh`, `BuildBallMesh`, `BuildPuffMesh`, `BuildArrowMesh`, `BuildRockMesh`, `BuildVoxelMesh` (a mesh from an ASCII picture) |
 | Spacecraft and hardware | `BuildShipMesh`, `BuildFlameMesh`, `BuildRocketMesh`, `BuildSaucerMesh`, `BuildRaiderMesh`, `BuildWarshipMesh`, `BuildBombMesh`, `BuildFuelTankMesh`, `BuildTurretMesh`, `BuildTieMesh`, `BuildFleet` |
-| Characters and props | `BuildMutantMesh`, `BuildHumanMesh`, `BuildGhostMesh`, `BuildHumBodyMesh` / `BuildHumArmMesh` / `BuildHumLegMesh` / `BuildGunMesh` (the articulated person), `BuildPacHalfMesh`, `BuildMarbleMesh`, `BuildSpikeBallMesh`, `BuildRobotMesh`, `BuildDemonMesh`, `BuildGeneratorMesh`, `BuildChestMesh`, `BuildDeathMesh`, `BuildCreatures` |
+| Characters and props | `BuildMutantMesh`, `BuildHumanMesh`, `BuildGhostMesh`, `BuildHumBodyMesh` / `BuildHumArmMesh` / `BuildHumLegMesh` / `BuildGunMesh` (the articulated person), `BuildJumpmanBodyMesh` / `BuildJumpmanUpperArmMesh` / `BuildJumpmanForearmMesh` / `BuildJumpmanThighMesh` / `BuildJumpmanShinMesh` (the jointed Jumpman hero), `BuildPacHalfMesh`, `BuildMarbleMesh`, `BuildSpikeBallMesh`, `BuildRobotMesh`, `BuildDemonMesh`, `BuildGeneratorMesh`, `BuildChestMesh`, `BuildDeathMesh`, `BuildCreatures` |
 | Planets | `BuildPlanetMesh(subdiv, terrain)` (procedural; fills a `PlanetTerrain` so `PaintPlanet(mesh, terrain, palette)` can repaint it; subdiv 4 = 5120 faces, 5 = 20480), `BuildEarthMappedMesh(mesh, mapFile, subdiv)`, `BuildMappedPlanetMesh(mesh, mapFile, subdiv, kind)`, `BuildCloudMesh(subdiv, radius, coverage)`, `BuildHaloMesh(subdiv, radius, colour)`, `Fbm3N(p, octaves)` |
 
 Every function is documented in `VectorShapes.h` (what it builds, its size and orientation, which colours are fixed and which take the instance colour). The map-based builders take the **file path as a parameter** (`AssetsDir / "planets" / "earth_hi.rgb"` in the demo) so the library never depends on the project's asset folder. Where `main.cpp` keeps game state next to a builder - the Gyrospace planet table in `BuildGyrospacePlanets`, the creature set `g_creatures` and its short aliases `g_cGhost` ... - it is only the *storage*; the geometry code is in the library.
@@ -584,7 +632,8 @@ Keys: **1-9 and 0** pick scenes 1-10, **F1-F12** pick scenes 11-22 (F12 is the D
 
 | Game | What the demo does |
 |---|---|
-| Asteroids, Scoptiliptic | Faces the nearest target and fires only when lined up; turns tail and thrusts away when a rock / mine / chaser comes within about 3 units; shoots the saucer first. |
+| Asteroids | Predicts which rocks, saucer shots and raiders will come closest and escapes them; aims with lead at the most valuable target, saucer first. |
+| Scoptiliptic | `BotOmega` is an adapter only; the policy is `GamingAI::PilotArenaShip` (all platforms). Threat-first targeting (anything on a collision course, mines included, outranks the rest, then objective targets), led aim, no aiming through lanes, fires at anything lined up (never at a raider mine close enough to catch the ship). Movement: holding the aim is simulated against droids, mines, barrier bolts, beams, raider shots, shock rings, blasts and gravity wells; if unsafe, 16 escape burns, a retro burn and a coast are simulated with the ship's turn rate, inertia and wall / lane bounces and the safest is flown. The generic contact escape and stick smoothing are not applied to this game. |
 | Guardian, Resogun | Catches falling humans - up to **three** at once (it keeps catching the nearest falling one, then dives and lands them all) - hunts abductors that carry a captive first, matches height and faces the target before firing, smart-bombs when surrounded. |
 | Scramble | Flies a safe height above the terrain ahead and below the canyon roof, fires constantly, matches the height of air targets, bombs fuel tanks and turrets as they pass under the nose. It also **evades**: every turret / bandit shot (and each bandit, diver and saucer body) is projected to its closest approach relative to the ship and the ship sidesteps away from where it would pass; for each rocket (launched, or about to launch) it predicts the band of heights the climbing rocket will fill when it crosses the ship, and if its planned height is in that band it flies over or under it, whichever the ground / roof allows and it can reach in time. |
 | Chomper, Chomper 3D | Breadth-first search over the maze: eats the nearest pellet, avoids tiles near chasing ghosts, goes for a power pellet when a ghost is close, then chases the blue ghosts while the power-up lasts. When a chasing ghost charges straight at him down a corridor he keeps running and presses jump (X) so he hops over it (`PacDemoHopAhead` / `PacDemoJump`). |
@@ -633,6 +682,8 @@ All five are playable with a **joystick or the keyboard**, and all share the sam
 | 16 (F6) | **Marble Madness** | A random 3D hilly track: flat runs, slopes with banking, holes (one or two rows long) and acid pools. The marble rolls with slope gravity and friction (it visibly rolls: swirl-banded icosphere turned about `up x velocity`), and **Fire jumps** over holes and pools. Falling off an edge, acid, a black chasing marble or a bouncing green hopper kills you; land on an enemy to squash it. Reach the flag before the clock runs out, checkpoints every 12 rows; each track is 8 rows longer than the last (up to about 400 rows) and narrower and busier, and the clock grows with it (25 s plus roughly a second per row, tightening slightly each level). |
 | 17 (F7) | **Jumpman** | Single-screen platformer: defuse every bomb while climbing ladders and ropes (the articulated human has run, climb and jump poses). Patrolling robots (jump them), wall turrets that fire along your floor when you stand on it, falling rocks with a flashing warning marker, and a fall of more than one floor is fatal. Bombs float over the gaps too. **Every level is built randomly** (ladder and rope columns, the number, position and width of the gaps, bombs - some hanging over the gaps - robots, turret floors and sides, and the colour scheme all change) and **gets harder**: more and wider gaps, ladders further apart, more bombs, more and faster robots, up to three wall turrets and four rock droppers. |
 | 18 (F8) | **Gyrospace** | You orbit the rim (stick = along the rim) and shoot at the vanishing point. Waves spiral out of the distance on **random flight paths** (spiral turns, wobble, mirrored halves), orbit the rim shooting, then dive away. Four warps per planet, **Pluto > Neptune > Uranus > Saturn > Jupiter > Mars > Earth** (the planet in the background grows each warp), then the cycle repeats faster. The 4th warp is an armoured warship squadron. On harder waves some ships come up from the **rear**: they start far behind the player (60 units behind the ring, well behind the camera, so out of sight), rush in over about 3 s, slow as they come into view and take up their orbit; they do not fire until they are on screen (`kGyRearR`, `kGyRearTime`). Smart bomb on B. |
+
+Gyrospace uses a pure black background with 112 fixed, allocation-free 3D star lanes (`GyBack`). Stars travel from deep space toward the camera, expanding and lengthening into short perspective streaks; warp travel accelerates them. This background pass is blitted before the queued planet, rings and ships, so the planet naturally covers the distant stars instead of stars appearing across its face.
 | 19 (F9) | **Dungeon** | Gauntlet style: random mazes (depth-first carve plus extra openings). Throw axes at ghosts (fastest), grunts and fireball-throwing demons (slowest). **No monster can pass through a wall**: they find their way round the maze with a breadth-first flood fill from your tile (rebuilt only when you step onto a new tile, read by every monster). From depth 3 **DEATH** - a tall dark hooded human with glowing red eyes and a scythe, in a blood-red aura - walks in from far away: **one touch is instant death**; he takes six axe hits; bone-pile generators keep spawning them until destroyed. Health drains constantly: eat food, take treasure, find the **stairs down** (bigger maze, more generators each depth). |
 | 20 (F10) | **Spiral Tunnel** | You fly down an endless winding tunnel built from rings of panels with a spiral of colour and a helical twist, bending left/right/up/down. Drones weave, interceptors circle the wall shooting, mines sit on the wall, chargers home in, warships are armoured, and spinning barrier gates must be flown through the gap. Faster each wave. (F10 is normally a Windows system key; the window procedure swallows it.) |
 | 21 (F11) | **Morpheous** | A **top-down** space shooter over a huge 280 x 280 arena (the camera follows you; move with the stick, aim with the right stick / arrows, otherwise you shoot the way you fly). A **RADAR** at the right of the screen shows where every ship, asteroid and power pod is - anything out of range is pinned to the rim. Waves of 5 to 11 formations arrive from every direction: lines, V formations, rings that close in around you, clusters, pincers from two opposite sides, drifting asteroid fields and armoured warships; ships blow up if they hit an asteroid. Carriers drop pods: **gold pods build the ship up** through 6 stages (wing pods, twin cannons, engine nacelles, nose armour, outer wings, orbiting option drones) while its fire grows from one shot to a five-way spread plus options; blue pods give shields. A hit costs a life and strips two build stages. |
@@ -849,7 +900,7 @@ The footer shows `N polys in M draws (L LOD, C culled)` so the effect of all thi
 * **Workers and clearing land.** Trees block buildings, so the **Capital Fortress trains Workers** (you start with two). Select workers and either press **K** / the CLEAR button and click an area (every tree within about 2.4 tiles is marked with a red gem), or just right-click a tree. Each worker takes the nearest unclaimed marked tree, walks beside it, chops for about a second and the tree is gone: paths open up, the ground gets its grass colour back (only the neighbouring tiles are re-baked) and the spot can now take a building. Unreachable trees are given up with a message.
 * **Map.** A random landscape every level: water, hills, mountains, forests, short **bridges** over narrow water, and gold / copper / silver **mining spots**. Both bases start on open land (a clear 11 x 11 patch), the enemy at least about half a map away; the generator guarantees a walkable route between them (it carves a bridge / pass if needed).
 * **Economy and building.** You start with a **Capital Fortress** (it is required for everything). Buildings: **Extractor** (placed on a mining spot, pays 2.4 of that resource a second), **Barracks**, **War Factory** (needs Barracks), **Airfield** (needs Factory), **Gun Turret** (needs Barracks) and **Repair Pad** (heals units standing on it). Each costs gold / copper / silver, takes a base time to complete and shows a progress bar while it rises. Pick one from the bottom-right buttons, move the mouse (a green / red ghost shows whether the spot is valid - flat, explored land within 16 tiles of your buildings) and left-click to place; right click cancels, Shift keeps placing. Select a Barracks / Factory / Airfield and use the second button row to train units: **Rifleman**, **Medic** (heals nearby infantry and vehicles), **Scout** buggy, **Tank**, **Artillery** (long range, splash), **Fighter** and **Gunship** (aircraft). Units cost resources too and queue (up to 4 per building).
-* **Controls.** Left click selects, left drag box-selects (Shift adds); right click moves, or attacks the enemy under the cursor; the mouse wheel zooms; WASD / arrows / the screen edge scroll; **Home** or the HOME button jumps to your fortress; drag on the radar to scroll, right-click on it to send the selection there. **T** (or ATTACK) then click = attack-move, **K** (or CLEAR) then click = workers clear trees, **V** = guard, **X** = stop, **G** = form a group, **Ctrl+1-9** = assign the selection to that group, **1-9** = select a group (twice quickly = look at it). **Vehicles and aircraft must be in a group before they accept orders** (infantry can be ordered freely); a group advances together at the speed of its slowest member.
+* **Controls.** Left click selects, left drag box-selects (Shift adds); right click moves, or attacks the enemy under the cursor; hold right and drag beyond six pixels to grip and pan the battlefield without issuing an order. The mouse wheel zooms; WASD / arrows / every visible play-area edge scroll (including the bottom HUD and right-panel boundaries); **Home** or the HOME button jumps to your fortress; drag on the radar to scroll, right-click on it to send the selection there. **T** (or ATTACK) then click = attack-move, **K** (or CLEAR) then click = workers clear trees, **V** = guard, **X** = stop, **G** = form a group, **Ctrl+1-9** = assign the selection to that group, **1-9** = select a group (twice quickly = look at it). **Vehicles and aircraft must be in a group before they accept orders** (infantry can be ordered freely); a group advances together at the speed of its slowest member.
 * **Fog of war.** Unexplored land is black; explored land is dimmed; only what your units and buildings currently see is bright. The radar is fogged the same way and enemy units never appear in fog (they cannot be clicked either). The white box on the radar is exactly the part of the map the camera shows.
 * **Health bars.** Selected units and buildings show a bar above them: **green above 25 %, red below**. Buildings under construction always show a yellow progress bar; a selected production building shows its training progress.
 * **The AI.** One opponent builds in a fixed priority order (extractors, barracks, factory, repair pad, turrets, airfield, then more), trains a mix of units, sends a scout to spy on your base now and then, defends when you come near, and launches ground + air attack waves at your fortress once its army is big enough. Ground units follow a **flow field** (breadth-first distance map) built for the target tile, so they walk real paths around water, mountains, trees and buildings; one field is shared by every unit going to the same place (cached, built at most three per frame). **Each level** the AI builds and trains faster (`RtAiBuildMul`), moves faster (`RtAiSpeed`), earns more (`RtAiEco`), starts with more units and resources, and its units and buildings are a little tougher and hit harder. Destroy its Capital Fortress to win the level (+500 x level, a fresh map); lose yours and the game is over (high score table as in the other games).
@@ -1105,6 +1156,7 @@ The thunderstorm backdrop (far scene 4) draws each cloud as nine shaded puffs pi
 
 ## Hall of fame shows, enemy fire on death, Neon Arena probes (update)
 
+* **Credits crawl** (`DrawCreditsPage`, main.cpp): press the backtick key to pause the active scene and open `credits.dat` as a vector Star-Wars-style crawl. Each line is projected independently at a 45-degree tilt, shrinks and fades into depth; a `<TITLE>` prefix is hidden while its remaining text is centred, enlarged and colour-pulsed. The hall-of-fame fireworks and a seed-selected animated backdrop vary each visit. The programmer credit remains centred and animated at the bottom. Backtick returns to play.
 * **Hall of fame** (`DrawHallOfFame`, main.cpp): each showing picks from its seed one of 8 backdrops (`DrawHallBackdrop`: neon floor, tunnel, aurora, digital rain, ocean, galaxy, skyline, sunburst) and one of 8 arrival animations for the five lines, over the **three-layer streaming star-field** (`DrawHallStars`, the Space Spartans layers: far / middle / near at 8 / 20 / 46 units a second, near stars streak; a star re-enters at the far end at a new place) and **fireworks with real ballistic physics** (`DrawHallFireworks`: a climbing rocket with a spark trail, then a spinning 3D shell of sparks with drag-and-gravity closed-form motion, perspective scaling, seven shell types and a finale salvo). All stateless functions of the time and the seed (`HsRand`), no allocation. The name-entry screen shares the stars.
 * **Enemy fire vanishes on death** (`ClearEnemyFireOnDeath`, next to `ApplyScoreAwards`, called once a frame): when a scene's lives drop, that game's enemy bullet arrays (and `SrClearShots()` for the special raiders) are cleared in the same frame.
 * **Neon Arena probes** (`NeoProbe`: `mode`, `tgt`, `think`): they choose prey by priority within `kNeoProbeLeash` (26) of the ship, spread across two victims, fetch geoms when no enemy is in reach (touching one collects it), and return to orbit the ship when nothing is near or they stray beyond the leash.
@@ -1178,9 +1230,35 @@ Run `python Scripts/validate-vector-audio.py` for non-build bank/asset checks.
 
 See [Arcade setup, score/time records and Player Play-back](Arcade-Playback-Example-Usage.md) for the current shared controls, recording retention, native validation and rendering changes.
 
+## The "PLAYER PLAY-BACK" banner (uncompiled)
+
+`DrawPlaybackBanner` (main.cpp) draws the demo's "PLAYER PLAY-BACK" banner and the recorded-run name banner in every game: centred directly under the top HUD panel (about 0.24 H) with letters 0.027 H high (a little smaller than the old 0.032 H). Every vector text routine (`VDrawStrokes`, `DrawVectorBanner`, `SoVecLabel`) reports its box with `PbNote`; if any text falls inside the strip the banner occupies, or about three letter heights below it, the banner fades out quickly and returns (slowly) only after the area has stayed clear for 0.35 s. The banner never reports itself (`g_pbSelf`). Vector text drawn by other routines (for example `DrawHallText`) does not take part in the check.
+
 ## Mesh tools and the procedural ship generator (merged 2026-11-19, uncompiled)
 
 In `VectorShapes` (namespace `MyShapes`):
 * `Mesh BevelMesh(const Mesh& src, float inset = 0.10f, float lift = 0.010f)` - a rounded-edge twin of any mesh: each large face gets an inset, raised inner copy and one chamfer quad per edge whose normal leans outward, so the lighting rolls off round every edge. About four times the faces: draw it near the camera and the plain mesh far away.
 * `void FindStrobePoints(const Mesh&, MyVector& port, MyVector& starboard, MyVector& top)` - the most port, most starboard and highest vertices (wing tips and fin) for navigation / strobe lights.
 * `void BuildProceduralShip(int design, int variant, unsigned seed, Mesh& out, std::vector<FleetEngine>& engines)` - ten designs (needle, delta, twin-boom, wedge, gunboat, carrier, hauler, interceptor, cruiser, saucer) in four variants; the hull is lofted from superelliptic sections, with a canopy, swept tapered wings and gun barrels, nacelles or cargo pods, and glowing nozzles registered in `engines` so a renderer can animate a flame at each. Deterministic for a seed.
+
+## Shared game helpers (ArcadeShared.inl)
+
+`ArcRgb`, `ArcMixCol`, `ArcCloseCol`, `ArcAngDiff`, `ArcHash2`, `ArcPadEdge`, `ArcRect`, `ArcYawRot`, `ArcBall`, and `ArcHover` (in SoldierOnPlay.inl).
+Each replaced identical per-game copies. When a second game needs a helper, move it here.
+
+## Vector system sync with the master CPGE (2026-12-03, uncompiled)
+
+Both projects now carry the same `VectorRender`, `VectorShapes` and `Vectors` files.  New or merged routines:
+
+* **`MyVR::MyVectorRender::Flush` - radix painter's sort.**  Frames of 512+ faces are sorted far-to-near by an LSD radix sort (three 11 / 11 / 10-bit passes over a packed 64-bit
+  depth+index key, static buffers grown once), about 3-5x faster than `std::sort` on big frames and stable, so equal depths keep their submission order exactly as before.  Smaller
+  frames keep `std::sort`.  No API change.
+* **`MyVR::DrawThickSegment(r, x0, y0, x1, y1, width, colour)`** - a thick line as ONE filled quad (alpha through the colour); the games' `HudSeg`.
+* **`MyVR::DrawCloud2D(r, cx, cy, w, seed, lit, shade, alpha)`** - a cumulus cloud for 2D backdrops in 6 batched fills (haze, underside, body, sunlit tops, highlights, flat base);
+  the Racing sky's cloud.  Static buffers, no allocation.
+* **`MyVectorText` symbols** - `Glyph` holds up to 12 strokes; `GetGlyph` maps lower case to the capitals and falls back to `GetSymbolGlyph` for
+  `! @ # $ % ^ & * ( ) _ + = < > ; ' " / ? ~` and the backtick (from the master).  Text that used to skip lower case or symbols now draws them.
+* **`MyShapes`** - `Mesh BevelMesh(const Mesh&, float inset, float lift)` (returns a bevelled copy), `FindStrobePoints` and `BuildProceduralShip` (from the master) sit beside this
+  project's in-place `void BevelMesh(Mesh&, float maxWidth)`.  Every existing call passes a non-const mesh with one width, so it keeps resolving to the in-place version.
+
+The games in `main.cpp` still use their own copies (`HudSeg`, `DrawCloud2D`, the painter in `namespace VectorDemo`); new code should call the `MyVR` versions.

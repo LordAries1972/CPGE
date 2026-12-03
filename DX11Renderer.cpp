@@ -91,9 +91,14 @@ void DX11Renderer::Initialize(HWND hwnd, HINSTANCE hInstance) {
     iOrigWidth  = config.myConfig.resolutionWidth;
     iOrigHeight = config.myConfig.resolutionHeight;
 
+    // Render Angle is fixed for this renderer's lifetime (a change in the Video tab restarts video).  Latch it BEFORE the
+    // swap chain so CreateRenderTargetViews() / CreateDirect2DResources() already target the canvas.
+    m_angle = RenderAngle::Latch(config.myConfig.renderAngle);
+
     // Initilize Direct2D & Direct3D 11 Device and Swap Chain
     CreateDeviceAndSwapChain(hwnd);
     CreateDirect2DResources();
+    SyncRenderAngleTargets();                                       // iOrigWidth / iOrigHeight = canvas before the camera is set up below
     CreateRenderTargetViews();
     ChooseMsaaSampleCount();            // Before the depth buffer + pipeline states, which depend on the sample count
     CreateDepthStencilBuffer();
@@ -287,6 +292,7 @@ bool DX11Renderer::Place2DBlitObjectToQueue(BlitObj2DIndexType iIndex, BlitPhase
 
 void DX11Renderer::Blit2DObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     // Check if the object is valid
     if (int(iIndex) < 0 || int(iIndex) > MAX_TEXTURE_BUFFERS)
     {
@@ -327,6 +333,7 @@ void DX11Renderer::Blit2DObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY,
 
 void DX11Renderer::Blit2DObjectToSizeWithAlpha(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight, float alpha)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     // Validate index
     if (int(iIndex) < 0 || int(iIndex) > MAX_TEXTURE_BUFFERS)
         return;
@@ -355,6 +362,7 @@ void DX11Renderer::Blit2DObjectToSizeWithAlpha(BlitObj2DIndexType iIndex, int iX
 
 void DX11Renderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     // Check if the object is valid
 	if (int(iIndex) < 0 || int(iIndex) > MAX_TEXTURE_BUFFERS)
 	{
@@ -392,6 +400,7 @@ void DX11Renderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
 //-------------------------------------------------------------------------------------------------
 void DX11Renderer::Blit2DColoredPixel(int x, int y, float pixelSize, XMFLOAT4 color)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || threadManager.threadVars.bIsResizing.load()) return;
 
     // m_pixelBrush is a member reset during D2D cleanup (Resize/Cleanup), so it is
@@ -411,6 +420,7 @@ void DX11Renderer::Blit2DColoredPixel(int x, int y, float pixelSize, XMFLOAT4 co
 
 void DX11Renderer::Blit2DObjectAtOffset(BlitObj2DIndexType iIndex, int iBlitX, int iBlitY, int iXOffset, int iYOffset, int iTileSizeX, int iTileSizeY)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     // Check if the object is valid
     if (int(iIndex) < 0 || int(iIndex) > MAX_TEXTURE_BUFFERS)
     {
@@ -453,6 +463,7 @@ void DX11Renderer::Blit2DObjectAtOffset(BlitObj2DIndexType iIndex, int iBlitX, i
 // At zoomFactor 0.0 the full image is shown; at 0.75 only the centre 25% (per axis) is shown, scaled to fill the dest rect.
 void DX11Renderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, int iDestY, int iDestW, int iDestH, float zoomFactor)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (int(iIndex) < 0 || int(iIndex) >= MAX_TEXTURE_BUFFERS) return;
 
     ComPtr<ID2D1Bitmap>       bitmap = m_d2dTextures[int(iIndex)];
@@ -489,6 +500,7 @@ void DX11Renderer::Blit2DWrappedObjectAtOffset(
     int iTileSizeX,
     int iTileSizeY)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (int(iIndex) < 0 || int(iIndex) >= MAX_TEXTURE_BUFFERS) return;
 
     ComPtr<ID2D1Bitmap>       bitmap = m_d2dTextures[int(iIndex)];
@@ -553,6 +565,7 @@ void DX11Renderer::Blit2DWrappedObjectAtOffset(
 // Tiles-per-row is derived from the atlas bitmap width / iTileSizeX.
 void DX11Renderer::Blit2DAtlasTile(BlitObj2DIndexType iIndex, int iTileIndex, int iTileSizeX, int iTileSizeY, int iDestX, int iDestY)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (int(iIndex) < 0 || int(iIndex) >= MAX_TEXTURE_BUFFERS) return;
     if (iTileIndex < 0 || iTileSizeX <= 0 || iTileSizeY <= 0) return;
 
@@ -588,6 +601,7 @@ void DX11Renderer::Blit2DAtlasTile(BlitObj2DIndexType iIndex, int iTileIndex, in
 // it). reverseDirection=false travels left->right, true travels right->left.
 void DX11Renderer::Blit2DScrollingObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight, float scrollFraction, bool reverseDirection)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (int(iIndex) < 0 || int(iIndex) >= MAX_TEXTURE_BUFFERS) return;
 
     ComPtr<ID2D1Bitmap>       bitmap = m_d2dTextures[int(iIndex)];
@@ -729,6 +743,7 @@ void DX11Renderer::Cleanup() {
 
         // Release Direct3D render target and depth resources.
         m_renderTargetView.Reset();
+        m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
         m_depthStencilView.Reset();
         m_depthStencilBuffer.Reset();
         m_msaaRTV.Reset();
@@ -739,6 +754,7 @@ void DX11Renderer::Cleanup() {
         m_msaaBlitPS.Reset();
         m_msaaBlitDS.Reset();
         m_msaaBlitRS.Reset();
+        Gpu2DRelease();
 
         // Release pipeline state objects and constant buffers.
         m_wireframeState.Reset();
@@ -936,8 +952,13 @@ void DX11Renderer::CreateDirect2DResources() {
     }
 
     // Obtain DXGI surface from swap chain
+    // Render Angle: D2D draws into the canvas (not the swap-chain buffer) while an angle is latched.
     ComPtr<IDXGISurface1> dxgiSurface;
-    hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&dxgiSurface));
+    {
+        ComPtr<ID3D11Texture2D> frameTex;
+        hr = GetFrameBuffer(frameTex);
+        if (SUCCEEDED(hr)) hr = frameTex.As(&dxgiSurface);
+    }
     if (FAILED(hr)) {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"Failed to get DXGI surface from swap chain");
         ThrowError("Failed to get DXGI surface from swap chain");
@@ -1088,6 +1109,7 @@ void DX11Renderer::DrawRectangle(const Vector2& position, const Vector2& size, c
     std::lock_guard<std::mutex> lock(s_renderMutex);
 #endif
     if (is2D) {
+        if (m_gpu2d) { Gpu2DRectangle(position, size, color); return; }
         if (!m_d2dRenderTarget) return;
         DirectX::XMFLOAT4 c = ConvertColor(color.r, color.g, color.b, color.a);
         if (!m_pixelBrush)
@@ -1122,6 +1144,7 @@ void DX11Renderer::DrawRectangle(const Vector2& position, const Vector2& size, c
 }
 
 void DX11Renderer::DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled) {
+    if (m_gpu2d) { Gpu2DEllipse(center.x, center.y, radius, radius, 0.0f, color, filled); return; }
     if (!m_d2dRenderTarget) return;
     float fr = color.r / 255.0f, fg = color.g / 255.0f, fb = color.b / 255.0f, fa = color.a / 255.0f;
     if (!m_pixelBrush)                                                       // the shared brush: recolouring it is far cheaper than creating a COM brush for every circle
@@ -1141,6 +1164,7 @@ void DX11Renderer::DrawCircle(const Vector2& center, float radius, const MyColor
 // Antialiasing is switched off for the fill so neighbouring faces of a mesh meet without the
 // background-coloured seams that per-edge AA would leave between them.
 void DX11Renderer::DrawFilledPolygon(const Vector2* points, int count, const MyColor& color) {
+    if (m_gpu2d) { Gpu2DPolygon(points, count, color); return; }
     if (!points || count < 3 || !m_d2dRenderTarget || !m_d2dFactory) return;
     if (count > 32) count = 32;                                              // fixed stack buffer; faces are small convex polys
 
@@ -1173,6 +1197,7 @@ void DX11Renderer::DrawFilledPolygon(const Vector2* points, int count, const MyC
 // Batched fill: all polygons share one colour, so they become ONE path geometry (many figures) and ONE FillGeometry.
 // A native ellipse fill (no path geometry): rotated through the render target's transform, which is restored afterwards.
 void DX11Renderer::DrawFilledEllipse(float cx, float cy, float rx, float ry, float rotRad, const MyColor& color, int) {
+    if (m_gpu2d) { Gpu2DEllipse(cx, cy, rx, ry, rotRad, color, true); return; }
     if (!m_d2dRenderTarget) return;
     DirectX::XMFLOAT4 c = ConvertColor(color.r, color.g, color.b, color.a);
     if (!m_pixelBrush)
@@ -1195,6 +1220,7 @@ void DX11Renderer::DrawFilledEllipse(float cx, float cy, float rx, float ry, flo
 }
 
 void DX11Renderer::DrawFilledPolygonBatch(const Vector2* const* polys, const int* counts, int n, const MyColor& color) {
+    if (m_gpu2d) { if (polys && counts) for (int i = 0; i < n; ++i) Gpu2DPolygon(polys[i], counts[i], color); return; }
     if (!polys || !counts || n <= 0 || !m_d2dRenderTarget || !m_d2dFactory) return;
     ComPtr<ID2D1PathGeometry> pathGeometry;
     if (FAILED(m_d2dFactory->CreatePathGeometry(&pathGeometry)) || !pathGeometry) return;
@@ -1239,6 +1265,7 @@ void DX11Renderer::DrawFilledPolygonBatch(const Vector2* const* polys, const int
 
 void DX11Renderer::DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
                               const MyColor& color, float thickness, bool is2D) {
+    if (m_gpu2d) { if (is2D) Gpu2DCurve(startX, startY, ctrlX, ctrlY, endX, endY, color, thickness); return; }
     if (!is2D || !m_d2dRenderTarget || !m_d2dFactory) return;
 
     ComPtr<ID2D1PathGeometry> pathGeometry;
@@ -1272,16 +1299,21 @@ void DX11Renderer::DrawCurve(float startX, float startY, float ctrlX, float ctrl
 
 void DX11Renderer::PushClipRect(float x, float y, float w, float h) {
     if (!m_d2dRenderTarget) return;
-    m_d2dRenderTarget->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h),
-                                           D2D1_ANTIALIAS_MODE_ALIASED);
+    Gpu2DFlush();                                                            // shapes queued so far belong to the previous clip
+    const D2D1_RECT_F rect = D2D1::RectF(x, y, x + w, y + h);
+    m_d2dRenderTarget->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    m_g2ClipRects.push_back(rect);                                           // remembered: a GPU flush applies it as a scissor
 }
 
 void DX11Renderer::PopClipRect() {
     if (!m_d2dRenderTarget) return;
+    Gpu2DFlush();                                                            // shapes queued inside the clip are drawn under it
     m_d2dRenderTarget->PopAxisAlignedClip();
+    if (!m_g2ClipRects.empty()) m_g2ClipRects.pop_back();
 }
 
 void DX11Renderer::DrawMyTextCentered(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, float controlWidth, float controlHeight, bool /*bold*/) {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || !m_dwriteFactory) return;
     if (text.empty() || FontSize <= 0.0f) return;
 
@@ -1322,6 +1354,7 @@ void DX11Renderer::DrawMyTextCentered(const std::wstring& text, const Vector2& p
 }
 
 void DX11Renderer::DrawMyText(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize) {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || !m_dwriteFactory) return;
     if (text.empty() || FontSize <= 0.0f) return;
 
@@ -1342,6 +1375,7 @@ void DX11Renderer::DrawMyText(const std::wstring& text, const Vector2& position,
 }
 
 void DX11Renderer::DrawMyText(const std::wstring& text, const Vector2& position, const Vector2& size, const MyColor& color, const float FontSize) {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || !m_dwriteFactory) return;
     if (text.empty() || FontSize <= 0.0f) return;
 
@@ -1363,6 +1397,7 @@ void DX11Renderer::DrawMyText(const std::wstring& text, const Vector2& position,
 
 void DX11Renderer::DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color,
     const float FontSize, const std::wstring& fontName) {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || !m_dwriteFactory) return;
     if (text.empty() || FontSize <= 0.0f) return;
 
@@ -1385,6 +1420,7 @@ void DX11Renderer::DrawMyTextWithFont(const std::wstring& text, const Vector2& p
 void DX11Renderer::DrawMyTextStyled(const std::wstring& text, const Vector2& position,
     const MyColor& color, const TextRenderStyle& style)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!m_d2dRenderTarget || !m_dwriteFactory) return;
     if (text.empty() || style.fontSize <= 0.0f) return;
 
@@ -1438,6 +1474,7 @@ void DX11Renderer::DrawMyTextStyled(const std::wstring& text, const Vector2& pos
 }
 
 void DX11Renderer::DrawTexture(int textureIndex, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
 #ifdef RENDERER_IS_THREAD
     std::lock_guard<std::mutex> lock(s_renderMutex);
 #endif
@@ -1489,6 +1526,7 @@ void DX11Renderer::RendererName(std::string sThisName)
 //DrawVideoFrame method
 void DX11Renderer::DrawVideoFrame(const Vector2& position, const Vector2& size, const MyColor& tintColor, ComPtr<ID3D11Texture2D> videoTexture)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     // Early exit if no valid texture
     if (!videoTexture || !m_d2dRenderTarget || !m_d3dContext) {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"Missing D2D resources in DrawVideoFrame");
@@ -1561,6 +1599,7 @@ void DX11Renderer::DrawVideoFrame(const Vector2& position, const Vector2& size, 
 void DX11Renderer::DrawVideoFrameFromCPU(const Vector2& position, const Vector2& size,
     const MyColor& tintColor, const BYTE* pPixels, UINT width, UINT height, UINT rowPitch)
 {
+    Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
     if (!pPixels || !m_d2dRenderTarget || width == 0 || height == 0)
     {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"DrawVideoFrameFromCPU: Invalid parameters");
@@ -1745,6 +1784,7 @@ bool DX11Renderer::Resize(uint32_t width, uint32_t height)
         #endif
 
         m_renderTargetView.Reset();
+        m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
         m_depthStencilView.Reset();
         m_depthStencilBuffer.Reset();
 
@@ -1765,7 +1805,7 @@ bool DX11Renderer::Resize(uint32_t width, uint32_t height)
         #endif
 
         ComPtr<ID3D11Texture2D> backBuffer;
-        hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        hr = GetFrameBuffer(backBuffer);
         if (FAILED(hr)) {
             debug.logDiagMessage(LogLevel::LOG_CRITICAL, L"[RESIZE] Failed to get new back buffer: 0x%08X", hr);
             throw std::runtime_error("Failed to retrieve new back buffer");
@@ -2278,7 +2318,7 @@ void DX11Renderer::UnloadTexture(int textureIndex, bool is2D) {
 void DX11Renderer::CreateRenderTargetViews() {
     // Get the back buffer from the swap chain
     ComPtr<ID3D11Texture2D> backBuffer;
-    HRESULT hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    HRESULT hr = GetFrameBuffer(backBuffer);
     if (FAILED(hr)) {
         ThrowError("Failed to get back buffer from swap chain.");
         return;
@@ -2500,7 +2540,7 @@ void DX11Renderer::BeginMsaaScenePass()
     if (!UsingMsaa() || !m_d3dContext || !m_swapChain) { BindMainRenderTargets(); return; }
 
     ComPtr<ID3D11Texture2D> backBuffer;
-    if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))))
+    if (FAILED(GetFrameBuffer(backBuffer)))
     {
         BindMainRenderTargets();
         return;
@@ -2551,6 +2591,222 @@ void DX11Renderer::BeginMsaaScenePass()
     ctx->OMSetBlendState(oldBlend.Get(), oldBlendFactor, oldSampleMask);
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Render Angle (see RenderAngle.h)
+// ---------------------------------------------------------------------------------------------------
+
+// Every place that used to fetch swap-chain buffer 0 to DRAW into calls this instead.  At angle 0 it is exactly the old
+// GetBuffer(0).  With an angle latched it returns the canvas texture, (re)creating it whenever the swap-chain size
+// changed (only on resize / mode switch - steady-state frames just compare two sizes), and makes sure the RTV on the
+// real back buffer used by PresentRenderAngle() exists.  If the canvas cannot be created the angle is dropped to 0
+// for the rest of this run so the game still renders (un-rotated) instead of going black.
+HRESULT DX11Renderer::GetFrameBuffer(ComPtr<ID3D11Texture2D>& out)
+{
+    ComPtr<ID3D11Texture2D> back;
+    HRESULT hr = m_swapChain ? m_swapChain->GetBuffer(0, IID_PPV_ARGS(&back)) : E_FAIL;
+    if (FAILED(hr) || m_angle == 0) { out = back; return hr; }
+
+    D3D11_TEXTURE2D_DESC bd = {};
+    back->GetDesc(&bd);
+    UINT cw = 0, ch = 0;
+    RenderAngle::CanvasSize<UINT>(bd.Width, bd.Height, cw, ch);
+
+    if (!m_angleCanvasTex || m_angleCanvasW != cw || m_angleCanvasH != ch)
+    {
+        m_angleCanvasSRV.Reset();
+        m_angleCanvasTex.Reset();
+
+        D3D11_TEXTURE2D_DESC cd = {};
+        cd.Width            = cw;
+        cd.Height           = ch;
+        cd.MipLevels        = 1;
+        cd.ArraySize        = 1;
+        cd.Format           = bd.Format;                                       // same as the swap chain (B8G8R8A8 for D2D)
+        cd.SampleDesc.Count = 1;
+        cd.Usage            = D3D11_USAGE_DEFAULT;
+        cd.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT chr = m_d3dDevice->CreateTexture2D(&cd, nullptr, &m_angleCanvasTex);
+        if (SUCCEEDED(chr)) chr = m_d3dDevice->CreateShaderResourceView(m_angleCanvasTex.Get(), nullptr, &m_angleCanvasSRV);
+        if (FAILED(chr))
+        {
+            debug.logDebugMessage(LogLevel::LOG_ERROR, L"DX11Renderer: Render Angle canvas %ux%u failed (0x%08X) - rendering unrotated.", cw, ch, chr);
+            m_angleCanvasSRV.Reset();
+            m_angleCanvasTex.Reset();
+            m_angle = RenderAngle::Latch(0);
+            out = back;
+            return hr;
+        }
+        m_angleCanvasW = cw;
+        m_angleCanvasH = ch;
+    }
+
+    m_anglePresentW = bd.Width;
+    m_anglePresentH = bd.Height;
+    RenderAngle::SetPresentSize(static_cast<int>(bd.Width), static_cast<int>(bd.Height));     // for the pointer mapping
+    if (!m_anglePresentRTV)
+        m_d3dDevice->CreateRenderTargetView(back.Get(), nullptr, &m_anglePresentRTV);
+
+    out = m_angleCanvasTex;
+    return S_OK;
+}
+
+// Called at the top of every frame (inside the exclusive render lock).  The resize / display-mode paths size their
+// depth buffer, viewport, iOrigWidth / iOrigHeight and camera from the PHYSICAL window; when rotated those must follow
+// the canvas instead.  Steady state is two compares; the rebuild only runs on the first frame after a size change.
+void DX11Renderer::SyncRenderAngleTargets()
+{
+    if (m_angle == 0 || !m_angleCanvasTex) return;
+    const int cw = static_cast<int>(m_angleCanvasW), ch = static_cast<int>(m_angleCanvasH);
+    if (m_renderTargetWidth != cw || m_renderTargetHeight != ch)
+    {
+        m_renderTargetWidth  = cw;
+        m_renderTargetHeight = ch;
+        CreateDepthStencilBuffer();                                             // also rebuilds the MSAA targets at canvas size
+        SetupViewport();
+        BindMainRenderTargets();
+    }
+    if (static_cast<int>(iOrigWidth) != cw || static_cast<int>(iOrigHeight) != ch)
+    {
+        iOrigWidth  = cw;
+        iOrigHeight = ch;
+        // The camera gets the canvas aspect (portrait at 90 / 270).  config.myConfig.aspectRatio is left alone: it
+        // describes the physical display and is saved to GameConfig.cfg.
+        myCamera.UpdateResolution(static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), static_cast<float>(cw) / static_cast<float>(ch));
+    }
+}
+
+// LIVE Render Angle change (the Video tab previews the angle as it is chosen; Close puts the old one back).  Runs at the top of a frame on the
+// render thread.  The window / swap chain size does NOT change, so the full Resize path (ResizeBuffers, D2D device rebuild, several named
+// locks) is not used - it could give up on a lock and leave the picture unrotated.  Only what points at the frame buffer is rebuilt, in place:
+//   the 3D render target view, depth / MSAA, viewport, and the Direct2D render target.  The new D2D target comes from the SAME factory on the
+//   SAME Direct3D device, so every 2D bitmap / brush already loaded stays valid (Direct2D shares resources between DXGI surface render targets of
+//   one device and factory) and nothing has to be reloaded.
+// s_renderMutex keeps the loader thread's texture loads (LoadTexture / UnloadTexture lock it) out while the target is swapped.
+void DX11Renderer::ApplyRenderAngleChange()
+{
+    std::lock_guard<std::mutex> guard(s_renderMutex);
+    m_angle = RenderAngle::Get();
+    if (!m_swapChain || !m_d3dDevice || !m_d3dContext || !m_d2dFactory) return;
+    try
+    {
+        // 1. Drop everything that refers to the old frame buffer (the old canvas, or the swap-chain buffer).
+        m_d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView* nullSRV = nullptr;
+        m_d3dContext->PSSetShaderResources(0, 1, &nullSRV);
+        m_pixelBrush.Reset();                                                   // re-created on first use (as after a resize)
+        m_videoBitmap.Reset();                                                  // tied to the D2D target (the movie player re-creates it)
+        m_d2dRenderTarget.Reset();
+        dxgiSurface.Reset();
+        m_renderTargetView.Reset();
+        m_anglePresentRTV.Reset();
+        m_anglePS.Reset();                                                      // the rotate shader has the old angle compiled in
+        m_angleCanvasSRV.Reset();
+        m_angleCanvasTex.Reset();
+        m_angleCanvasW = m_angleCanvasH = 0;
+        m_d3dContext->Flush();
+
+        // 2. The frame buffer for the new angle (GetFrameBuffer: a new canvas, or the swap-chain buffer at 0 deg) and its RTV.
+        //    CreateRenderTargetViews sets m_renderTargetWidth / Height from it; depth, MSAA and the viewport follow that size.
+        CreateRenderTargetViews();
+        CreateDepthStencilBuffer();
+        SetupViewport();
+        BindMainRenderTargets();
+
+        // 3. A new Direct2D render target on the same surface.
+        ComPtr<ID3D11Texture2D> frameTex;
+        ComPtr<IDXGISurface1>   surface;
+        HRESULT hr = GetFrameBuffer(frameTex);
+        if (SUCCEEDED(hr)) hr = frameTex.As(&surface);
+        if (SUCCEEDED(hr))
+        {
+            const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                0, 0, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);       // the same properties as CreateDirect2DResources
+            ComPtr<ID2D1RenderTarget> rt;
+            hr = m_d2dFactory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &rt);
+            if (SUCCEEDED(hr)) m_d2dRenderTarget = rt;
+        }
+        if (FAILED(hr))
+            debug.logDebugMessage(LogLevel::LOG_ERROR, L"[DX11Renderer] Render Angle change: Direct2D target failed (0x%08X)", static_cast<unsigned int>(hr));
+
+        // 4. The game screen is the new frame buffer: portrait at 90 / 270, the window size at 0 / 180.
+        iOrigWidth  = m_renderTargetWidth;
+        iOrigHeight = m_renderTargetHeight;
+        if (m_renderTargetWidth > 0 && m_renderTargetHeight > 0)
+            myCamera.UpdateResolution(static_cast<uint32_t>(m_renderTargetWidth), static_cast<uint32_t>(m_renderTargetHeight),
+                                      static_cast<float>(m_renderTargetWidth) / static_cast<float>(m_renderTargetHeight));
+        debug.logDebugMessage(LogLevel::LOG_INFO, L"[DX11Renderer] Render Angle changed live to %d (game screen %dx%d)", m_angle, m_renderTargetWidth, m_renderTargetHeight);
+    }
+    catch (const std::exception& e)
+    {
+        debug.logDiagMessage(LogLevel::LOG_ERROR, L"[DX11Renderer] Render Angle change failed: %hs", e.what());
+    }
+}
+
+// Rotated copy of the finished canvas into the real back buffer.  Runs after D2D EndDraw and BEFORE the recorders
+// capture, so recordings show the rotated picture.  One full-screen triangle, Load() of the exact source texel (the
+// canvas and the window have the same pixel count, so no filtering is needed).
+void DX11Renderer::PresentRenderAngle()
+{
+    if (m_angle == 0 || !m_angleCanvasSRV || !m_anglePresentRTV || !m_d3dContext) return;
+    if (!CreateMsaaBlitResources()) return;                                     // shared full-screen VS + no-depth / no-cull states
+
+    if (!m_anglePS)
+    {
+        // ANGLE is baked in at compile time (the angle never changes while this renderer lives), so the shader has no
+        // constant buffer and no branches.  GetDimensions gives the canvas size.
+        static const char kPS[] =
+            "Texture2D<float4> canvasTex : register(t0);\n"
+            "float4 main(float4 pos : SV_Position) : SV_Target\n"
+            "{\n"
+            "    uint cw, ch; canvasTex.GetDimensions(cw, ch);\n"
+            "    int2 p = int2(pos.xy);\n"
+            "#if ANGLE == 1\n"
+            "    int2 c = int2(p.y, (int)ch - 1 - p.x);\n"                       // 90 CW : canvas top -> window right
+            "#elif ANGLE == 2\n"
+            "    int2 c = int2((int)cw - 1 - p.x, (int)ch - 1 - p.y);\n"
+            "#else\n"
+            "    int2 c = int2((int)cw - 1 - p.y, p.x);\n"                       // 270 CW: canvas top -> window left
+            "#endif\n"
+            "    return canvasTex.Load(int3(c, 0));\n"
+            "}\n";
+        char angleText[2] = { static_cast<char>('0' + m_angle), 0 };
+        const D3D_SHADER_MACRO defines[] = { { "ANGLE", angleText }, { nullptr, nullptr } };
+        ComPtr<ID3DBlob> psBlob, err;
+        HRESULT hr = D3DCompile(kPS, sizeof(kPS) - 1, "RenderAnglePS", defines, nullptr, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &err);
+        if (FAILED(hr) || FAILED(m_d3dDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_anglePS)))
+        {
+            if (err) debug.logDebugMessage(LogLevel::LOG_ERROR, L"[DX11Renderer] Render Angle PS compile error: %hs", static_cast<const char*>(err->GetBufferPointer()));
+            return;
+        }
+    }
+
+    ID3D11DeviceContext* ctx = m_d3dContext.Get();
+    D3D11_VIEWPORT vp = {};
+    vp.Width    = static_cast<float>(m_anglePresentW);
+    vp.Height   = static_cast<float>(m_anglePresentH);
+    vp.MaxDepth = 1.0f;
+
+    ctx->OMSetRenderTargets(1, m_anglePresentRTV.GetAddressOf(), nullptr);
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ctx->OMSetDepthStencilState(m_msaaBlitDS.Get(), 0);
+    ctx->RSSetState(m_msaaBlitRS.Get());
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(m_msaaBlitVS.Get(), nullptr, 0);
+    ctx->PSSetShader(m_anglePS.Get(), nullptr, 0);
+    ctx->PSSetShaderResources(0, 1, m_angleCanvasSRV.GetAddressOf());
+    ctx->Draw(3, 0);
+
+    // Unbind the canvas SRV (it is a render target again next frame) and put the canvas targets / viewport back so
+    // the next frame starts in the same state as the unrotated path.  The frame re-binds its own shaders each pass.
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nullSRV);
+    SetupViewport();
+    BindMainRenderTargets();
+}
+
 // End of the MSAA 3D pass: resolve into the back buffer (overwrites it; the background was blitted into the
 // MSAA target, so nothing is lost) and rebind the back buffer without depth for the D2D overlay / fade passes.
 void DX11Renderer::ResolveMsaaScenePass()
@@ -2558,7 +2814,7 @@ void DX11Renderer::ResolveMsaaScenePass()
     if (!UsingMsaa() || !m_d3dContext || !m_swapChain) return;
 
     ComPtr<ID3D11Texture2D> backBuffer;
-    if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) return;
+    if (FAILED(GetFrameBuffer(backBuffer))) return;
 
     ID3D11DeviceContext* ctx = m_d3dContext.Get();
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -3286,6 +3542,7 @@ bool DX11Renderer::SetFullScreen(void)
         WaitForGPUToFinish();
 
         m_renderTargetView.Reset();                                             // Release 3D render target
+        m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
         m_depthStencilView.Reset();                                             // Release depth stencil view
         m_depthStencilBuffer.Reset();                                           // Release depth stencil buffer
 
@@ -3308,7 +3565,7 @@ bool DX11Renderer::SetFullScreen(void)
 
         // Recreate render target view
         ComPtr<ID3D11Texture2D> backBuffer;
-        hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        hr = GetFrameBuffer(backBuffer);
         if (FAILED(hr)) {
             debug.logLevelMessage(LogLevel::LOG_ERROR, L"[RENDERER] Failed to get back buffer after borderless resize");
             threadManager.threadVars.bIsResizing.store(false);
@@ -3597,6 +3854,7 @@ bool DX11Renderer::SetFullExclusive(uint32_t width, uint32_t height)
         WaitForGPUToFinish();
 
         m_renderTargetView.Reset();     // Release 3D render target
+        m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
         m_depthStencilView.Reset();     // Release depth stencil view
         m_depthStencilBuffer.Reset();   // Release depth stencil buffer
 
@@ -3637,7 +3895,7 @@ bool DX11Renderer::SetFullExclusive(uint32_t width, uint32_t height)
 
         // Recreate render target view after buffer resize
         ComPtr<ID3D11Texture2D> backBuffer;
-        hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        hr = GetFrameBuffer(backBuffer);
         if (FAILED(hr)) {
             // Log error if getting back buffer fails
             debug.logLevelMessage(LogLevel::LOG_ERROR, L"[RENDERER] Failed to get back buffer after resize");
@@ -3825,8 +4083,13 @@ bool DX11Renderer::SetWindowedScreen(void)
         }
 
         // Get appropriate window dimensions from stored values
-        UINT windowedWidth = prevWindowedWidth > 0 ? prevWindowedWidth : static_cast<UINT>(config.myConfig.resolutionWidth);
-        UINT windowedHeight = prevWindowedHeight > 0 ? prevWindowedHeight : static_cast<UINT>(config.myConfig.resolutionHeight);
+        int clientW = config.myConfig.resolutionWidth, clientH = config.myConfig.resolutionHeight;
+        if (!PlaceBorderedGameWindow(hwnd, clientW, clientH)) {
+            bFullScreenTransition.store(false);
+            threadManager.threadVars.bSettingFullScreen.store(false);
+            return false;
+        }
+        const UINT windowedWidth = static_cast<UINT>(clientW), windowedHeight = static_cast<UINT>(clientH);
 
         #if defined(_DEBUG_RENDERER_)
             debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[RENDERER] Target windowed resolution: " +
@@ -3861,6 +4124,7 @@ bool DX11Renderer::SetWindowedScreen(void)
         WaitForGPUToFinish();
 
         m_renderTargetView.Reset();                                             // Release 3D render target
+        m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
         m_depthStencilView.Reset();                                             // Release depth stencil view
         m_depthStencilBuffer.Reset();                                           // Release depth stencil buffer
 
@@ -3883,7 +4147,7 @@ bool DX11Renderer::SetWindowedScreen(void)
 
         // Recreate render target view
         ComPtr<ID3D11Texture2D> backBuffer;
-        hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+        hr = GetFrameBuffer(backBuffer);
         if (FAILED(hr)) {
             debug.logLevelMessage(LogLevel::LOG_ERROR, L"[RENDERER] Failed to get back buffer after resize");
             threadManager.threadVars.bIsResizing.store(false);
@@ -3972,13 +4236,7 @@ bool DX11Renderer::SetWindowedScreen(void)
         bFullScreenTransition.store(false);
         threadManager.threadVars.bSettingFullScreen.store(false);
 
-        // Reset window size and position to center it on screen
-        RECT workArea;
-        SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0);
-        int centerX = (workArea.right - workArea.left - windowedWidth) / 2;
-        int centerY = (workArea.bottom - workArea.top - windowedHeight) / 2;
-
-        SetWindowPos(hwnd, nullptr, centerX, centerY, windowedWidth, windowedHeight, SWP_NOZORDER);
+        guiManager.OnWindowResize(windowedWidth, windowedHeight);
 
         debug.logLevelMessage(LogLevel::LOG_INFO, L"[RENDERER] Windowed mode set successfully");
 
@@ -4028,6 +4286,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
             return SetWindowedScreen();
 
         case DisplayMode::BorderlessFullscreen:
+            if (m_isExclusiveFullscreen && !SetWindowedScreen()) return false;
             return SetFullScreen();
 
         case DisplayMode::ExclusiveFullscreen:
@@ -4138,6 +4397,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
                 WaitForGPUToFinish();
 
                 m_renderTargetView.Reset();
+                m_anglePresentRTV.Reset();                                              // Render Angle: real back buffer ref must go before ResizeBuffers
                 m_depthStencilView.Reset();
                 m_depthStencilBuffer.Reset();
 
@@ -4173,7 +4433,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
 
                     HRESULT rhr = m_swapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
                     ComPtr<ID3D11Texture2D> winBuffer;
-                    if (SUCCEEDED(rhr)) rhr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&winBuffer));
+                    if (SUCCEEDED(rhr)) rhr = GetFrameBuffer(winBuffer);
                     if (SUCCEEDED(rhr)) rhr = m_d3dDevice->CreateRenderTargetView(winBuffer.Get(), nullptr, m_renderTargetView.GetAddressOf());
                     if (SUCCEEDED(rhr))
                     {
@@ -4229,7 +4489,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
 
                 // Recreate render target view from the new back buffer.
                 ComPtr<ID3D11Texture2D> backBuffer;
-                hr = m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+                hr = GetFrameBuffer(backBuffer);
                 if (FAILED(hr))
                 {
                     debug.logLevelMessage(LogLevel::LOG_ERROR, L"[RENDERER] SetDisplayMode ExclusiveFS: GetBuffer failed");
@@ -4271,8 +4531,11 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
                 iOrigWidth  = static_cast<UINT>(m_renderTargetWidth);
                 iOrigHeight = static_cast<UINT>(m_renderTargetHeight);
 
-                winMetrics.x               = 0;
-                winMetrics.y               = 0;
+                DXGI_OUTPUT_DESC outputInfo = {};
+                output->GetDesc(&outputInfo);
+                const LONG monitorX = outputInfo.DesktopCoordinates.left, monitorY = outputInfo.DesktopCoordinates.top;
+                winMetrics.x               = monitorX;
+                winMetrics.y               = monitorY;
                 winMetrics.width           = iOrigWidth;
                 winMetrics.height          = iOrigHeight;
                 winMetrics.clientWidth     = iOrigWidth;
@@ -4281,8 +4544,8 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
                 winMetrics.titleBarHeight  = 0;
                 winMetrics.isFullScreen    = true;
                 winMetrics.isBorderless    = false;
-                winMetrics.monitorFullArea = { 0, 0, static_cast<LONG>(iOrigWidth), static_cast<LONG>(iOrigHeight) };
-                winMetrics.monitorWorkArea = { 0, 0, static_cast<LONG>(iOrigWidth), static_cast<LONG>(iOrigHeight) };
+                winMetrics.monitorFullArea = { monitorX, monitorY, monitorX + static_cast<LONG>(iOrigWidth), monitorY + static_cast<LONG>(iOrigHeight) };
+                winMetrics.monitorWorkArea = winMetrics.monitorFullArea;
 
                 {
                     float ar = LookupAspectRatio(m_renderTargetWidth, m_renderTargetHeight);
@@ -4295,6 +4558,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
                 threadManager.threadVars.bSettingFullScreen.store(false);
 
                 debug.logLevelMessage(LogLevel::LOG_INFO, L"[RENDERER] SetDisplayMode: exclusive fullscreen engaged");
+                guiManager.OnWindowResize(iOrigWidth, iOrigHeight);
                 return true;
             }
             catch (const std::exception& e)
@@ -4507,5 +4771,8 @@ void* DX11Renderer::GetSwapChain()
 }
 
 #pragma warning(pop)
+
+    #define GPU2D_CLASS DX11Renderer
+    #include "DX11Gpu2D.inl"                                                     // GPU 2D fast path (BeginGpu2D / EndGpu2D)
 
 #endif

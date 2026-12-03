@@ -45,6 +45,8 @@
 #include <android/asset_manager.h>
 
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -222,9 +224,23 @@ std::string CopyAssetToCache(const std::string& assetName)
 // first, then the APK asset (a cached copy in internal storage). On
 // success, fills mc->cachePath when the copy route was used. Returns
 // false when the movie cannot be opened by any route.
+// Hand a local file to the extractor through a descriptor: setDataSource(path) goes through the media service, which
+// cannot open an app's private files.  The extractor keeps its own duplicate, so the descriptor is closed here.
+bool SetFileSource(AMediaExtractor* ex, const std::string& path)
+{
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat st {};
+    const bool ok = fstat(fd, &st) == 0 && st.st_size > 0 &&
+        AMediaExtractor_setDataSourceFd(ex, fd, 0, static_cast<off64_t>(st.st_size)) == AMEDIA_OK;
+    close(fd);
+    return ok;
+}
+
 bool OpenExtractorSource(AMediaExtractor* ex, const std::string& narrow, MovieMediaCodec* mc)
 {
-    if (AMediaExtractor_setDataSource(ex, narrow.c_str()) == AMEDIA_OK)
+    if (SetFileSource(ex, narrow))
         return true;
 
     const std::string assetName = AssetNameFromPath(narrow);
@@ -233,8 +249,7 @@ bool OpenExtractorSource(AMediaExtractor* ex, const std::string& narrow, MovieMe
     // Java-only — so a cached copy is the only asset route, even if a
     // future packaging stored the mp4 uncompressed.)
     const std::string cachePath = CopyAssetToCache(assetName);
-    if (!cachePath.empty() &&
-        AMediaExtractor_setDataSource(ex, cachePath.c_str()) == AMEDIA_OK)
+    if (!cachePath.empty() && SetFileSource(ex, cachePath))
     {
         mc->cachePath = cachePath;
         return true;
@@ -487,6 +502,14 @@ bool MoviePlayer::OpenMovieMediaCodecLocked(const std::wstring& filePath)
     //      Falls back to the native video size when there is no renderer.
     mc->outW = (m_renderer && m_renderer->iOrigWidth > 0) ? m_renderer->iOrigWidth : mc->srcW;
     mc->outH = (m_renderer && m_renderer->iOrigHeight > 0) ? m_renderer->iOrigHeight : mc->srcH;
+    // Keep the movie's shape: convert to the largest size that fits the screen; the renderer centres it (letterbox).
+    if (mc->srcW > 0 && mc->srcH > 0)
+    {
+        if (static_cast<int64_t>(mc->outW) * mc->srcH > static_cast<int64_t>(mc->outH) * mc->srcW)
+            mc->outW = static_cast<int>(static_cast<int64_t>(mc->outH) * mc->srcW / mc->srcH);
+        else
+            mc->outH = static_cast<int>(static_cast<int64_t>(mc->outW) * mc->srcH / mc->srcW);
+    }
     mc->durationSecs = (mc->durationSecs > 0.0) ? mc->durationSecs : 0.0;
     m_videoDuration = static_cast<LONGLONG>(mc->durationSecs * 10000000.0);
     m_videoWidth = static_cast<uint32_t>(mc->srcW);

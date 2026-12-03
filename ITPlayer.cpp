@@ -1,4 +1,5 @@
 #include "Includes.h"
+#include "MyRandomizer.h"
 #include "ITPlayer.h"
 #include "Debug.h"
 #include "Configuration.h"
@@ -2765,9 +2766,7 @@ double ITPlayer::Waveform(uint8_t pos, uint8_t type) const {
     case 2: // square
         return phase < 32 ? 1.0 : -1.0;
     case 3: { // random
-        static thread_local std::mt19937 rng{ std::random_device{}() };
-        static thread_local std::uniform_real_distribution<double> dist(-1.0, 1.0);
-        return dist(rng);
+        return MyRandomizer::ThreadSigned();
     }
     default: // sine
         return std::sin(static_cast<double>(phase) * (3.14159265358979323846 * 2.0 / 64.0));

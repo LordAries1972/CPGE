@@ -14,11 +14,17 @@
     #include <d2d1.h>
 #endif
 
-inline bool VectorAAEnabled() { return config.myConfig.antiAliasingEnabled; }
-inline bool VectorMSAAEnabled() { return config.myConfig.antiAliasingEnabled && config.myConfig.msaaEnabled; }
-inline float VectorSeamStroke()                                      // 0 = none (AA off, or AA on without MSAA)
+// SUSPENSION: a draw that must land on exact pixels (the INTERLEAVE overlay's 1-pixel black strips) turns the 2D anti-aliasing and the seam hairline
+// off for its own fills with a VectorAAOffScope.  Without it the MSAA seam stroke fattened every strip past its pixel row, so neighbouring dark rows
+// merged into doubled black lines.  (An inline variable: one flag shared by every renderer's translation unit.)
+inline int g_vectorAAOff = 0;
+struct VectorAAOffScope { VectorAAOffScope() { ++g_vectorAAOff; } ~VectorAAOffScope() { --g_vectorAAOff; } VectorAAOffScope(const VectorAAOffScope&) = delete; VectorAAOffScope& operator=(const VectorAAOffScope&) = delete; };
+
+inline bool VectorAAEnabled() { return config.myConfig.antiAliasingEnabled && g_vectorAAOff == 0; }
+inline bool VectorMSAAEnabled() { return config.myConfig.antiAliasingEnabled && config.myConfig.msaaEnabled && g_vectorAAOff == 0; }
+inline float VectorSeamStroke()                                      // 0 = none (AA off, or AA on without MSAA, or suspended)
 {
-    if (!config.myConfig.antiAliasingEnabled || !config.myConfig.msaaEnabled) return 0.0f;
+    if (!config.myConfig.antiAliasingEnabled || !config.myConfig.msaaEnabled || g_vectorAAOff != 0) return 0.0f;
     const int s = config.myConfig.msaaSamples;
     return (s >= 8) ? 1.1f : ((s >= 4) ? 0.8f : 0.5f);
 }

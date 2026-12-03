@@ -1,7 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 
 // Constant-cost, allocation-free feedback from measured frame time. This learns the
 // actual scene/system budget rather than guessing detail from a CPU/GPU model name.
@@ -9,6 +12,9 @@
 class AdaptiveQuality
 {
 public:
+    // Pause sampling without discarding the measured fit or failed-probe cooldown.
+    void Suspend() { m_ema = m_bad = m_good = 0.0f; }
+
     float Update(float frameSeconds, int requestedFps, bool automatic, bool reset = false)
     {
         if (!automatic) { m_active = false; return m_detail; }
@@ -71,4 +77,81 @@ private:
     float m_wait = 6.0f, m_sinceRaise = 1000.0f;
     int m_fps = 0;
     bool m_active = false, m_probe = false;
+};
+
+struct AdaptiveGameOptions
+{
+    float detail = 1.0f, distance = 1.0f;
+    int lighting = 3;
+    bool shadows = true, effects = true;
+};
+
+// An opt-in extension of the existing governor, with independent fits for each
+// game. Fixed storage and constant work: no file I/O, allocation or GPU rebuilds
+// occur while adapting. Fits are process-local and invalidated by video changes.
+class AdaptiveGameQuality
+{
+public:
+    static uint64_t Environment(int width, int height, int renderer, int lighting,
+        bool shadows, bool effects, float distance, float particles, bool vsync, bool aa, bool msaa, int samples)
+    {
+        uint64_t key = 1469598103934665603ull;
+        for (int v : { width, height, renderer, lighting, shadows ? 1 : 0, effects ? 1 : 0,
+            static_cast<int>(distance * 1000), static_cast<int>(particles * 1000),
+            vsync ? 1 : 0, aa ? 1 : 0, msaa ? 1 : 0, samples })
+            key = (key ^ static_cast<uint64_t>(v)) * 1099511628211ull;
+        return key;
+    }
+
+    void Suspend() { m_lastGame = -1; m_sampling = false; }
+
+    AdaptiveGameOptions Update(float seconds, int fps, int game, bool gameplay, uint64_t environment)
+    {
+        if (game < 0 || game >= static_cast<int>(m_profiles.size())) { Suspend(); return {}; }
+        Profile& p = m_profiles[game];
+        if (!p.ready || p.environment != environment || p.fps != fps) {
+            p = {}; p.ready = true; p.environment = environment; p.fps = fps;
+            m_sampling = false;
+        }
+        const bool entered = game != m_lastGame;
+        m_lastGame = game;
+        if (!gameplay || entered || !m_sampling) {
+            // The interval immediately after a switch/resume belongs to loading
+            // or the menu, not to the game whose fit is about to be sampled.
+            p.controller.Suspend(); p.slowFrames = 0; m_sampling = gameplay;
+            return p.options;
+        }
+        if (!std::isfinite(seconds) || seconds <= 0 || seconds > 2.0f) {
+            p.controller.Suspend(); p.slowFrames = 0; return p.options;
+        }
+        if (seconds >= 0.25f) {
+            // An isolated hitch is excluded, but repeated 4-FPS gameplay must
+            // still reduce cost instead of being excluded forever as loading.
+            if (++p.slowFrames < 3) { p.controller.Suspend(); return p.options; }
+            p.slowFrames = 3; seconds = 0.2f;
+        } else p.slowFrames = 0;
+        p.options.detail = p.controller.Update(seconds, fps, true);
+        static constexpr float thresholds[3] = { 0.8f, 0.55f, 0.3f };
+        if (p.tier < 3 && p.options.detail < thresholds[p.tier]) ++p.tier;
+        else if (p.tier > 0 && p.options.detail > thresholds[p.tier - 1] + 0.15f) --p.tier;
+        static constexpr float distances[4] = { 1.0f, 0.85f, 0.7f, 0.5f };
+        p.options.distance = distances[p.tier];
+        p.options.lighting = 3 - p.tier;
+        p.options.shadows = p.tier < 2;
+        p.options.effects = p.tier < 3;
+        return p.options;
+    }
+
+private:
+    struct Profile
+    {
+        AdaptiveQuality controller;
+        AdaptiveGameOptions options;
+        uint64_t environment = 0;
+        int fps = 0, tier = 0, slowFrames = 0;
+        bool ready = false;
+    };
+    std::array<Profile, 64> m_profiles{};
+    int m_lastGame = -1;
+    bool m_sampling = false;
 };

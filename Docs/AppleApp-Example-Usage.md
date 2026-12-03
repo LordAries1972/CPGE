@@ -122,6 +122,30 @@ view or Slide Over. Recorded decision, not an oversight.
   Get_Current_Directory()` returns this path; `Debug.cpp` follows the
   Android precedent (log file under the writable path).
 
+### Vector project additions (3 December 2026)
+
+Merged from the master port into this project, with three changes the vector games need:
+
+- **Working directory = writable home.** `AppleApp::Run()` `chdir`s into `GetWritableDataPath()` before
+  `NSApplicationMain` / `UIApplicationMain`, so the relative `GameConfig.cfg` and `Assets/...` paths the engine and
+  games use resolve there (an app started from Finder / SpringBoard otherwise runs from `/`, read-only). Mirrors
+  Android's `chdir` into `internalDataPath`.
+- **`bool AppleApp::InstallAssets()`** — the twin of `AndroidApp::InstallAssets`. The games open **and write** files
+  by path (high scores, replays, AI history, saved games), which a signed app bundle cannot hold, so
+  `AppleApp_RunEngine` (main.cpp) copies `GetBundleResourcePath()/Assets` into `GetWritableDataPath()/Assets` before
+  the config loads. Incremental: a `<size> <relative path>` manifest of the last complete install is kept in
+  `.cpge_assets`; a file is copied again only when the bundle's copy changed or the installed copy is missing, so
+  files the player's runs rewrote survive every launch. A failed copy logs a warning and the next launch retries.
+  Cost: one directory walk (a stat per file) per launch; only changed files are read.
+- **Pointer bridge feeds the games.** `AppleApp_HandlePointerEvent` (main.cpp) also writes
+  `VectorPlatform::g_pointer` (position, left button via `SetButton`), exactly as `HandleLinuxEvent` does, so
+  `PollGameInput`, the Arcade menu and How To Play see the mouse / touch on Apple.
+- `AppleApp_RunEngine` calls `CpgeSingleInstance::Acquire()` like every other entry point (the Apple arm of
+  `SingleInstance.cpp` always succeeds — LaunchServices already keeps one copy of the app).
+- `Metal/CMakeLists.txt` also builds `SingleInstance.cpp` and `PortableMediaPlayer.cpp` (the vector games' mp3
+  player on every non-Windows platform).
+
+### Input
 ### Input
 
 Apple input needs **no framework headers** in the shared headers: the macOS

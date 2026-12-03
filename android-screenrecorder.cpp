@@ -311,6 +311,12 @@ void FreeRecorderMediaCodec(RecorderMediaCodec* r)
 
 bool ScreenRecorder::StartRecordingMediaCodecLocked(UINT32 fpsVal, const std::wstring& outputPath, bool captureAudio)
 {
+    // All recording is switched off on Android: the frame read-back and CPU colour conversion cost almost the whole frame
+    // budget.  Refusing the start here covers every caller; nothing is ever captured.
+    (void)fpsVal; (void)outputPath; (void)captureAudio;
+    Debug::logDiagLevelMessage(LogLevel::LOG_INFO, L"[ScreenRecorder] Recording is disabled on Android.");
+    return false;
+
     RecorderMediaCodec* r = new RecorderMediaCodec();
     r->fps = static_cast<int>(fpsVal);
     r->hasAudio = captureAudio;

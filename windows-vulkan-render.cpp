@@ -9,7 +9,9 @@
 // -------------------------------------------------------------------------------------------------------------
 #define NOMINMAX
 #include "Includes.h"
+#include "SystemInfo.h"
 #include "windows-vulkan-render.h"
+#include "VectorAA.h"                        // the Video settings' Anti-Aliasing helpers used by the 2D overlay fills
 
 #if defined(__USE_VULKAN__)
 
@@ -30,6 +32,20 @@ extern MoviePlayer moviePlayer;
 extern Vector2 myMouseCoords;
 extern std::atomic<bool> bResizeInProgress;
 extern std::atomic<bool> bFullScreenTransition;
+
+#include "Vulkan2DQueue.inl"                  // the GPU triangle queue (shared with the Linux / Android back-end)
+
+// Switch the polygon / rectangle / circle calls over to the GPU queue.  Refused while a movie or replay
+// video is playing: that picture lives in the Direct2D layer and would cover the shapes.
+bool VulkanRenderer::BeginGpu2D()
+{
+    if (m_2dListPipeline == VK_NULL_HANDLE || m_drawToBackground || gameplayPlaybackActive) return false;
+    // Multisampling smooths edges by itself; plain "anti-aliasing on" gets a 1 px soft edge instead.
+    m_2dFeather = VectorAAEnabled() && (m_msaaSamples == VK_SAMPLE_COUNT_1_BIT || m_2dListPipelineMS == VK_NULL_HANDLE);
+    m_2dClipDepth = 0;
+    m_gpu2d = true;
+    return true;
+}
 
 void VulkanRenderer::RenderBackgroundImage()
 {
@@ -128,8 +144,8 @@ void VulkanRenderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, i
     D2D1_SIZE_F sz = bitmap->GetSize();
     float srcW = sz.width  * (1.0f - z);                                       // Cropped source width
     float srcH = sz.height * (1.0f - z);                                       // Cropped source height
-    float srcX = (sz.width  - srcW) * 0.5f;                                   // Centre-aligned source X
-    float srcY = (sz.height - srcH) * 0.5f;                                   // Centre-aligned source Y
+    float srcX = (sz.width  - srcW) * 0.5f;                                    // Centre-aligned source X
+    float srcY = (sz.height - srcH) * 0.5f;                                    // Centre-aligned source Y
 
     D2D1_RECT_F srcRect  = D2D1::RectF(srcX, srcY, srcX + srcW, srcY + srcH);
     D2D1_RECT_F destRect = D2D1::RectF(
@@ -506,11 +522,28 @@ IDWriteTextFormat* VulkanRenderer::GetOrCreateTextFormat(const wchar_t* fontName
 void VulkanRenderer::InvalidateTextFormatCache() { m_textFormatCache.clear(); }
 
 void VulkanRenderer::PopClipRect() {
+    if (m_gpu2d && m_2dClipDepth > 0) --m_2dClipDepth;                      // the GPU queue's copy of the clip
     if (!m_d2dRenderTarget) return;
     m_d2dRenderTarget->PopAxisAlignedClip();
 }
 
 void VulkanRenderer::PushClipRect(float x, float y, float w, float h) {
+    if (m_gpu2d && m_2dClipDepth < kVk2DClipDepth)                          // the GPU queue needs the clip as well as Direct2D (text)
+    {
+        const float limitX = static_cast<float>(m_swapchainExtent.width), limitY = static_cast<float>(m_swapchainExtent.height);
+        float x0 = std::clamp(x, 0.0f, limitX), y0 = std::clamp(y, 0.0f, limitY);
+        float x1 = std::clamp(x + w, x0, limitX), y1 = std::clamp(y + h, y0, limitY);
+        if (m_2dClipDepth > 0)                                              // a nested clip stays inside its parent
+        {
+            const VkRect2D& p = m_2dClip[m_2dClipDepth - 1];
+            x0 = std::max(x0, static_cast<float>(p.offset.x));
+            y0 = std::max(y0, static_cast<float>(p.offset.y));
+            x1 = std::max(x0, std::min(x1, static_cast<float>(p.offset.x + static_cast<int32_t>(p.extent.width))));
+            y1 = std::max(y0, std::min(y1, static_cast<float>(p.offset.y + static_cast<int32_t>(p.extent.height))));
+        }
+        m_2dClip[m_2dClipDepth++] = { { static_cast<int32_t>(x0), static_cast<int32_t>(y0) },
+                                      { static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0) } };
+    }
     if (!m_d2dRenderTarget) return;
     m_d2dRenderTarget->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h),
                                             D2D1_ANTIALIAS_MODE_ALIASED);
@@ -518,6 +551,27 @@ void VulkanRenderer::PushClipRect(float x, float y, float w, float h) {
 
 void VulkanRenderer::DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
                                 const MyColor& color, float thickness, bool is2D) {
+    // GPU 2D path (see BeginGpu2D): lines and curves must join the same queue as the polygons, or they would be
+    // painted by Direct2D above shapes submitted after them.  It also avoids one path geometry per line.
+    if (m_gpu2d)
+    {
+        if (!is2D || color.a == 0) return;
+        const VkVertex2D proto = Colour2DVertex(color);
+        // A control point on the chord midpoint is a straight line (DrawLine / DrawCornerCut): one segment.
+        const float offX = ctrlX - (startX + endX) * 0.5f, offY = ctrlY - (startY + endY) * 0.5f;
+        const float bend = std::fabs(offX) + std::fabs(offY);
+        const int steps = bend < 0.5f ? 1 : std::clamp(static_cast<int>(std::sqrt(bend) * 2.0f) + 4, 6, 40);
+        float px = startX, py = startY;
+        for (int i = 1; i <= steps; ++i)
+        {
+            const float t = static_cast<float>(i) / static_cast<float>(steps), u = 1.0f - t;
+            const float x = u * u * startX + 2.0f * u * t * ctrlX + t * t * endX;
+            const float y = u * u * startY + 2.0f * u * t * ctrlY + t * t * endY;
+            Add2DSegment(proto, px, py, x, y, thickness);
+            px = x; py = y;
+        }
+        return;
+    }
     if (!is2D || !m_d2dRenderTarget || !m_d2dFactory) return;
 
     ComPtr<ID2D1PathGeometry> pathGeometry;
@@ -551,7 +605,9 @@ void VulkanRenderer::DrawCurve(float startX, float startY, float ctrlX, float ct
 }
 
 void VulkanRenderer::DrawFilledPolygonBatch(const Vector2* const* polys, const int* counts, int n, const MyColor& color) {
+#if defined(PLATFORM_WINDOWS)
     if (!polys || !counts || n <= 0 || !m_d2dFactory) return;
+    if (m_gpu2d) { for (int i = 0; i < n; ++i) Queue2DPolygon(polys[i], counts[i], color); return; }
     ID2D1RenderTarget* target = (m_drawToBackground && m_bgD2dRenderTarget) ? m_bgD2dRenderTarget.Get() : m_d2dRenderTarget.Get();
     if (!target) return;
     ComPtr<ID2D1PathGeometry> pathGeometry;
@@ -592,10 +648,15 @@ void VulkanRenderer::DrawFilledPolygonBatch(const Vector2* const* polys, const i
     if (const float seam = VectorSeamStroke()) target->DrawGeometry(pathGeometry.Get(), brush.Get(), seam);              // MSAA level: a same-colour hairline covers the seams between faces
     target->SetAntialiasMode(previousAA);
     m_overlayDirty = true;
+#else
+    for (int i = 0; i < n; ++i) DrawFilledPolygon(polys[i], counts[i], color);
+#endif
 }
 
 void VulkanRenderer::DrawFilledPolygon(const Vector2* points, int count, const MyColor& color) {
+#if defined(PLATFORM_WINDOWS)
     if (!points || count < 3 || !m_d2dFactory) return;
+    if (m_gpu2d) { Queue2DPolygon(points, count, color); return; }
     if (count > 32) count = 32;
     ID2D1RenderTarget* target = (m_drawToBackground && m_bgD2dRenderTarget)
                                     ? m_bgD2dRenderTarget.Get()
@@ -625,9 +686,14 @@ void VulkanRenderer::DrawFilledPolygon(const Vector2* points, int count, const M
     if (const float seam = VectorSeamStroke()) target->DrawGeometry(pathGeometry.Get(), brush.Get(), seam);              // MSAA level: a same-colour hairline covers the seams between faces
     target->SetAntialiasMode(previousAA);
     m_overlayDirty = true;                                                    // overlay must be composited this frame
+#else
+    // Non-Windows Vulkan has no 2D overlay surface yet: defer to the portable scanline fallback.
+    Renderer::DrawFilledPolygon(points, count, color);
+#endif
 }
 
 void VulkanRenderer::DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled) {
+    if (m_gpu2d) { Queue2DCircle(center, radius, color, filled); return; }
     if (!m_d2dRenderTarget) return;
     float fr = color.r / 255.0f, fg = color.g / 255.0f, fb = color.b / 255.0f, fa = color.a / 255.0f;
     ComPtr<ID2D1SolidColorBrush> brush;
@@ -642,6 +708,7 @@ void VulkanRenderer::DrawCircle(const Vector2& center, float radius, const MyCol
 void VulkanRenderer::DrawRectangle(const Vector2& position, const Vector2& size, const MyColor& color, bool is2D)
 {
     if (!is2D) return;
+    if (m_gpu2d) { Queue2DRectangle(position, size, color); return; }
     if (!m_d2dRenderTarget) return;
     DrawRectangleD2D(position, size, color);
     m_overlayDirty = true;
@@ -759,39 +826,39 @@ bool VulkanRenderer::LoadTextureFromFilePlatform(const std::wstring& filename, b
 
 bool VulkanRenderer::SetWindowedScreen()
 {
+    threadManager.threadVars.bSettingFullScreen.store(true);
     // Restore the specific monitor we changed — pass nullptr DEVMODE and 0 flags to let
     // Windows restore that adapter to its registry settings.
     if (m_isExclusiveFullscreen) {
+        // Restoring desktop resolution invalidates the surface just as entry
+        // does. Release its swapchain before Windows changes that resolution.
+        WaitForGPUToFinish();
+        ReleaseFullScreenExclusiveIfActive();
+        CleanupSwapChain();
+        if (m_surface != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
+            m_surface = VK_NULL_HANDLE;
+        }
         if (!m_exclusiveMonitorDeviceName.empty())
             ChangeDisplaySettingsExW(m_exclusiveMonitorDeviceName.c_str(), nullptr, nullptr, 0, nullptr);
         else
             ChangeDisplaySettingsW(nullptr, 0);  // fallback for legacy path
         m_isExclusiveFullscreen = false;
+        CreateSurface(m_hwnd);
     }
 
-    int rw, rh;
-    if (m_savedWindowState.valid) {
-        SetWindowLong(m_hwnd, GWL_STYLE,   m_savedWindowState.style);
-        SetWindowLong(m_hwnd, GWL_EXSTYLE, m_savedWindowState.exStyle);
-        RECT r = m_savedWindowState.rect;
-        rw = r.right  - r.left;
-        rh = r.bottom - r.top;
-        SetWindowPos(m_hwnd, HWND_NOTOPMOST,
-            r.left, r.top, rw, rh,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        m_savedWindowState.valid = false;
-    } else {
-        // Fallback: centre on screen using config dimensions.
-        rw = config.myConfig.resolutionWidth;
-        rh = config.myConfig.resolutionHeight;
-        SetWindowLong(m_hwnd, GWL_STYLE, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
-        SetWindowPos(m_hwnd, HWND_NOTOPMOST,
-            (GetSystemMetrics(SM_CXSCREEN) - rw) / 2,
-            (GetSystemMetrics(SM_CYSCREEN) - rh) / 2,
-            rw, rh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-    }
+    int rw = config.myConfig.resolutionWidth, rh = config.myConfig.resolutionHeight;
+    threadManager.threadVars.bSettingFullScreen.store(true);
+    const bool placed = PlaceBorderedGameWindow(m_hwnd, rw, rh);
+    threadManager.threadVars.bSettingFullScreen.store(false);
+    if (!placed) return false;
+    m_savedWindowState.valid = false;
 
     IsWindowMode.store(true);
+    winMetrics.isFullScreen = false;
+    winMetrics.isBorderless = false;
+    winMetrics.width = winMetrics.clientWidth = rw;
+    winMetrics.height = winMetrics.clientHeight = rh;
     bool result = Resize(static_cast<uint32_t>(rw), static_cast<uint32_t>(rh));
 
     if (result) {
@@ -805,6 +872,11 @@ bool VulkanRenderer::SetWindowedScreen()
 }
 
 bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height)
+{
+    return SetFullExclusive(width, height, config.myConfig.refreshRate);
+}
+
+bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height, int refreshHz)
 {
     if (bFullScreenTransition.load()) {
         debug.logLevelMessage(LogLevel::LOG_WARNING,
@@ -823,14 +895,16 @@ bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height)
         m_savedWindowState.valid   = true;
     }
 
-    // Vulkan fullscreen must keep Win32 placement, swapchain extent, D2D overlay,
-    // GUI, and camera in the same logical coordinate space. The working renderers
-    // expose fullscreen as app-space (0,0,width,height), so target the primary
-    // monitor origin here instead of carrying virtual-desktop offsets into metrics.
-    HMONITOR      hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    // Window placement uses virtual-desktop coordinates; rendering remains in
+    // client pixels. Preserve the selected monitor, including secondary displays.
+    HMONITOR      hmon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW mi  = {};
     mi.cbSize          = sizeof(mi);
-    GetMonitorInfoW(hmon, reinterpret_cast<LPMONITORINFO>(&mi));
+    if (!GetMonitorInfoW(hmon, reinterpret_cast<LPMONITORINFO>(&mi))) {
+        threadManager.threadVars.bSettingFullScreen.store(false);
+        bFullScreenTransition.store(false);
+        return false;
+    }
     int monLeft = mi.rcMonitor.left;
     int monTop  = mi.rcMonitor.top;
 
@@ -841,27 +915,14 @@ bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height)
             reinterpret_cast<DEVMODEW*>(&m_originalDesktopMode), 0);
     }
 
-    // Tear down the swapchain and surface BEFORE switching the display mode.
-    // ChangeDisplaySettingsExW invalidates the existing VkSurfaceKHR; if we leave it
-    // alive, Resize() later hits a double surface-lost fault:
-    //   first inside RecreateSwapChain (caught, surface rebuilt)
-    //   then immediately in the next RenderFrame (vkGetPhysicalDeviceSurfaceCapabilitiesKHR fails)
-    // Destroying proactively eliminates both faults.
-    WaitForGPUToFinish();
-    CleanupSwapChain();
-    if (m_surface != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
-        m_surface = VK_NULL_HANDLE;
-    }
-
     DEVMODEW dm = {};
     dm.dmSize       = sizeof(dm);
     dm.dmPelsWidth  = width;
     dm.dmPelsHeight = height;
     dm.dmBitsPerPel = 32;
     dm.dmFields     = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    if (config.myConfig.refreshRate > 0) {
-        dm.dmDisplayFrequency = config.myConfig.refreshRate;
+    if (refreshHz > 0) {
+        dm.dmDisplayFrequency = refreshHz;
         dm.dmFields |= DM_DISPLAYFREQUENCY;
     }
 
@@ -869,6 +930,29 @@ bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height)
     // Save it so the restore paths (SetWindowedScreen, Cleanup) target the same adapter.
     std::wstring devName(mi.szDevice);
     m_exclusiveMonitorDeviceName = devName;
+    // Reject unsupported modes before destroying a usable swapchain. Test the
+    // optional refresh fallback used by the actual display change too.
+    LONG tested = ChangeDisplaySettingsExW(devName.c_str(), &dm, nullptr, CDS_TEST, nullptr);
+    if (tested != DISP_CHANGE_SUCCESSFUL && (dm.dmFields & DM_DISPLAYFREQUENCY)) {
+        dm.dmFields &= ~DM_DISPLAYFREQUENCY;
+        tested = ChangeDisplaySettingsExW(devName.c_str(), &dm, nullptr, CDS_TEST, nullptr);
+    }
+    if (tested != DISP_CHANGE_SUCCESSFUL) {
+        debug.logLevelMessage(LogLevel::LOG_ERROR, L"[VulkanRenderer] Unsupported fullscreen mode; existing surface retained.");
+        m_requestExclusiveMode = false;
+        threadManager.threadVars.bSettingFullScreen.store(false);
+        bFullScreenTransition.store(false);
+        return false;
+    }
+
+    // The actual display change invalidates the surface. Tear it down only
+    // after the request has passed preflight, and rebuild after the mode switch.
+    WaitForGPUToFinish();
+    CleanupSwapChain();
+    if (m_surface != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
+        m_surface = VK_NULL_HANDLE;
+    }
     if (ChangeDisplaySettingsExW(devName.c_str(), &dm, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL) {
         // Retry without the frequency constraint — some monitors report 59 or 60.000 internally
         // and reject an exact match of 60Hz even though they run at 60Hz.
@@ -1001,10 +1085,9 @@ bool VulkanRenderer::SetFullScreen()
         m_savedWindowState.valid   = true;
     }
 
-    // Vulkan is sensitive to a mismatch between Win32 placement, swapchain extent,
-    // and D2D overlay size. Startup later applies borderless geometry at primary
-    // desktop origin (0,0), so use the same primary-monitor coordinate space here.
-    HMONITOR hmon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    // Startup preserves the backend's placement; use the window's own monitor
+    // for the Win32 rectangle, swapchain extent and overlay dimensions together.
+    HMONITOR hmon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
     GetMonitorInfo(hmon, &mi);
     uint32_t w = static_cast<uint32_t>(mi.rcMonitor.right  - mi.rcMonitor.left);
@@ -1305,6 +1388,7 @@ void VulkanRenderer::ReleasePlatformD2DTextures()
 
 void VulkanRenderer::ReleasePlatformOverlayResources()
 {
+    Release2DQueueResources();                       // the GPU 2D buffers and pipelines (device still alive here)
     if (m_overlayStagingBuffer != VK_NULL_HANDLE) {
         vkDestroyBuffer(m_device, m_overlayStagingBuffer, nullptr);
         m_overlayStagingBuffer = VK_NULL_HANDLE;
@@ -1487,27 +1571,17 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
         if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
         // FPS / debug overlay
-        if (USE_FPS_DISPLAY && config.myConfig.showDebugInfo) {
-            static auto lastFPSTime   = std::chrono::steady_clock::now();
-            static int  fpsCounter    = 0;
-            auto        currentTime   = std::chrono::steady_clock::now();
-            float       elapsedForFPS = std::chrono::duration<float>(currentTime - lastFPSTime).count();
-            fpsCounter++;
-            if (elapsedForFPS >= 1.0f) {
-                m_fps        = static_cast<float>(fpsCounter) / elapsedForFPS;
-                fpsCounter   = 0;
-                lastFPSTime  = currentTime;
-            }
-            glm::vec3 coords = myCamera.GetPosition();
-            std::wstring fpsText =
-                L"FPS: " + std::to_wstring(m_fps) +
-                L"\nMOUSE: x" + std::to_wstring(myMouseCoords.x) + L", y" + std::to_wstring(myMouseCoords.y) +
-                L"\nClient Width: " + std::to_wstring(iOrigWidth) + L", Client Height:" + std::to_wstring(iOrigHeight) +
-                L"\nCamera X: " + std::to_wstring(coords.x) + L", Y: " + std::to_wstring(coords.y) +
-                L", Z: " + std::to_wstring(coords.z) +
-                L", Yaw: " + std::to_wstring(myCamera.m_yaw) + L", Pitch: " + std::to_wstring(myCamera.m_pitch) +
-                L"\nGlobal Lights: " + std::to_wstring(lightsManager.GetLightCount());
-            DrawMyText(fpsText, Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), 10.0f);
+        // Shared frame counter (SystemInfo.h): ticked every frame so the console /about stays current.
+        m_fps = SysDebugFrame(iOrigWidth, iOrigHeight);
+
+        // F2 debug overlay: version, platform, render system and live values (shared text builder).
+        if (USE_FPS_DISPLAY && config.myConfig.showDebugInfo)
+        {
+            const glm::vec3 coords = myCamera.GetPosition();
+            DrawMyText(SysDebugInfoTextW(myMouseCoords.x, myMouseCoords.y,
+                coords.x, coords.y, coords.z,
+                myCamera.m_yaw, myCamera.m_pitch, lightsManager.GetLightCount()),
+                Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), 10.0f);
         }
 
         // Debug OSD toggle notification
@@ -1550,26 +1624,7 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
                 const float riFontSize = std::clamp(
                     static_cast<float>(iOrigHeight) / 72.0f, 10.0f, 16.0f);
 
-                // e.g. "Debug CPGE v0.0.1723 15-06-2026"
-                static const std::wstring buildDate = []() -> std::wstring {
-                    const char* d = __DATE__; // "Mmm DD YYYY", e.g. "Jun 15 2026"
-                    const char* m = "JanFebMarAprMayJunJulAugSepOctNovDec";
-                    int mon = 1;
-                    for (int i = 0; i < 12; i++) {
-                        if (d[0]==m[i*3] && d[1]==m[i*3+1] && d[2]==m[i*3+2]) { mon=i+1; break; }
-                    }
-                    int day  = (d[4]==' ') ? (d[5]-'0') : ((d[4]-'0')*10+(d[5]-'0'));
-                    int year = (d[7]-'0')*1000+(d[8]-'0')*100+(d[9]-'0')*10+(d[10]-'0');
-                    wchar_t buf[12];
-                    swprintf_s(buf, 12, L"%02d-%02d-%04d", day, mon, year);
-                    return std::wstring(buf);
-                }();
-                const std::wstring riText =
-                    std::wstring(BUILD_TYPE_W L" " RENDERER_NAME_W L" " GAME_NAME_W L" v") +
-                    std::to_wstring(CURRENT_BUILD_VERSION)    + L"." +
-                    std::to_wstring(CURRENT_BUILD_SUBVERSION) + L"." +
-                    std::to_wstring(CURRENT_BUILD)            + L" " +
-                    buildDate;
+                const std::wstring& riText = SysVersionTagW();
 
                 IDWriteTextFormat* riFmt = GetOrCreateTextFormat(FontName, riFontSize);
                 if (riFmt)
@@ -1706,6 +1761,10 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
 
 void VulkanRenderer::BeginPlatformOverlayDraw()
 {
+    // Every frame starts on the Direct2D path with an empty GPU queue (also covers a frame that was abandoned).
+    m_gpu2d = false;
+    m_2dQueue[1].vertices.clear();
+    m_2dQueue[1].draws.clear();
     // Begin D2D drawing for this frame
     if (m_d2dRenderTarget) {
         m_d2dRenderTarget->BeginDraw();
@@ -1790,6 +1849,14 @@ inline void VulkanRenderer::RenderIntroMovie()
         });
     }
 
+}
+
+// Queued 2D blits are a Linux feature; Windows draws them through the Direct2D overlay
+// (its GPU shape queue is replayed directly by the render frame).
+void VulkanRenderer::ReplayQueued2DBlits(VkCommandBuffer cmd, bool background)
+{
+    (void)cmd;
+    (void)background;
 }
 
 #endif // __USE_VULKAN__

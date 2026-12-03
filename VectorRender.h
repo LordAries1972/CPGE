@@ -78,6 +78,7 @@ namespace MyVR
         bool  shadows    = true;       // drop shadows under models
         bool  fx         = true;       // shock-wave rings, fireballs, smoke on top of the debris cubes
         float detail     = 1.0f;       // the combined 0.1 .. 1 level the values above were derived from (1 = everything)
+        int   lighting   = 2;          // effective lighting limit, available to game-owned lit surfaces
     };
 
     // The raw user settings the governor reads (filled from MyConfig by UpdateQualityFromConfig, or by hand for tests / tools).
@@ -89,6 +90,10 @@ namespace MyVR
         bool  shadows     = true;
         float particles   = 1.0f;      // 0.25 - 1.0
         bool  effects     = true;
+        bool  autoOptimizeGames = false;
+        int   lighting = 2, game = 0;
+        bool  activeGameplay = true;   // caller excludes menus, pause, loading and background time
+        uint64_t environment = 0;     // renderer/resolution and other video settings revision
     };
 
     // Scope guards: restore the previous value when they go out of scope.
@@ -197,7 +202,7 @@ namespace MyVR
         //                         a failed probe doubles the wait before the next one (up to 60 s) so it settles instead of flickering.
         // Call with raw frame time; resetScene refits Auto after changing scene/workload.
         void UpdateQuality(const QualitySettings& s, float dt, bool resetScene = false);
-        void UpdateQualityFromConfig(float dt, bool resetScene = false);              // reads MyConfig::vectorQuality / vectorTargetFps / ... (Configuration.h)
+        void UpdateQualityFromConfig(float dt, bool resetScene = false, int game = 0, bool activeGameplay = true);
         // Hands the particle share to the explosion pools (takes effect on the next blast).
         void ApplyParticleDensity(MyCubeExplosion& boom, MyExplosionFX& fx, MyBlastStyles& bs) const;
 
@@ -238,6 +243,7 @@ namespace MyVR
         std::vector<int>            m_batchCnt;
         float m_meshAlpha = 1.0f;
         AdaptiveQuality m_autoQuality;                      // measured system/scene fit, remembered between frames
+        AdaptiveGameQuality m_autoGames;
         float m_lodDetail = -1.0f;                           // hysteresis keeps small Auto probes from toggling model LOD
         int   m_statBatches = 0, m_statLod = 0, m_statCulled = 0;
         bool  m_shadowsOn = true;                            // shadow switch with hysteresis (see UpdateQuality)
@@ -279,6 +285,14 @@ namespace MyVR
 
     // Hue wheel built from ONE table lookup (hue 0..1, value 0..1).
     MyColor HueColor(float hue01, float value = 1.0f);
+
+    // ---- Universal 2D drawing helpers (any renderer, any scene; lifted from the vector games, 3 Dec 2026) ----------------------------------------------------
+    // A thick line segment drawn as ONE filled quad (alpha-aware through the colour): cheaper than a stroked line and identical on every backend.  `width` in pixels.
+    void DrawThickSegment(Renderer& r, float x0, float y0, float x1, float y1, float width, const MyColor& color);
+    // A realistic CUMULUS cloud for 2D backdrops: 12 puffs along a dome with a flat base, drawn in five passes (soft haze, dark underside, mid tone, sunlit tops,
+    // highlights) plus a flattened base, so it has volume instead of reading as a row of white discs.  Each pass is ONE batched fill of convex 14-gons, so a cloud
+    // costs 6 fill calls whatever its size.  cx / cy = centre of the flat base, w = width in pixels, seed = shape, lit / shade = top and underside colours, alpha 0..1.
+    void DrawCloud2D(Renderer& r, float cx, float cy, float w, unsigned seed, const MyColor& lit, const MyColor& shade, float alpha);
 }
 
 // ================================================================================================
@@ -286,10 +300,11 @@ namespace MyVR
 // ================================================================================================
 namespace MyVectorText
 {
-    // One glyph: up to 9 strokes, each (x0, y0, x1, y1) in the unit box.
+    // One glyph: up to 12 strokes (the @ sign needs all of them), each (x0, y0, x1, y1) in the unit box.
     struct Glyph { int n; float s[12][4]; };
 
-    // The stroke table for one character: 0-9, A-Z and ':' '-'.  Returns nullptr for spaces and unknown characters (callers skip them).
+    // The stroke table for one character: A-Z (lower case maps to the capitals), ':' '-' '.' ',' and the symbols
+    // ! @ # $ % ^ & * ( ) _ + = < > ; ' " / ? ` ~ (GetSymbolGlyph).  Returns nullptr for spaces and unknown characters (callers skip them).
     const Glyph* GetGlyph(wchar_t c);
 
     // Table sine with an O(1) wrap, for animations that never stop.
@@ -297,6 +312,10 @@ namespace MyVectorText
 
     // Formatted text through Renderer::DrawMyText (256 characters at most).
     void TextF(Renderer& r, float x, float y, const MyColor& col, float size, const wchar_t* fmt, ...);
+    // Static vector-stroke text for UI labels. ASCII letters are normalised to
+    // the glyph table's uppercase set; supported punctuation keeps its advance.
+    void DrawVectorText(Renderer& r, const std::wstring& text, float x, float y,
+                        float h, const MyColor& col, bool centered = false);
 
     // Animated banner: letters drop in one after another, then bob, swing about their vertical axis, pulse and flicker like a vector monitor.
     // Each stroke is drawn three times (wide dim glow, body colour, thin white-hot core).

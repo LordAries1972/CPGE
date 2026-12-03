@@ -103,6 +103,7 @@ set(SOURCES
     ${SRC_DIR}/ThreadManager.cpp
     ${SRC_DIR}/TTSManager.cpp
     ${SRC_DIR}/XMMODPlayer.cpp
+    ${SRC_DIR}/SingleInstance.cpp
     # Tracker players (MODPlayer is instantiated by main.cpp / IOLoaderThread.cpp;
     # the others are unreferenced under the current __USE_MODPLAYER__ config but
     # are part of the engine and must stay linkable if the config changes).
@@ -135,6 +136,7 @@ if(RENDERER STREQUAL "OpenGL")
     endif()
 elseif(RENDERER STREQUAL "Vulkan")
     list(APPEND SOURCES
+        ${SRC_DIR}/linux-android-vulkan-2d.cpp   # shared native 2D drawing
         ${SRC_DIR}/VulkanCamera.cpp
         ${SRC_DIR}/VulkanModels.cpp
         ${SRC_DIR}/VULKAN_RenderFrame.cpp
@@ -294,7 +296,7 @@ endif()
 # AMediaMuxer) used by the Android MediaCodec backends (Phase D step 4).
 if(ANDROID)
     target_link_libraries(CrossPlatformGameEngine PRIVATE
-        EGL GLESv3 android log mediandk
+        EGL GLESv3 android log mediandk ${CMAKE_DL_LIBS}
     )
 
     # NativeActivity glue headers (android_native_app_glue.h for main.cpp).

@@ -50,6 +50,10 @@ extern MyRandomizer  myRandomizer;
 // ===============================================================================================
 // Anonymous namespace — pipeline-specific helpers and constants
 // ===============================================================================================
+#if defined(__USE_VULKAN__) && !defined(PLATFORM_WINDOWS)
+    #include "Vulkan2DShaders.h"       // precompiled fade shaders (no shaderc on Android)
+#endif
+
 namespace
 {
 #if defined(__USE_DIRECTX_12__)
@@ -448,7 +452,7 @@ void FXManager::DestroyFadeShaderProgram()
 #if defined(__USE_VULKAN__)
 bool FXManager::CreateFadePipeline()
 {
-#if !HAS_SHADERC
+#if !HAS_SHADERC && defined(PLATFORM_WINDOWS)
     debug.logLevelMessage(LogLevel::LOG_WARNING, L"[FXManager] shaderc unavailable - Vulkan fade pipeline skipped");
     return false;
 #else
@@ -457,6 +461,7 @@ bool FXManager::CreateFadePipeline()
     VkDevice device = vkr->GetVkDevice();
     if (device == VK_NULL_HANDLE) return false;
 
+#if defined(PLATFORM_WINDOWS)
     auto compileGLSL = [&](const char* src, shaderc_shader_kind kind) -> std::vector<uint32_t> {
         shaderc::Compiler       compiler;
         shaderc::CompileOptions opts;
@@ -473,6 +478,11 @@ bool FXManager::CreateFadePipeline()
 
     auto vertSpv = compileGLSL(k_vkFadeVertGLSL, shaderc_glsl_vertex_shader);
     auto fragSpv = compileGLSL(k_vkFadeFragGLSL, shaderc_glsl_fragment_shader);
+#else
+    // Linux / Android: precompiled (the Android build has no shaderc).
+    const std::vector<uint32_t> vertSpv(std::begin(k_spvFadeVert), std::end(k_spvFadeVert));
+    const std::vector<uint32_t> fragSpv(std::begin(k_spvFadeFrag), std::end(k_spvFadeFrag));
+#endif
     if (vertSpv.empty() || fragSpv.empty()) return false;
 
     auto makeModule = [&](const std::vector<uint32_t>& spv) -> VkShaderModule {
@@ -963,6 +973,10 @@ void FXManager::RenderFullScreenQuad(const XMFLOAT4& color)
         if (!CreateFadeShaderProgram()) return;
     }
     if (!m_fadeShaderProgram || !m_fadeVAO) return;
+
+    // The OpenGL renderer BATCHES its 2D drawing: draw everything queued so far (it must sit under this fade) and leave its 2D state, because the raw
+    // GL below binds its own program / VAO and the renderer would otherwise keep believing its own are still bound.
+    renderer->Flush2D();
 
     GLboolean blendOn = glIsEnabled(GL_BLEND);
     GLboolean cullOn  = glIsEnabled(GL_CULL_FACE);
@@ -1977,12 +1991,12 @@ void FXManager::CreateParticleExplosion(int startX, int startY, int maxParticles
 
     for (int i = 0; i < maxParticles; ++i) {
         Particle p;
-        p.angle      = angleStep * i + (static_cast<float>(rand()) / RAND_MAX * 0.2f - 0.1f);
-        p.delayCount = rand() % 3;
-        p.delayBase  = (rand() % 3) + 2;
-        p.speed      = 2.0f + static_cast<float>(rand()) / RAND_MAX * 3.0f;
+        p.angle      = angleStep * i + (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.2f - 0.1f);
+        p.delayCount = MyRandomizer::ThreadRand() % 3;
+        p.delayBase  = (MyRandomizer::ThreadRand() % 3) + 2;
+        p.speed      = 2.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 3.0f;
         p.radius = 0.0f; p.maxRadius = static_cast<float>(maxRadius);
-        int ci = rand() % 15;
+        int ci = MyRandomizer::ThreadRand() % 15;
         p.r = colors[ci][0]; p.g = colors[ci][1]; p.b = colors[ci][2]; p.a = 1.0f;
         p.x = static_cast<float>(startX); p.y = static_cast<float>(startY);
         p.completed = false; p.hasLoggedCompletion = false;
@@ -2048,8 +2062,8 @@ void FXManager::CreateStarfield(int numStars, float circularRadius, float resetD
 
     for (int i = 0; i < numStars; ++i) {
         Particle p;
-        float angle = static_cast<float>(rand()) / RAND_MAX * XM_2PI;
-        float dist  = (0.1f + static_cast<float>(rand()) / RAND_MAX * 0.9f) * circularRadius;
+        float angle = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * XM_2PI;
+        float dist  = (0.1f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.9f) * circularRadius;
         float ss, cs;
         FAST_MATH.FastSinCos(angle, ss, cs);
         float spreadX = cs * dist;
@@ -2058,23 +2072,23 @@ void FXManager::CreateStarfield(int numStars, float circularRadius, float resetD
         if (!reverse) {
             p.x = startPos.x + spreadX;
             p.y = startPos.y + spreadY;
-            p.angle = startPos.z + resetDepthPos * (0.1f + 0.9f * static_cast<float>(rand()) / RAND_MAX);
+            p.angle = startPos.z + resetDepthPos * (0.1f + 0.9f * static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax);
             p.vx = 0.0f; p.vy = 0.0f;
         } else {
-            float startZ   = 5.0f + static_cast<float>(rand()) / RAND_MAX * (resetDepthPos * 0.1f);
+            float startZ   = 5.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * (resetDepthPos * 0.1f);
             float fraction = 1.0f - (startZ / resetDepthPos);
             p.vx = spreadX; p.vy = spreadY;
             p.angle = startZ;
             p.x = startPos.x + p.vx * fraction;
             p.y = startPos.y + p.vy * fraction;
         }
-        p.speed     = 120.0f + static_cast<float>(rand()) / RAND_MAX * 240.0f;
-        p.radius    = 1.0f  + static_cast<float>(rand()) / RAND_MAX * 2.0f;
+        p.speed     = 120.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 240.0f;
+        p.radius    = 1.0f  + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 2.0f;
         p.maxRadius = resetDepthPos;
-        float brightness = 0.7f + static_cast<float>(rand()) / RAND_MAX * 0.3f;
+        float brightness = 0.7f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.3f;
         p.r = brightness;
-        p.g = brightness * (0.85f + static_cast<float>(rand()) / RAND_MAX * 0.15f);
-        p.b = brightness * (0.90f + static_cast<float>(rand()) / RAND_MAX * 0.10f);
+        p.g = brightness * (0.85f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.15f);
+        p.b = brightness * (0.90f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.10f);
         p.a = 1.0f;
         p.completed = false; p.hasLoggedCompletion = false;
         p.delayCount = 0; p.delayBase = static_cast<int>(p.angle);
@@ -2102,13 +2116,13 @@ void FXManager::UpdateStarfield(float deltaTime)
                 zPos -= p.speed * clampedDt;
                 p.a = std::max(0.0f, std::min(1.0f, (zPos / resetDepth) * 1.2f));
                 if (zPos <= 5.0f) {
-                    float a2 = static_cast<float>(rand()) / RAND_MAX * XM_2PI;
-                    float d2 = (0.1f + static_cast<float>(rand()) / RAND_MAX * 0.9f) * (resetDepth * 0.1f);
+                    float a2 = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * XM_2PI;
+                    float d2 = (0.1f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.9f) * (resetDepth * 0.1f);
                     float s2, c2; FAST_MATH.FastSinCos(a2, s2, c2);
                     p.x = origin.x + c2 * d2; p.y = origin.y + s2 * d2;
-                    p.angle = origin.z + resetDepth * (0.9f + 0.1f * static_cast<float>(rand()) / RAND_MAX);
-                    p.speed = 120.0f + static_cast<float>(rand()) / RAND_MAX * 240.0f;
-                    p.radius = 1.0f + static_cast<float>(rand()) / RAND_MAX * 1.2f;
+                    p.angle = origin.z + resetDepth * (0.9f + 0.1f * static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax);
+                    p.speed = 120.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 240.0f;
+                    p.radius = 1.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 1.2f;
                     p.a = 1.0f;
                 } else {
                     p.angle = zPos;
@@ -2116,15 +2130,15 @@ void FXManager::UpdateStarfield(float deltaTime)
             } else {
                 zPos += p.speed * clampedDt;
                 if (zPos >= resetDepth) {
-                    float a2 = static_cast<float>(rand()) / RAND_MAX * XM_2PI;
-                    float d2 = (0.1f + static_cast<float>(rand()) / RAND_MAX * 0.9f) * p.maxRadius;
+                    float a2 = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * XM_2PI;
+                    float d2 = (0.1f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.9f) * p.maxRadius;
                     float rs, rc; FAST_MATH.FastSinCos(a2, rs, rc);
                     p.vx = rc * d2; p.vy = rs * d2;
-                    p.angle = 5.0f + static_cast<float>(rand()) / RAND_MAX * (resetDepth * 0.1f);
+                    p.angle = 5.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * (resetDepth * 0.1f);
                     float frac = 1.0f - (p.angle / resetDepth);
                     p.x = origin.x + p.vx * frac; p.y = origin.y + p.vy * frac;
-                    p.speed = 120.0f + static_cast<float>(rand()) / RAND_MAX * 240.0f;
-                    p.radius = 1.0f + static_cast<float>(rand()) / RAND_MAX * 1.2f;
+                    p.speed = 120.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 240.0f;
+                    p.radius = 1.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 1.2f;
                     p.a = 1.0f;
                 } else {
                     float frac = 1.0f - (zPos / resetDepth);
@@ -2173,7 +2187,7 @@ static void GetStar2DVelocity(Star2DDirection dir, float& vx, float& vy)
 // travel originates from (respawn case, so the field scrolls continuously off the opposite side).
 void FXManager::RespawnStarfield2DStar(Star2D& star, Star2DDirection direction, int screenW, int screenH, bool initialSpawn)
 {
-    auto randf = [](float lo, float hi) { return lo + (hi - lo) * (static_cast<float>(rand()) / RAND_MAX); };
+    auto randf = [](float lo, float hi) { return lo + (hi - lo) * (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax); };
 
     if (initialSpawn) {
         star.x = randf(0.0f, static_cast<float>(screenW));
@@ -2187,19 +2201,19 @@ void FXManager::RespawnStarfield2DStar(Star2D& star, Star2DDirection direction, 
     case Star2DDirection::NorthToSouth:         star.y = 0.0f;                        star.x = randf(0.0f, (float)screenW); break;
     case Star2DDirection::SouthToNorth:         star.y = static_cast<float>(screenH); star.x = randf(0.0f, (float)screenW); break;
     case Star2DDirection::NorthEastToSouthWest: // Originates top+right edge
-        if (rand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = 0.0f; }
+        if (MyRandomizer::ThreadRand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = 0.0f; }
         else                 { star.x = static_cast<float>(screenW); star.y = randf(0.0f, (float)screenH); }
         break;
     case Star2DDirection::NorthWestToSouthEast: // Originates top+left edge
-        if (rand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = 0.0f; }
+        if (MyRandomizer::ThreadRand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = 0.0f; }
         else                 { star.x = 0.0f;                        star.y = randf(0.0f, (float)screenH); }
         break;
     case Star2DDirection::SouthWestToNorthEast: // Originates bottom+left edge
-        if (rand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = static_cast<float>(screenH); }
+        if (MyRandomizer::ThreadRand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = static_cast<float>(screenH); }
         else                 { star.x = 0.0f;                        star.y = randf(0.0f, (float)screenH); }
         break;
     case Star2DDirection::SouthEastToNorthWest: // Originates bottom+right edge
-        if (rand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = static_cast<float>(screenH); }
+        if (MyRandomizer::ThreadRand() % 2 == 0) { star.x = randf(0.0f, (float)screenW); star.y = static_cast<float>(screenH); }
         else                 { star.x = static_cast<float>(screenW); star.y = randf(0.0f, (float)screenH); }
         break;
     default: star.x = randf(0.0f, (float)screenW); star.y = randf(0.0f, (float)screenH); break;
@@ -3309,18 +3323,18 @@ void FXManager::UpdateFireworks(FXItem& fx)
     {
         fw.launchTimer = 0.0f;
         FireworkRocket r;
-        r.x = r.startX = (static_cast<float>(rand()) / RAND_MAX) * screenW;
+        r.x = r.startX = (static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax) * screenW;
         r.y = r.startY = fw.baseY;
-        r.targetY = fw.baseY - (0.35f + static_cast<float>(rand()) / RAND_MAX * 0.50f) * screenH;
-        r.speed = 2.0f + static_cast<float>(rand()) / RAND_MAX * 6.0f;
-        r.r = static_cast<float>(rand()) / RAND_MAX;
-        r.g = static_cast<float>(rand()) / RAND_MAX;
-        r.b = static_cast<float>(rand()) / RAND_MAX;
-        r.expMaxRadius = 50.0f + static_cast<float>(rand()) / RAND_MAX * 70.0f;
-        r.expSpeed = 1.0f + static_cast<float>(rand()) / RAND_MAX * 1.0f;       // Random explosion speed 1-2
-        r.expR = static_cast<float>(rand()) / RAND_MAX;
-        r.expG = static_cast<float>(rand()) / RAND_MAX;
-        r.expB = static_cast<float>(rand()) / RAND_MAX;
+        r.targetY = fw.baseY - (0.35f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 0.50f) * screenH;
+        r.speed = 2.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 6.0f;
+        r.r = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
+        r.g = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
+        r.b = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
+        r.expMaxRadius = 50.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 70.0f;
+        r.expSpeed = 1.0f + static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax * 1.0f;       // Random explosion speed 1-2
+        r.expR = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
+        r.expG = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
+        r.expB = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax;
         r.exploded = false; r.done = false;
 
         r.expParticles.reserve(kFireworkParticles);

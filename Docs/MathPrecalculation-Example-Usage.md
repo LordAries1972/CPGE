@@ -237,7 +237,7 @@ void RotatePoint(float& x, float& y, float degrees)
 
 **Why not the existing `FastSinCos`?** The radian path truncates to the nearest table entry (about 1e-4 rad of error) and `NormalizeAngle` loops once per revolution, which is slow for an angle that keeps accumulating. `FastSinCosDeg` interpolates between entries and wraps with one `floor`.
 
-**Hoist the lookup out of loops.** Every lookup increments an atomic statistics counter, so rotate a whole array with a single call:
+**Hoist the lookup out of loops.** Every call still costs a function call (the atomic statistics counter is compiled in only with `_DEBUG_MATHPRECALC_`, and angles of any size now wrap in constant time), so rotate a whole array with a single call:
 
 ```cpp
 float s, c;
@@ -877,3 +877,16 @@ int RunMathPrecalculationExample()
 The MathPrecalculation class provides significant performance improvements for mathematical operations in gaming applications. By using lookup tables and optimized algorithms, it can reduce the computational overhead of trigonometric functions, color conversions, interpolations, and matrix operations while maintaining acceptable accuracy for real-time applications.
 
 This example demonstrates comprehensive usage patterns that can be adapted to various gaming scenarios, from simple 2D particle effects to complex 3D lighting calculations. The class is designed to integrate seamlessly into existing game engines and provides both ease of use and high performance.
+
+## FastTrig.h - inline sine and cosine
+
+`FastTrig::Sin / Cos` (same overload behaviour as `std::sin / std::cos`; `float` uses the table) and `FastTrig::SinF / CosF`
+are inline, wrap any angle in constant time and are accurate to about 5e-7. `FAST_SIN` and `FAST_COS` expand to them. Use these in game code;
+for table-driven arc tangents and tangents use `FAST_ATAN2`, `FAST_ATAN` and `FAST_TAN`, and `FastDecay` for `exp(-x)`.
+
+
+## Square root and physics (2026-11-27)
+
+* `FastSqrt` / `FAST_SQRT` is now an inline exact square root (negative input gives 0). The old table had no interpolation and returned 0 for inputs below about 0.03; it has been removed (128 KB saved).
+* `Physics.cpp` takes its square roots through `FAST_SQRT`, its tangent through `FAST_TAN`, sine / cosine through `FAST_SIN` / `FAST_COS`, and the black-hole exponential through `FastDecay`.
+* Space Invaders, Galaxian and Galaga use `FastTrig` for sine / cosine, `FAST_ATAN2` for headings and `FAST_TAN` for the camera lens.

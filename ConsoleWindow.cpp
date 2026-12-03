@@ -10,9 +10,13 @@
 #include "Vectors.h"
 #include "Debug.h"
 #include "ThreadManager.h"
+#include "Lights.h"
+#include "SystemInfo.h"
 
 extern Debug         debug;
 extern ThreadManager threadManager;
+extern LightsManager lightsManager;
+extern Vector2       myMouseCoords;
 
 // Global instance — referenced as extern ConsoleWindow consoleWindow in consuming files.
 ConsoleWindow consoleWindow;
@@ -168,6 +172,31 @@ void ConsoleWindow::Scroll(int delta)
 }
 
 // ---------------------------------------------------------------------------
+// Touch: pinch zoom and drag scrolling
+// ---------------------------------------------------------------------------
+void ConsoleWindow::PinchZoom(float ratio)
+{
+    if (!bIsVisible || !(ratio > 0.0f)) return;
+    m_textZoom.store(std::clamp(m_textZoom.load() * ratio, 1.0f, 4.0f));
+}
+
+void ConsoleWindow::DragScroll(float dyPixels)
+{
+    if (!bIsVisible) return;
+    // Whole lines are scrolled; the left-over fraction is carried to the next movement so a slow drag still moves.
+    m_dragRemainder += dyPixels / std::max(1.0f, m_lineHeight.load());
+    const int lines = static_cast<int>(m_dragRemainder);
+    if (lines != 0) { m_dragRemainder -= static_cast<float>(lines); Scroll(lines); }
+}
+
+bool ConsoleWindow::ContainsTextPoint(float x, float y) const
+{
+    // The scroll bar track cached by RenderContent bounds the text on the right (with the same 8 px tolerance as its click test) and below.
+    return bIsVisible && m_sbH > 0.0f && x >= CONSOLE_WIN_X && x < m_sbX - 8.0f
+        && y >= CONSOLE_WIN_Y + CONSOLE_TITLEBAR_H && y < m_sbY + m_sbH;
+}
+
+// ---------------------------------------------------------------------------
 // Clear
 // ---------------------------------------------------------------------------
 void ConsoleWindow::Clear()
@@ -284,6 +313,12 @@ void ConsoleWindow::ProcessCommand(const std::wstring& raw)
     // --- Built-in: clear ---
     if (lower == L"clear") {
         Clear();
+        return;
+    }
+
+    // --- Built-in: /about - one-off dump of the debug information (all build types) ---
+    if (lower == L"/about" || lower == L"about") {
+        m_aboutPending.store(true);
         return;
     }
 
@@ -547,6 +582,33 @@ void ConsoleWindow::ProcessCommand(const std::wstring& raw)
 }
 
 // ---------------------------------------------------------------------------
+// PrintAbout
+// ---------------------------------------------------------------------------
+// Same facts as the F2 overlay, one console line per text line.  Render thread only; must be
+// called while m_mutex is NOT held, because AddLine() takes it.
+void ConsoleWindow::PrintAbout(Renderer& r)
+{
+    // A back-end that never calls SysDebugFrame() leaves the size at zero: use the renderer's.
+    if (g_sysClientW.load() <= 0 || g_sysClientH.load() <= 0) {
+        g_sysClientW.store(r.iOrigWidth);
+        g_sysClientH.store(r.iOrigHeight);
+    }
+
+    const auto coords = r.myCamera.GetPosition();
+    const std::wstring text = SysDebugInfoTextW(myMouseCoords.x, myMouseCoords.y,
+        coords.x, coords.y, coords.z,
+        r.myCamera.m_yaw, r.myCamera.m_pitch, lightsManager.GetLightCount());
+
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find(L'\n', start);
+        if (end == std::wstring::npos) end = text.size();
+        AddLine(text.substr(start, end - start));
+        start = end + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HandleScrollbarClick  (onCustomMouseInput callback)
 // ---------------------------------------------------------------------------
 void ConsoleWindow::HandleScrollbarClick(float x, float y)
@@ -585,6 +647,9 @@ void ConsoleWindow::RenderContent(Renderer* r)
     if (threadManager.threadVars.bIsShuttingDown.load() ||
         threadManager.threadVars.bIsResizing.load()) return;
 
+    // A pending "/about" is answered here, before m_mutex is taken for drawing.
+    if (m_aboutPending.exchange(false)) PrintAbout(*r);
+
     // Cursor blink — flip visibility every 1 second.
     {
         auto now     = std::chrono::steady_clock::now();
@@ -603,7 +668,10 @@ void ConsoleWindow::RenderContent(Renderer* r)
     #else
         const float fontSize   = std::clamp(static_cast<float>(r->iOrigHeight) / 108.0f, 8.0f, 14.0f);
     #endif
-    const float lineHeight = fontSize + 4.0f;
+    // The log text is drawn at the pinch-zoom size; the title and command bars keep the base size (their heights are fixed).
+    const float textSize   = fontSize * m_textZoom.load();
+    const float lineHeight = textSize + 4.0f * m_textZoom.load();
+    m_lineHeight.store(lineHeight);
 
     // Window geometry — computed from current screen size each frame.
     const float winW     = std::clamp(static_cast<float>(r->iOrigWidth)  * CONSOLE_WIN_W_PCT,
@@ -790,7 +858,7 @@ void ConsoleWindow::RenderContent(Renderer* r)
         int startIdx = std::max(0, endIdx - visibleLines);
 
         const float textAreaW = winW - CONSOLE_SCROLLBAR_W - CONSOLE_PADDING;
-        const int approxCPL = std::max(1, static_cast<int>(textAreaW / (fontSize * 0.60f)));
+        const int approxCPL = std::max(1, static_cast<int>(textAreaW / (textSize * 0.60f)));
 
         // Word-wrap buffer entries into flat display rows (no renderer text-measurement).
         struct DisplayRow { std::wstring text; MyColor color; };
@@ -825,8 +893,17 @@ void ConsoleWindow::RenderContent(Renderer* r)
                         curLen = 0;
                     }
                     if (curLen > 0) { curRow += L' '; ++curLen; }
-                    curRow.append(src, pos, static_cast<size_t>(wLen));
-                    curLen += wLen;
+                    // A word longer than a whole row (a path, a hex dump) is cut into row-sized pieces, so zoomed text never runs off the window.
+                    size_t from = pos; int left = wLen;
+                    while (curLen + left > approxCPL) {
+                        const int take = std::max(1, approxCPL - curLen);
+                        curRow.append(src, from, static_cast<size_t>(take));
+                        displayRows.push_back({curRow, lineColor});
+                        curRow.clear(); curLen = 0;
+                        from += static_cast<size_t>(take); left -= take;
+                    }
+                    curRow.append(src, from, static_cast<size_t>(left));
+                    curLen += left;
                     if (lastWord) break;
                     pos = wEnd + 1;
                 }
@@ -848,7 +925,7 @@ void ConsoleWindow::RenderContent(Renderer* r)
                           Vector2(contentX + CONSOLE_PADDING, textStartY + static_cast<float>(i) * lineHeight),
                           Vector2(textAreaW, lineHeight),
                           dr.color,
-                          fontSize);
+                          textSize);
         }
     }
 

@@ -31,6 +31,14 @@ MathPrecalculation& MathPrecalculation::GetInstance()
     return instance;
 }
 
+// Lookup statistics are a diagnostic only.  An atomic read-modify-write on every table lookup cost more than the lookup
+// itself (and made threads contend for one cache line), so it is compiled in only with _DEBUG_MATHPRECALC_.
+#if defined(_DEBUG_MATHPRECALC_)
+    #define CPGE_MATH_COUNT_LOOKUP() m_lookupCount.fetch_add(1, std::memory_order_relaxed)
+#else
+    #define CPGE_MATH_COUNT_LOOKUP() ((void)0)
+#endif
+
 //==============================================================================
 // Constructor and Destructor
 //==============================================================================
@@ -42,7 +50,6 @@ MathPrecalculation::MathPrecalculation() :
 {
     // Reserve memory for lookup tables to avoid reallocations during initialization
     m_trigonometricTable.reserve(TRIG_TABLE_SIZE);
-    m_sqrtTable.reserve(SQRT_TABLE_SIZE);
     m_interpolationTable.reserve(INTERPOLATION_TABLE_SIZE);
     m_particleDirections.reserve(PARTICLE_ANGLE_DIVISIONS);
     m_transparencyLookup.reserve(1024);
@@ -200,21 +207,10 @@ void MathPrecalculation::InitializeTrigonometricTables()
         }
     }
 
-    // Initialize square root lookup table
-    m_sqrtTable.clear();
-    m_sqrtTable.resize(SQRT_TABLE_SIZE);
-
-    for (int i = 0; i < SQRT_TABLE_SIZE; ++i)
-    {
-        // Calculate value for this table entry (range 0 to 1000)
-        float value = static_cast<float>(i) / SQRT_PRECISION_FACTOR;
-        m_sqrtTable[i] = std::sqrt(value);
-    }
-
 #if defined(_DEBUG_MATHPRECALC_)
     debug.logDebugMessage(LogLevel::LOG_INFO,
-        L"[MathPrecalculation] Trigonometric tables initialized - Sin/Cos entries: %d, Sqrt entries: %d",
-        TRIG_TABLE_SIZE, SQRT_TABLE_SIZE);
+        L"[MathPrecalculation] Trigonometric tables initialized - Sin/Cos entries: %d",
+        TRIG_TABLE_SIZE);
 #endif
 }
 
@@ -662,7 +658,7 @@ float MathPrecalculation::FastSin(float angle) const
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated sine value
     return m_trigonometricTable[index].sine;
@@ -690,7 +686,7 @@ float MathPrecalculation::FastCos(float angle) const
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated cosine value
     return m_trigonometricTable[index].cosine;
@@ -718,7 +714,7 @@ float MathPrecalculation::FastTan(float angle) const
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated tangent value
     return m_trigonometricTable[index].tangent;
@@ -746,7 +742,7 @@ float MathPrecalculation::FastCot(float angle) const
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated cotangent value
     return m_trigonometricTable[index].cotangent;
@@ -771,7 +767,7 @@ float MathPrecalculation::FastASin(float value) const
     index = std::clamp(index, 0, INVERSE_TRIG_TABLE_SIZE - 1);
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated arcsine value
     return m_inverseTrigonometricTable[index].arcSine;
@@ -796,7 +792,7 @@ float MathPrecalculation::FastACos(float value) const
     index = std::clamp(index, 0, INVERSE_TRIG_TABLE_SIZE - 1);
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated arccosine value
     return m_inverseTrigonometricTable[index].arcCosine;
@@ -832,7 +828,7 @@ float MathPrecalculation::FastATan(float value) const
     index = std::clamp(index, 0, INVERSE_TRIG_TABLE_SIZE - 1);
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated arctangent value
     return m_inverseTrigonometricTable[index].arcTangent;
@@ -949,7 +945,7 @@ void MathPrecalculation::FastSinCosDeg(float degrees, float& outSin, float& outC
     outCos = d0.cosine + (d1.cosine - d0.cosine) * frac;
 
     // Statistics: one bump for the pair, matching FastSinCos.
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 }
 
 const std::vector<XMFLOAT2>& MathPrecalculation::GetUnitCircle(int segments) const
@@ -1027,49 +1023,12 @@ void MathPrecalculation::FastSinCos(float angle, float& outSin, float& outCos) c
     }
 
     // Increment lookup counter for statistics (single lookup for both values)
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return both precalculated values efficiently
     const TrigonometricData& data = m_trigonometricTable[index];
     outSin = data.sine;
     outCos = data.cosine;
-}
-
-float MathPrecalculation::FastSqrt(float value) const
-{
-    // Ensure the system is initialized before attempting lookup
-    if (!m_bIsInitialized.load())
-    {
-        debug.logDiagLevelMessage(LogLevel::LOG_WARNING, L"[MathPrecalculation] FastSqrt called before initialization");
-        return std::sqrt(value);  // Fallback to standard square root
-    }
-
-    // Handle negative values
-    if (value < 0.0f)
-    {
-        return 0.0f;  // Return 0 for negative values
-    }
-
-    // Handle values beyond table range
-    if (value >= 1000.0f)
-    {
-        return std::sqrt(value);  // Fallback to standard square root for large values
-    }
-
-    // Convert value to table index
-    int index = static_cast<int>(value * SQRT_PRECISION_FACTOR);
-
-    // Ensure index is within bounds
-    if (index >= SQRT_TABLE_SIZE)
-    {
-        index = SQRT_TABLE_SIZE - 1;
-    }
-
-    // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
-
-    // Return precalculated square root value
-    return m_sqrtTable[index];
 }
 
 
@@ -1135,7 +1094,7 @@ void MathPrecalculation::FastYuvToRgb(uint8_t y, uint8_t u, uint8_t v, uint8_t& 
         outB = m_yuvToRgbLookup[baseIndex + 2];
 
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
     else
     {
@@ -1255,7 +1214,7 @@ float MathPrecalculation::FastLerp(float start, float end, float t) const
     float coefficient = m_interpolationTable[index].linear;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1287,7 +1246,7 @@ float MathPrecalculation::FastSmoothStep(float start, float end, float t) const
     float coefficient = m_interpolationTable[index].smoothStep;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1319,7 +1278,7 @@ float MathPrecalculation::FastSmootherStep(float start, float end, float t) cons
     float coefficient = m_interpolationTable[index].smootherStep;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1351,7 +1310,7 @@ float MathPrecalculation::FastEaseIn(float start, float end, float t) const
     float coefficient = m_interpolationTable[index].easeIn;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1383,7 +1342,7 @@ float MathPrecalculation::FastEaseOut(float start, float end, float t) const
     float coefficient = m_interpolationTable[index].easeOut;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1424,7 +1383,7 @@ float MathPrecalculation::FastEaseInOut(float start, float end, float t) const
     float coefficient = m_interpolationTable[index].easeInOut;
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return interpolated value
     return start + coefficient * (end - start);
@@ -1448,7 +1407,7 @@ XMFLOAT2 MathPrecalculation::GetParticleDirection(int particleIndex, int totalPa
     if (it != m_explosionPatterns.end() && particleIndex < static_cast<int>(it->second.size()))
     {
         // Return precalculated direction from explosion pattern
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         return it->second[particleIndex];
     }
 
@@ -1457,7 +1416,7 @@ XMFLOAT2 MathPrecalculation::GetParticleDirection(int particleIndex, int totalPa
     angleIndex = std::clamp(angleIndex, 0, PARTICLE_ANGLE_DIVISIONS - 1);
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated direction
     return m_particleDirections[angleIndex].direction;
@@ -1475,7 +1434,7 @@ XMFLOAT2 MathPrecalculation::GetParticleVelocity(float angle, float speed) const
     if (m_bIsInitialized.load() && angleIndex < static_cast<int>(m_particleDirections.size()))
     {
         direction = m_particleDirections[angleIndex].direction;
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
     else
     {
@@ -1530,7 +1489,7 @@ XMMATRIX MathPrecalculation::GetScaleMatrix(float scaleX, float scaleY, float sc
         auto it = m_scaleMatrixCache.find(scaleKey);
         if (it != m_scaleMatrixCache.end())
         {
-            m_lookupCount.fetch_add(1);
+            CPGE_MATH_COUNT_LOOKUP();
             return it->second;
         }
     }
@@ -1561,7 +1520,7 @@ XMMATRIX MathPrecalculation::GetRotationMatrix(float angleX, float angleY, float
             auto it = m_rotationMatrixCache.find(rotationKey);
             if (it != m_rotationMatrixCache.end())
             {
-                m_lookupCount.fetch_add(1);
+                CPGE_MATH_COUNT_LOOKUP();
                 return it->second;
             }
         }
@@ -1575,7 +1534,7 @@ XMMATRIX MathPrecalculation::GetRotationMatrix(float angleX, float angleY, float
             auto it = m_rotationMatrixCache.find(rotationKey);
             if (it != m_rotationMatrixCache.end())
             {
-                m_lookupCount.fetch_add(1);
+                CPGE_MATH_COUNT_LOOKUP();
                 return it->second;
             }
         }
@@ -1589,7 +1548,7 @@ XMMATRIX MathPrecalculation::GetRotationMatrix(float angleX, float angleY, float
             auto it = m_rotationMatrixCache.find(rotationKey);
             if (it != m_rotationMatrixCache.end())
             {
-                m_lookupCount.fetch_add(1);
+                CPGE_MATH_COUNT_LOOKUP();
                 return it->second;
             }
         }
@@ -1633,7 +1592,7 @@ float MathPrecalculation::GetCharacterWidthFast(wchar_t character, float fontSiz
     auto it = m_characterWidthCache.find(character);
     if (it != m_characterWidthCache.end())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         return it->second * fontSize;
     }
 
@@ -1682,7 +1641,7 @@ float MathPrecalculation::GetTextTransparencyFast(float position, float regionSt
     index = std::clamp(index, 0, static_cast<int>(m_transparencyLookup.size() - 1));
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Return precalculated transparency value
     return m_transparencyLookup[index];
@@ -1697,7 +1656,6 @@ size_t MathPrecalculation::GetMemoryUsage() const
 
     // Calculate memory usage for each lookup table
     totalMemory += m_trigonometricTable.size() * sizeof(TrigonometricData);
-    totalMemory += m_sqrtTable.size() * sizeof(float);
     totalMemory += m_colorConversionTable.size() * sizeof(ColorConversionData);
     totalMemory += m_yuvToRgbLookup.size() * sizeof(uint8_t);                   // Vector-based YUV lookup
     totalMemory += m_clampTable.size() * sizeof(uint8_t);
@@ -1749,13 +1707,6 @@ bool MathPrecalculation::ValidateTables() const
     if (m_trigonometricTable.size() != TRIG_TABLE_SIZE)
     {
         debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"[MathPrecalculation] Trigonometric table size mismatch");
-        isValid = false;
-    }
-
-    // Validate square root table
-    if (m_sqrtTable.size() != SQRT_TABLE_SIZE)
-    {
-        debug.logDiagLevelMessage(LogLevel::LOG_ERROR, L"[MathPrecalculation] Square root table size mismatch");
         isValid = false;
     }
 
@@ -1861,7 +1812,6 @@ void MathPrecalculation::DumpTableStatistics() const
     debug.logLevelMessage(LogLevel::LOG_INFO, L"[MathPrecalculation] === Lookup Table Statistics ===");
     debug.logDebugMessage(LogLevel::LOG_INFO, L"Trigonometric table entries: %d", TRIG_TABLE_SIZE);
     debug.logDebugMessage(LogLevel::LOG_INFO, L"Inverse trigonometric table entries: %d", INVERSE_TRIG_TABLE_SIZE);
-    debug.logDebugMessage(LogLevel::LOG_INFO, L"Square root table entries: %d", SQRT_TABLE_SIZE);
     debug.logDebugMessage(LogLevel::LOG_INFO, L"Color conversion entries: %d", COLOR_CONVERSION_TABLE_SIZE);
     debug.logDebugMessage(LogLevel::LOG_INFO, L"Interpolation table entries: %d", INTERPOLATION_TABLE_SIZE);
     debug.logDebugMessage(LogLevel::LOG_INFO, L"Particle directions: %d", PARTICLE_ANGLE_DIVISIONS);
@@ -1907,9 +1857,6 @@ void MathPrecalculation::Cleanup()
     // Clear all lookup tables and free memory
     m_trigonometricTable.clear();
     m_trigonometricTable.shrink_to_fit();
-
-    m_sqrtTable.clear();
-    m_sqrtTable.shrink_to_fit();
 
     m_colorConversionTable.clear();
     m_colorConversionTable.shrink_to_fit();
@@ -1977,18 +1924,11 @@ void MathPrecalculation::Cleanup()
 //==============================================================================
 float MathPrecalculation::NormalizeAngle(float angle) const
 {
-    // Normalize angle to range [0, 2π]
-    while (angle < 0.0f)
-    {
-        angle += 2.0f * XM_PI;
-    }
-
-    while (angle >= 2.0f * XM_PI)
-    {
-        angle -= 2.0f * XM_PI;
-    }
-
-    return angle;
+    // Wrap into [0, 2*pi] in constant time.  Game clocks feed ever-growing angles through here, so a subtract-one-turn loop
+    // would cost more every minute of play (and never end for an infinite input).  Rounding may leave exactly 2*pi:
+    // AngleToIndex clamps it to the last table entry.
+    constexpr float kTurn = 2.0f * XM_PI;
+    return angle - kTurn * std::floor(angle * (1.0f / kTurn));
 }
 
 int MathPrecalculation::AngleToIndex(float angle) const
@@ -2055,7 +1995,7 @@ uint32_t MathPrecalculation::FastRotateLeft(uint32_t value, int positions) const
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Fast bit rotation using optimized approach
     positions = positions % 32; // Normalize positions to valid range [0, 31]
@@ -2073,7 +2013,7 @@ uint32_t MathPrecalculation::FastRotateRight(uint32_t value, int positions) cons
     }
 
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
 
     // Fast bit rotation using optimized approach
     positions = positions % 32; // Normalize positions to valid range [0, 31]
@@ -2100,7 +2040,7 @@ uint32_t MathPrecalculation::FastFNV1aHash(const void* data, size_t size) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return hash;
@@ -2126,7 +2066,7 @@ uint64_t MathPrecalculation::FastFNV1aHash64(const void* data, size_t size) cons
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return hash;
@@ -2158,7 +2098,7 @@ uint32_t MathPrecalculation::FastModPow(uint32_t base, uint32_t exponent, uint32
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return result;
@@ -2190,7 +2130,7 @@ void MathPrecalculation::FastByteSwap(uint8_t* data, size_t size) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 }
 
@@ -2208,7 +2148,7 @@ uint32_t MathPrecalculation::FastCountSetBits(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return count;
@@ -2228,7 +2168,7 @@ uint32_t MathPrecalculation::FastReverseBits(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return result;
@@ -2254,7 +2194,7 @@ uint8_t MathPrecalculation::FastCountLeadingZeros(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return count;
@@ -2281,7 +2221,7 @@ uint8_t MathPrecalculation::FastCountTrailingZeros(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return count;
@@ -2295,7 +2235,7 @@ bool MathPrecalculation::FastIsPowerOfTwo(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return result;
@@ -2319,7 +2259,7 @@ uint32_t MathPrecalculation::FastNextPowerOfTwo(uint32_t value) const
     // Increment lookup counter for statistics
     if (m_bIsInitialized.load())
     {
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
     }
 
     return value;
@@ -2355,7 +2295,7 @@ float MathPrecalculation::FastGravityIntensity(float distance, float mass, float
     float gravityForce = intensity * mass / distanceSquared;
     
     // Increment lookup counter for statistics
-    m_lookupCount.fetch_add(1);
+    CPGE_MATH_COUNT_LOOKUP();
     
 #if defined(_DEBUG_MATHPRECALC_)
     static int debugCounter = 0;
@@ -2413,7 +2353,7 @@ XMFLOAT3 MathPrecalculation::FastReflectionVector(const XMFLOAT3& incoming, cons
         reflection.z *= restitution;
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         debug.logDebugMessage(LogLevel::LOG_DEBUG, 
@@ -2464,7 +2404,7 @@ float MathPrecalculation::FastInertiaCoefficient(float mass, float radius) const
         float inertiaCoefficient = (2.0f / 5.0f) * mass * radiusSquared;
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         static int debugCounter = 0;
@@ -2545,7 +2485,7 @@ XMFLOAT3 MathPrecalculation::FastCollisionResponse(const XMFLOAT3& velocity, con
         result.z = reflectedNormal.z + reflectedTangential.z;
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         debug.logDebugMessage(LogLevel::LOG_DEBUG, 
@@ -2611,7 +2551,7 @@ float MathPrecalculation::FastAudioPropagation(float distance, float occlusionFa
         occludedAttenuation = std::clamp(occludedAttenuation, 0.0f, 1.0f);
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         static int debugCounter = 0;
@@ -2736,7 +2676,7 @@ XMFLOAT3 MathPrecalculation::FastProjectileTrajectory(const XMFLOAT3& startPos, 
         launchVelocity.z = horizontalDirection.z * horizontalSpeed;
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         debug.logDebugMessage(LogLevel::LOG_DEBUG, 
@@ -2787,7 +2727,7 @@ float MathPrecalculation::FastOrbitalVelocity(float distance, float mass) const
         float orbitalVelocity = FastSqrt(mass / distance);
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         static int debugCounter = 0;
@@ -2841,7 +2781,7 @@ float MathPrecalculation::FastEscapeVelocity(float distance, float mass) const
         float escapeVelocity = FastSqrt(2.0f * mass / distance);
         
         // Increment lookup counter for statistics
-        m_lookupCount.fetch_add(1);
+        CPGE_MATH_COUNT_LOOKUP();
         
 #if defined(_DEBUG_MATHPRECALC_)
         static int debugCounter = 0;

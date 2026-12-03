@@ -35,6 +35,9 @@ bool Configuration::loadConfig() {
         debug.logLevelMessage(LogLevel::LOG_WARNING,
             L"[Configuration] GameConfig.cfg not found - saving and using default configuration.");
         myConfig = MyConfig();
+        // First start on this machine (packages ship without GameConfig.cfg): the
+        // saved defaults must already name a renderer this binary was built with.
+        myConfig.rendererType = ValidateRendererForPlatform(myConfig.rendererType);
         if (!saveConfig()) {
             debug.logLevelMessage(LogLevel::LOG_CRITICAL,
                 L"[Configuration] Failed to save default GameConfig.cfg!");
@@ -65,12 +68,8 @@ bool Configuration::loadConfig() {
         myConfig.aiRecallRecent = j.value("aiRecallRecent", true);
         myConfig.aiAdaptiveStrategies = j.value("aiAdaptiveStrategies", true);
         myConfig.aiRestartCountdown = j.value("aiRestartCountdown", true);
-        // Recording master enable (Game Play tab, METAL_DESIGN.md §8).
-        // The default is the platform-guarded field default above, so it
-        // applies only when the key is absent — a saved choice is never
-        // overwritten.  NOT part of calculateChecksum() (same rule as the
-        // shadow / vector / AI fields): adding it there would fail validation
-        // on every existing config and reset it.
+        // Recording master enable: the default is the platform-guarded field default, so it applies only when the key is absent.
+        // NOT part of calculateChecksum(): adding it there would fail validation on every existing config and reset it.
         myConfig.enableRecording = j.value("enableRecording", myConfig.enableRecording);
         myConfig.showDebugInfo = j.value("showDebugInfo", false);
         myConfig.buildVersion = j["buildVersion"];
@@ -117,10 +116,13 @@ bool Configuration::loadConfig() {
         myConfig.reflectionLive   = j.value("reflectionLive", true);
         myConfig.brightness       = std::clamp(j.value("brightness", 1.0), 0.5, 1.5);
         myConfig.contrast         = std::clamp(j.value("contrast",   1.0), 0.5, 1.5);
+        myConfig.renderAngle      = std::clamp(j.value("renderAngle", 0), 0, 3);   // Render Angle: 0 / 90 / 180 / 270 deg
         myConfig.emissionEnabled   = j.value("emissionEnabled", true);
         myConfig.emissionIntensity = std::clamp(j.value("emissionIntensity", 1.0), 0.0, 3.0);
         // Vector system quality: optional keys (older configs do not have them), clamped to the ranges the Video tab offers.
         myConfig.vectorQuality    = std::clamp(j.value("vectorQuality", 0), 0, 3);
+        myConfig.vectorAutoOptimizeGames = j.value("vectorAutoOptimizeGames", false);
+        myConfig.vectorLighting   = std::clamp(j.value("vectorLighting", 2), 0, 3);
         myConfig.vectorTargetFps  = std::clamp(j.value("vectorTargetFps", 60), 20, 240);
         myConfig.vectorDetailDist = std::clamp(j.value("vectorDetailDist", 1.0), 0.5, 2.0);
         myConfig.vectorShadows    = j.value("vectorShadows", true);
@@ -255,9 +257,12 @@ bool Configuration::saveConfig() {
         j["reflectionLive"]   = myConfig.reflectionLive;
         j["brightness"]       = myConfig.brightness;
         j["contrast"]         = myConfig.contrast;
+        j["renderAngle"]      = myConfig.renderAngle;
         j["emissionEnabled"]   = myConfig.emissionEnabled;
         j["emissionIntensity"] = myConfig.emissionIntensity;
         j["vectorQuality"]     = myConfig.vectorQuality;
+        j["vectorAutoOptimizeGames"] = myConfig.vectorAutoOptimizeGames;
+        j["vectorLighting"]    = myConfig.vectorLighting;
         j["vectorTargetFps"]   = myConfig.vectorTargetFps;
         j["vectorDetailDist"]  = myConfig.vectorDetailDist;
         j["vectorShadows"]     = myConfig.vectorShadows;
@@ -439,8 +444,10 @@ long double Configuration::calculateChecksum(const MyConfig& cfg) const
         hash *= 1099511628211ULL;
     }
 
-    // Convert to long double in a way that's not obviously tied to input
-    long double obscured = static_cast<long double>(hash) / 1337.77;
+    // Convert in a way that's not obviously tied to input.  Computed in double because JSON stores a double:
+    // long double is wider on Android arm64 (and x86 Linux), so the saved value never matched on reload there.
+    // MSVC long double is double, so existing Windows config files keep validating.
+    const double obscured = static_cast<double>(hash) / 1337.77;
 
     return obscured;
 }

@@ -158,3 +158,7 @@ Verification: Vulkan Android build links clean with the mirror
 (`android-vulkan-build-8.log`, exit 0). Logcat output and the
 internal-storage file are untested on a device (no device/emulator was
 available) — step 3 work.
+
+## Version and debug information (SystemInfo.h)
+
+The F2 overlay (DirectX 11, DirectX 12, OpenGL on Windows, Vulkan on Windows) shows the build version, platform, render system and live values. Typing `/about` in the F8 console prints the same block once, in Debug and Release builds. All of it comes from `SystemInfo.h`: `SysDebugFrame(w, h)` (once per frame, returns the FPS), `SysDebugInfoTextW(...)`, `SysVersionW()` and `SysVersionTagW()`. Add new fields there only.

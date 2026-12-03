@@ -476,6 +476,8 @@ uint32_t Joystick::ReadPadButtons(int slot, const JOYINFOEX& ji, float* leftTrig
 #if defined(PLATFORM_WINDOWS)
 void Joystick::detectJoysticks() {
     std::lock_guard<std::recursive_mutex> lock(m_joyMutex);                          // no other thread may be inside winmm or reading the list during a re-scan
+    // A pad that has just dropped out is being re-enumerated by USB / Bluetooth.  Probing winmm during that window is what raised Windows' "Unknown Hard Error" box and stalled the frame, so wait it out.
+    if (GetTickCount64() < m_settleUntilMs.load(std::memory_order_relaxed)) return;
     // Build the new list first and swap it in, so the list is never seen half rebuilt (it used to be cleared, then refilled).
     std::vector<int> found;
     found.reserve(MAX_JOYSTICKS);
@@ -658,11 +660,19 @@ bool Joystick::ReadRawPad(int joystickID, JOYINFOEX& ji) {
     ji = {};
     ji.dwSize = sizeof(JOYINFOEX);
     ji.dwFlags = JOY_RETURNALL;
+    // Never call into winmm while a lost pad is re-enumerating (2.5 s after a failed read); a missing pad costs one probe, not one per frame.
+    const unsigned long long now = GetTickCount64();
+    if (now < m_settleUntilMs.load(std::memory_order_relaxed)) return false;
     const MMRESULT result = joyGetPosEx(static_cast<UINT>(joystickID), &ji);
     if (result != JOYERR_NOERROR) {
+        if (m_lastGoodSlot.load(std::memory_order_relaxed) == joystickID) {          // a pad that WAS there has gone
+            m_lastGoodSlot.store(-1, std::memory_order_relaxed);
+            m_settleUntilMs.store(now + 2500ULL, std::memory_order_relaxed);
+        }
         LogJoystickWarningWithResult(L"ReadRawPad: failed to read joystick " + std::to_wstring(joystickID), result);
         return false;
     }
+    m_lastGoodSlot.store(joystickID, std::memory_order_relaxed);
     return true;
 }
 #elif defined(PLATFORM_LINUX)
@@ -1450,8 +1460,11 @@ bool Joystick::readJoystickState(int joystickID, JoystickState& state) {
     state.info.dwSize = sizeof(JOYINFOEX);
     state.info.dwFlags = JOY_RETURNALL;
 
+    const unsigned long long nowMs = GetTickCount64();
+    if (nowMs < m_settleUntilMs.load(std::memory_order_relaxed)) return false;      // a lost pad is re-enumerating: leave winmm alone
     const MMRESULT result = joyGetPosEx(static_cast<UINT>(joystickID), &state.info);
     if (result != JOYERR_NOERROR) {
+        m_settleUntilMs.store(nowMs + 2500ULL, std::memory_order_relaxed);
         LogJoystickWarningWithResult(L"Failed to read joystick " + std::to_wstring(joystickID), result);
         return false;
     }

@@ -282,6 +282,10 @@ public:
     void PushClipRect(float x, float y, float w, float h) override;
     void PopClipRect() override;
     
+    // Fast 2D path for heavy vector scenes (DX11Gpu2D.inl): shapes are queued as triangles and drawn by Direct3D.
+    bool BeginGpu2D() override;
+    void EndGpu2D() override;
+
     // Helper Functions
     bool SetFullScreen(void) override;
     bool SetFullExclusive(uint32_t width, uint32_t height) override;
@@ -386,10 +390,56 @@ private:
     void BindMainRenderTargets();                                  // MSAA colour (or back buffer) + depth for the 3D pass
     void BeginMsaaScenePass();                                     // Copies the D2D background into the MSAA target, binds it
     void ResolveMsaaScenePass();                                   // MSAA colour -> back buffer, rebinds the back buffer (no depth)
+
+    // ---- Render Angle (RenderAngle.h).  All of this stays empty at angle 0 (zero cost). ----
+    // While an angle is latched every "back buffer" the renderer draws into (3D RTV, D2D target, MSAA resolve)
+    // is m_angleCanvasTex instead; PresentRenderAngle() rotates it into the real swap-chain buffer.
+    int                              m_angle = 0;                  // latched at Initialize(): 0..3
+    ComPtr<ID3D11Texture2D>          m_angleCanvasTex;             // logical frame (portrait at 90 / 270)
+    ComPtr<ID3D11ShaderResourceView> m_angleCanvasSRV;
+    ComPtr<ID3D11RenderTargetView>   m_anglePresentRTV;            // RTV on the REAL back buffer; released before every ResizeBuffers
+    ComPtr<ID3D11PixelShader>        m_anglePS;                    // rotate copy (angle baked in by a #define)
+    UINT                             m_angleCanvasW = 0, m_angleCanvasH = 0;
+    UINT                             m_anglePresentW = 0, m_anglePresentH = 0;
+    HRESULT GetFrameBuffer(ComPtr<ID3D11Texture2D>& out);           // swap-chain buffer, or the canvas when rotated
+    void    SyncRenderAngleTargets();                              // per frame: depth / viewport / iOrig / camera follow the canvas
+    void    PresentRenderAngle();                                  // canvas -> back buffer, rotated (before capture + Present)
+    void    ApplyRenderAngleChange();                              // LIVE change (Video tab preview): rebuild every frame target for the new angle
 public:
     bool UsingMsaa() const { return m_msaaSampleCount > 1 && m_msaaColorTex != nullptr; }
     UINT GetMsaaSampleCount() const { return m_msaaSampleCount; }
 private:
+    // --- GPU 2D queue (DX11Gpu2D.inl) ---
+    struct Gpu2DVertex { float x, y; uint32_t rgba; };            // position in Direct2D units + packed colour
+    bool  m_gpu2d = false;                                         // between BeginGpu2D() and EndGpu2D()
+    bool  m_g2Feather = false;                                     // soft 1 px polygon edges (anti-aliasing on)
+    std::vector<Gpu2DVertex>         m_g2Vertices;                 // this frame's queue (only grows)
+    size_t                           m_g2BufferCapacity = 0;       // vertices the GPU buffer holds
+    ID3D11Device*                    m_g2Device = nullptr;         // device the resources below belong to (not owned)
+    std::vector<D2D1_RECT_F>         m_g2ClipRects;                // the clip rectangles currently pushed (Direct2D units)
+    ComPtr<ID3D11VertexShader>       m_g2VS;
+    ComPtr<ID3D11PixelShader>        m_g2PS;
+    ComPtr<ID3D11InputLayout>        m_g2Layout;
+    ComPtr<ID3D11Buffer>             m_g2Constants;
+    ComPtr<ID3D11Buffer>             m_g2Buffer;
+    ComPtr<ID3D11BlendState>         m_g2Blend;
+    ComPtr<ID3D11DepthStencilState>  m_g2Depth;
+    ComPtr<ID3D11RasterizerState>    m_g2Raster;
+    ID3D11Device*        Gpu2DDevice() const  { return m_d3dDevice.Get(); }
+    ID3D11DeviceContext* Gpu2DContext() const { return m_d3dContext.Get(); }
+    ID2D1RenderTarget*   Gpu2DTarget() const  { return m_d2dRenderTarget.Get(); }
+    ComPtr<ID3D11RenderTargetView> Gpu2DTargetView() { return m_renderTargetView; }
+    bool Gpu2DEnsureResources();
+    void Gpu2DRelease();
+    void Gpu2DFlush();                                             // draw the queue now (before any Direct2D drawing inside the bracket)
+    Gpu2DVertex* Gpu2DAdd(size_t count);
+    void Gpu2DQuad(uint32_t rgba, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3);
+    void Gpu2DSegment(uint32_t rgba, float x0, float y0, float x1, float y1, float thickness);
+    void Gpu2DPolygon(const Vector2* points, int count, const MyColor& color);
+    void Gpu2DEllipse(float cx, float cy, float rx, float ry, float rotRad, const MyColor& color, bool filled);
+    void Gpu2DRectangle(const Vector2& position, const Vector2& size, const MyColor& color);
+    void Gpu2DCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY, const MyColor& color, float thickness);
+
     void SetupViewport();
     void SetupPipelineStates();
     void LoadShaders();

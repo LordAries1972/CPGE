@@ -169,7 +169,7 @@ namespace MyShapes
 
     // A realistic cratered asteroid (Planet Assault): elongated and flattened, fractal-noise lumps, bowl-and-rim impact craters, face tones that follow the ground height.
     // subdiv 2 = 320 faces, 1 = 80, 0 = 20.  Nominal radius about 1.
-    Mesh BuildAsteroidMesh(int subdiv, unsigned seed);
+    Mesh BuildAsteroidMesh(int subdiv, unsigned seed, bool painted = true);     // painted: each face gets its own rock colour (browns, greys, blues, gold, orange, blended shadows); painted = false keeps the plain tone-only mesh that the instance colour tints (ice / gold / power-up rocks)
 
     // Voxel mesh from an ASCII picture. rows[0] is the top row; '.' empty, '#' instance colour, a/r/y/w/k/s/b = fixed colours. `depth` layers are
     // extruded in Z. Only faces that touch empty space are generated.
@@ -237,6 +237,7 @@ namespace MyShapes
     struct FleetEngine { MyVector pos; float r = 0.05f, len = 0.2f; };
     const std::vector<FleetEngine>& FleetEngines(int fleetId);                        // empty for ships without engines (the mine) or an out-of-range id
     // Mesh tools and a procedural ship generator (see VectorShapes.cpp): a rounded-edge twin of any mesh, the wing-tip / fin positions of a mesh, and 40 ship shapes (10 designs x 4 variants).
+    // (This BevelMesh RETURNS a new bevelled mesh and leaves `src` untouched; the in-place BevelMesh(Mesh&, float) below chamfers a mesh where it stands.)
     Mesh BevelMesh(const Mesh& src, float inset = 0.10f, float lift = 0.010f);
     void FindStrobePoints(const Mesh& m, MyVector& port, MyVector& starboard, MyVector& top);
     void BuildProceduralShip(int design, int variant, unsigned seed, Mesh& out, std::vector<FleetEngine>& engines);
@@ -291,6 +292,15 @@ namespace MyShapes
     // Articulated person, part 3: one leg with its ORIGIN AT THE HIP, hanging along -Y so the game can swing it about Z.
     Mesh BuildHumLegMesh();
 
+    // The detailed Jumpman hero (cap, face, overalls, backpack, gloves, boots), built as jointed parts so the knees and elbows bend.  All paint is fixed, so the
+    // instance colour does not matter.  Same frame as the articulated person: facing +X, left / right = +/-Z, 1 unit tall, the body's origin 0.5 above the soles.
+    // Limb origins are at the joint and the parts hang along -Y; one mesh serves both sides.
+    Mesh BuildJumpmanBodyMesh();                                    // head, cap, torso, belt, backpack
+    Mesh BuildJumpmanUpperArmMesh();                                // origin at the shoulder; the elbow is at y = -0.14
+    Mesh BuildJumpmanForearmMesh();                                 // origin at the elbow; gloved hand
+    Mesh BuildJumpmanThighMesh();                                   // origin at the hip; the knee is at y = -0.20
+    Mesh BuildJumpmanShinMesh();                                    // origin at the knee; boot and sole, bottom at y = -0.232
+
     // A gun barrel that pivots at its own origin (the game turns it about Z to track a target), about 0.9 units long.
     Mesh BuildGunMesh();
 
@@ -317,6 +327,15 @@ namespace MyShapes
 
     // Builds the seven articulated dungeon monsters (body + separately animated limbs) into `set`. Call once at start-up.
     void BuildCreatures(CreatureSet& set);
+    // Rounds the hard edges of a mesh: every small convex solid in it (4..12 faces, not glowing, not tiny) has its edges and corners CHAMFERED - each face shrinks a little toward its centre, the gap along every
+    // shared edge becomes a bevel strip (tone = the average of the two faces) and every corner a small cap - so a boxy model catches the light as if its edges were curved.  maxWidth caps the bevel (model units).
+    void BevelMesh(Mesh& m, float maxWidth = 0.05f);
+
+    // Dominion (the RTS): a detailed mesh for each of the 19 buildings (bld[0..nB-1], in RtBld order) and each of the 22 units (unit[0..nU-1], in RtUnitT order).  Buildings are centred on the
+    // origin and stand on y = 0; units face +X.  Team-coloured parts use the instance colour.  Call once at start-up (DominionMeshes.inl).
+    void BuildDominion(Mesh* bld, int nB, Mesh* unit, int nU, bool rounded = false);      // rounded: the close-up models (curved edges, smooth cylinders, site dressing)
+    void BuildDominionNuke(Mesh& out);                                  // Dominion's nuclear warhead, lying along +X
+    void BuildDominionScenery(Mesh* out, int n);                       // Dominion landscape models: 22 close-up + 22 cheap (trees, bushes, boulders, mountains, hill mound)
 
 
     // ----------------------------------------------------------------------------------------------------

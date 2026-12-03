@@ -33,6 +33,8 @@
 #include "Lights.h"
 #include "SceneManager.h"
 #include "MoviePlayer.h"
+#include <cstddef>                                                               // offsetof (batched 2D vertex layout)
+#include "MathPrecalculation.h"                                             // FAST_SIN / FAST_COS (table trig) for the unit-circle table of the batched 2D circles
 #include "assembly.h"
 
 // Platform-specific linking directives
@@ -153,6 +155,7 @@ void OpenGLRenderer::Initialize(NativeWindowHandle hwnd, NativeInstanceHandle hI
     // Seed render-target dimensions before SetupViewport is called
     m_renderTargetWidth  = iOrigWidth;
     m_renderTargetHeight = iOrigHeight;
+    m_angle = RenderAngle::Latch(config.myConfig.renderAngle);                 // Render Angle: fixed until the next video restart
 
     // Initialize OpenGL Context and Extensions
     CreateOpenGLContext(hwnd);                                                  // Create platform-specific OpenGL context
@@ -439,6 +442,55 @@ void main() {
         fragColor = uColor;
 }
 )";
+
+// ---------------------------------------------------------------------------
+// BATCHED 2D shader (see "Batched 2D stream" in OpenGLRenderer.h).  The colour travels PER VERTEX (normalised RGBA bytes), so a run of
+// differently coloured shapes is still ONE draw; textured runs multiply the texel by that colour exactly as k_2dFragGLSL multiplies by uColor.
+// ---------------------------------------------------------------------------
+static const char* k_b2dVertGLSL = R"(
+#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in vec4 aColor;
+out vec2 vUV;
+out vec4 vColor;
+uniform mat4 uOrtho;
+void main() {
+    gl_Position = uOrtho * vec4(aPos, 0.0, 1.0);
+    vUV = aUV;
+    vColor = aColor;
+}
+)";
+
+static const char* k_b2dFragGLSL = R"(
+#version 330 core
+in vec2 vUV;
+in vec4 vColor;
+out vec4 fragColor;
+uniform sampler2D uTex;
+uniform bool uUseTex;
+void main() {
+    fragColor = uUseTex ? texture(uTex, vUV) * vColor : vColor;
+}
+)";
+
+namespace
+{
+    // Unit circle in 64 steps (cos, sin), built ONCE from the MathPrecalculation trig tables; entry 64 repeats entry 0 so a ring closes without a modulo.
+    // Circles step through it 1, 2 or 4 entries at a time (64 / 32 / 16 segments by size), so no circle ever calls sin / cos.
+    struct UnitCircle64
+    {
+        float c[65], s[65];
+        UnitCircle64()
+        {
+            constexpr float kStep = 6.28318530718f / 64.0f;
+            for (int i = 0; i < 64; ++i) { const float a = static_cast<float>(i) * kStep; c[i] = FAST_COS(a); s[i] = FAST_SIN(a); }
+            c[64] = c[0]; s[64] = s[0];
+        }
+    };
+    const UnitCircle64& Circle64() { static const UnitCircle64 table; return table; }
+    constexpr float kInv255 = 1.0f / 255.0f;                                   // colour bytes -> 0..1 by one multiply instead of a divide
+}
 
 // ---------------------------------------------------------------------------
 // 3-D vertex shader — left-handed world space, tangent-space normal mapping.
@@ -961,6 +1013,11 @@ void OpenGLRenderer::LoadShaders()
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void*)(2 * sizeof(float)));
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
+    m_2dOrthoUploaded = 0;                                                      // the 2D program has never received the ortho matrix
+
+    // The batched 2D stream (every 2D primitive in a few draws).  Failure is non-fatal: the immediate one-call paths stay in use.
+    if (!CreateBatch2DResources())
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[OpenGLRenderer] Batched 2D shader unavailable - 2D drawing uses the immediate (one draw per shape) path.");
     CheckOpenGLError("LoadShaders");
 }
 
@@ -980,111 +1037,37 @@ void OpenGLRenderer::UpdateUniformBuffers()
 // ─────────────────────────────────────────────────────────────────────────────
 void OpenGLRenderer::Render2DQuad(GLuint textureID, int x, int y, int w, int h,
                                    int srcX, int srcY, int srcW, int srcH,
-                                   const MyColor& tint, bool wrap)
+                                   const MyColor& tint, bool wrap, int texW, int texH)
 {
-    if (!m_2dShaderProgram.isLinked || !m_2dVAO) return;
     if (w <= 0 || h <= 0) return;
-
-    float sx = static_cast<float>(x);
-    float sy = static_cast<float>(y);
-    float sw = static_cast<float>(w);
-    float sh = static_cast<float>(h);
-
-    float W = static_cast<float>(m_renderTargetWidth  > 0 ? m_renderTargetWidth  : iOrigWidth);
-    float H = static_cast<float>(m_renderTargetHeight > 0 ? m_renderTargetHeight : iOrigHeight);
-    if (W <= 0.0f || H <= 0.0f) return;
-
-    // Orthographic projection: screen pixels (top-left origin) → NDC.
-    // Recomputed only when screen dimensions change; cached to avoid per-call rebuild.
-    if (W != m_cachedOrthoW || H != m_cachedOrthoH) {
-        m_cachedOrthoW = W; m_cachedOrthoH = H;
-        m_cachedOrtho[0]  =  2.0f/W; m_cachedOrtho[1]  = 0.0f;
-        m_cachedOrtho[2]  =  0.0f;   m_cachedOrtho[3]  = 0.0f;
-        m_cachedOrtho[4]  =  0.0f;   m_cachedOrtho[5]  = -2.0f/H;
-        m_cachedOrtho[6]  =  0.0f;   m_cachedOrtho[7]  = 0.0f;
-        m_cachedOrtho[8]  =  0.0f;   m_cachedOrtho[9]  = 0.0f;
-        m_cachedOrtho[10] = -1.0f;   m_cachedOrtho[11] = 0.0f;
-        m_cachedOrtho[12] = -1.0f;   m_cachedOrtho[13] = 1.0f;
-        m_cachedOrtho[14] =  0.0f;   m_cachedOrtho[15] = 1.0f;
-    }
 
     // UV coords — GDI+ stores images top-row-first, which GL places at t=0 (bottom).
     // The Y-flip in the ortho matrix means screen-top samples t=0 (= image top row).
     // So (u0,v0)=(0,0) at screen TL correctly maps to the image's top-left pixel.
     float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
     if (textureID && (srcW > 0 || srcH > 0)) {
-        // Always query actual texture dimensions for sub-rect blits.
-        // The old "skip query when srcX==0, srcY==0" optimisation was wrong: it
-        // assumed srcW/srcH equalled the full texture width/height, breaking every
-        // frame-0 sprite-sheet blit (e.g. loader ring animation circle, frame 0
-        // has srcX=0 but the sheet is 320px wide, not 32px).
-        GLint tw = 0, th = 0;
-        glBindTexture(GL_TEXTURE_2D, textureID);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH,  &tw);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
-        glBindTexture(GL_TEXTURE_2D, 0);
+        // A sub-rect needs the texture's real size.  Callers that own the texture (the Blit2D* family, the text paths) pass it in texW / texH, so the
+        // driver is NOT asked every call (glGetTexLevelParameteriv x 2 plus two binds per quad used to run for every atlas tile and every text line).
+        // Only callers that do not know it fall back to the query.  (The query must stay: frame-0 sprite-sheet blits have srcX = 0 but a sheet wider
+        // than the frame, so "srcX == 0 means the whole texture" is wrong.)
+        GLint tw = texW, th = texH;
+        if (tw <= 0 || th <= 0) {
+            glBindTexture(GL_TEXTURE_2D, textureID);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH,  &tw);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
         if (tw <= 0) tw = srcW;
         if (th <= 0) th = srcH;
         if (tw > 0 && th > 0) {
-            u0 = static_cast<float>(srcX)        / static_cast<float>(tw);
-            v0 = static_cast<float>(srcY)        / static_cast<float>(th);
-            u1 = static_cast<float>(srcX + srcW) / static_cast<float>(tw);
-            v1 = static_cast<float>(srcY + srcH) / static_cast<float>(th);
+            const float iw = 1.0f / static_cast<float>(tw), ih = 1.0f / static_cast<float>(th);      // two divides instead of four
+            u0 = static_cast<float>(srcX)        * iw;
+            v0 = static_cast<float>(srcY)        * ih;
+            u1 = static_cast<float>(srcX + srcW) * iw;
+            v1 = static_cast<float>(srcY + srcH) * ih;
         }
     }
-
-    float vertices[6][4] = {
-        { sx,      sy,      u0, v0 },
-        { sx + sw, sy,      u1, v0 },
-        { sx + sw, sy + sh, u1, v1 },
-        { sx,      sy,      u0, v0 },
-        { sx + sw, sy + sh, u1, v1 },
-        { sx,      sy + sh, u0, v1 },
-    };
-
-    glUseProgram(m_2dShaderProgram.programID);
-
-    if (m_uniforms2D.uOrtho  >= 0) glUniformMatrix4fv(m_uniforms2D.uOrtho,  1, GL_FALSE, m_cachedOrtho);
-    if (m_uniforms2D.uColor  >= 0) glUniform4f(m_uniforms2D.uColor,
-        tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, tint.a / 255.0f);
-
-    if (textureID) {
-        if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, 1);
-        if (m_uniforms2D.uTex    >= 0) glUniform1i(m_uniforms2D.uTex, 0);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, textureID);
-        if (wrap) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        } else {
-            // Ensure edge clamp in case a previous wrapped call changed the state
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        }
-    } else {
-        if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, 0);
-    }
-
-    // Disable depth test and face culling for 2D overlay rendering.
-    // Culling MUST be disabled: the ortho Y-flip makes quads appear CW in window
-    // space (back faces), which GL_CULL_FACE would silently discard → black screen.
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    glBindVertexArray(m_2dVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, m_2dVBO);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-
-    if (textureID) glBindTexture(GL_TEXTURE_2D, 0);
-    // Restore 3D pipeline states
-    glEnable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glUseProgram(0);
+    Render2DQuadUV(textureID, x, y, w, h, u0, v0, u1, v1, tint, wrap);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1093,6 +1076,24 @@ void OpenGLRenderer::Render2DQuad(GLuint textureID, int x, int y, int w, int h,
 void OpenGLRenderer::Cleanup()
 {
     if (bHasCleanedUp) return;
+
+    // STOP THE WORKER THREADS FIRST (as the DirectX renderers do): the render and loader threads use the objects released below,
+    // so they must be joined before anything is destroyed.  On Linux / Android WinMain has already joined them, and these calls
+    // then return at once.
+    threadManager.threadVars.bIsShuttingDown.store(true);                       // ends the render loop after its current frame
+    try {
+        threadManager.StopThread(THREAD_LOADER);
+        threadManager.TerminateThread(THREAD_LOADER);
+        #ifdef RENDERER_IS_THREAD
+            threadManager.StopThread(THREAD_RENDERER);
+            threadManager.TerminateThread(THREAD_RENDERER);                     // joins: no frame can be running after this line
+        #endif
+    }
+    catch (const std::exception& e) {
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[OpenGLRenderer] Could not stop a worker thread: " +
+            std::wstring(e.what(), e.what() + std::strlen(e.what())));
+    }
+
 
     // Restore screen resolution if we entered exclusive fullscreen.
     RestorePlatformDisplayMode();
@@ -1108,6 +1109,7 @@ void OpenGLRenderer::Cleanup()
         if (t.textureID) { glDeleteTextures(1, &t.textureID); t.textureID = 0; t.isLoaded = false; }
     }
 
+    ReleaseBatch2DResources();
     if (m_2dVBO)     { glDeleteBuffers(1, &m_2dVBO);             m_2dVBO = 0; }
     if (m_2dVAO)     { glDeleteVertexArrays(1, &m_2dVAO);        m_2dVAO = 0; }
     if (m_vertexArrayID) { glDeleteVertexArrays(1, &m_vertexArrayID); m_vertexArrayID = 0; }
@@ -1128,6 +1130,7 @@ void OpenGLRenderer::Cleanup()
     ReleaseShadowResourcesGL();
     ReleaseReflectionResourcesGL();
     ReleasePlanarResourcesGL();
+    ReleaseRenderAngleGL();
 
     ShutdownPlatformTextBackend();
 
@@ -1532,7 +1535,7 @@ void OpenGLRenderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
     const auto& tex = m_2dTextures[idx];
     if (!tex.isLoaded) return;
     Render2DQuad(tex.textureID, iX, iY, tex.width, tex.height,
-                 0, 0, tex.width, tex.height, MyColor(255,255,255,255), false);
+                 0, 0, tex.width, tex.height, MyColor(255,255,255,255), false, tex.width, tex.height);
 }
 
 void OpenGLRenderer::Blit2DObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY, int iW, int iH)
@@ -1542,7 +1545,7 @@ void OpenGLRenderer::Blit2DObjectToSize(BlitObj2DIndexType iIndex, int iX, int i
     const auto& tex = m_2dTextures[idx];
     if (!tex.isLoaded) return;
     Render2DQuad(tex.textureID, iX, iY, iW, iH,
-                 0, 0, tex.width, tex.height, MyColor(255,255,255,255), false);
+                 0, 0, tex.width, tex.height, MyColor(255,255,255,255), false, tex.width, tex.height);
 }
 
 // Blits one tile out of a tileset atlas image, selected by tileIndex (0-based, row-major).
@@ -1567,7 +1570,7 @@ void OpenGLRenderer::Blit2DAtlasTile(BlitObj2DIndexType iIndex, int iTileIndex, 
     int srcY = tileRow * iTileSizeY;
 
     Render2DQuad(tex.textureID, iDestX, iDestY, iTileSizeX, iTileSizeY,
-                 srcX, srcY, iTileSizeX, iTileSizeY, MyColor(255,255,255,255), false);
+                 srcX, srcY, iTileSizeX, iTileSizeY, MyColor(255,255,255,255), false, tex.width, tex.height);      // known size: no driver query per tile
 }
 
 // Stretches the image to iWidth x iHeight while shifting its sampled content HORIZONTALLY by
@@ -1590,7 +1593,7 @@ void OpenGLRenderer::Blit2DScrollingObjectToSize(BlitObj2DIndexType iIndex, int 
     int wrappedOffset = static_cast<int>(xOffFrac * static_cast<float>(tex.width));
 
     Render2DQuad(tex.textureID, iX, iY, iWidth, iHeight,
-                 wrappedOffset, 0, tex.width, tex.height, MyColor(255, 255, 255, 255), true);
+                 wrappedOffset, 0, tex.width, tex.height, MyColor(255, 255, 255, 255), true, tex.width, tex.height);
 }
 
 void OpenGLRenderer::Blit2DObjectToSizeWithAlpha(BlitObj2DIndexType iIndex, int iX, int iY, int iW, int iH, float alpha)
@@ -1602,7 +1605,7 @@ void OpenGLRenderer::Blit2DObjectToSizeWithAlpha(BlitObj2DIndexType iIndex, int 
     float a = std::clamp(alpha, 0.0f, 1.0f);
     Render2DQuad(tex.textureID, iX, iY, iW, iH,
                  0, 0, tex.width, tex.height,
-                 MyColor(255, 255, 255, static_cast<int>(a * 255.0f)), false);
+                 MyColor(255, 255, 255, static_cast<int>(a * 255.0f)), false, tex.width, tex.height);
 }
 
 void OpenGLRenderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, int iDestY, int iDestW, int iDestH, float zoomFactor)
@@ -1631,6 +1634,7 @@ void OpenGLRenderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, i
 
     // Force bilinear filtering — cropped region is magnified to fill the dest rect;
     // GL_NEAREST would produce a blocky/jaggy appearance during the zoom animation
+    FlushBatch2D();                                                            // queued quads of this texture keep the filter they were drawn with
     glBindTexture(GL_TEXTURE_2D, tex.textureID);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1648,75 +1652,256 @@ void OpenGLRenderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, i
 // ─────────────────────────────────────────────────────────────────────────────
 void OpenGLRenderer::Render2DQuadUV(GLuint textureID, int x, int y, int w, int h,
                                      float u0, float v0, float u1, float v1,
-                                     const MyColor& tint)
+                                     const MyColor& tint, bool wrap)
 {
-    if (!m_2dShaderProgram.isLinked || !m_2dVAO) return;
     if (w <= 0 || h <= 0) return;
+    const float sx = static_cast<float>(x), sy = static_cast<float>(y);
+    const float ex = static_cast<float>(x + w), ey = static_cast<float>(y + h);
 
-    float sx = static_cast<float>(x);
-    float sy = static_cast<float>(y);
-    float sw = static_cast<float>(w);
-    float sh = static_cast<float>(h);
-
-    float W = static_cast<float>(m_renderTargetWidth  > 0 ? m_renderTargetWidth  : iOrigWidth);
-    float H = static_cast<float>(m_renderTargetHeight > 0 ? m_renderTargetHeight : iOrigHeight);
-    if (W <= 0.0f || H <= 0.0f) return;
-
-    // Reuse cached ortho matrix (updated in Render2DQuad when dimensions change)
-    if (W != m_cachedOrthoW || H != m_cachedOrthoH) {
-        m_cachedOrthoW = W; m_cachedOrthoH = H;
-        m_cachedOrtho[0]  =  2.0f/W; m_cachedOrtho[1]  = 0.0f;
-        m_cachedOrtho[2]  =  0.0f;   m_cachedOrtho[3]  = 0.0f;
-        m_cachedOrtho[4]  =  0.0f;   m_cachedOrtho[5]  = -2.0f/H;
-        m_cachedOrtho[6]  =  0.0f;   m_cachedOrtho[7]  = 0.0f;
-        m_cachedOrtho[8]  =  0.0f;   m_cachedOrtho[9]  = 0.0f;
-        m_cachedOrtho[10] = -1.0f;   m_cachedOrtho[11] = 0.0f;
-        m_cachedOrtho[12] = -1.0f;   m_cachedOrtho[13] = 1.0f;
-        m_cachedOrtho[14] =  0.0f;   m_cachedOrtho[15] = 1.0f;
+    if (m_b2dReady)
+    {
+        // BATCHED: continue (or start) the run for this texture / wrap mode and append two triangles; nothing reaches GL until the run is flushed.
+        Batch2DKey(textureID, wrap);
+        Batch2DReserve(6);
+        Batch2DQuad(sx, sy, ex, ey, u0, v0, u1, v1, PackRGBA(tint));
+        return;
     }
 
-    float vertices[6][4] = {
-        { sx,      sy,      u0, v0 },
-        { sx + sw, sy,      u1, v0 },
-        { sx + sw, sy + sh, u1, v1 },
-        { sx,      sy,      u0, v0 },
-        { sx + sw, sy + sh, u1, v1 },
-        { sx,      sy + sh, u0, v1 },
+    // IMMEDIATE fallback (the batch shader did not link): one upload and one draw with the 2D quad shader, state restored afterwards.
+    if (!m_2dShaderProgram.isLinked || !m_2dVAO || !UpdateCachedOrtho()) return;
+    const float vertices[6][4] = {
+        { sx, sy, u0, v0 }, { ex, sy, u1, v0 }, { ex, ey, u1, v1 },
+        { sx, sy, u0, v0 }, { ex, ey, u1, v1 }, { sx, ey, u0, v1 },
     };
-
-    glUseProgram(m_2dShaderProgram.programID);
-
-    if (m_uniforms2D.uOrtho >= 0) glUniformMatrix4fv(m_uniforms2D.uOrtho, 1, GL_FALSE, m_cachedOrtho);
-    if (m_uniforms2D.uColor >= 0) glUniform4f(m_uniforms2D.uColor,
-        tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, tint.a / 255.0f);
-
+    Enter2DState(m_2dShaderProgram.programID);
+    if (m_2dOrthoUploaded != m_orthoVersion) {
+        if (m_uniforms2D.uOrtho >= 0) glUniformMatrix4fv(m_uniforms2D.uOrtho, 1, GL_FALSE, m_cachedOrtho);
+        if (m_uniforms2D.uTex   >= 0) glUniform1i(m_uniforms2D.uTex, 0);
+        m_2dOrthoUploaded = m_orthoVersion;
+    }
+    if (m_uniforms2D.uColor >= 0) glUniform4f(m_uniforms2D.uColor, tint.r * kInv255, tint.g * kInv255, tint.b * kInv255, tint.a * kInv255);
+    if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, textureID ? 1 : 0);
     if (textureID) {
-        if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, 1);
-        if (m_uniforms2D.uTex    >= 0) glUniform1i(m_uniforms2D.uTex, 0);
+        const GLint wrapMode = wrap ? GL_REPEAT : GL_CLAMP_TO_EDGE;
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, textureID);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    } else {
-        if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
     }
-
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
     glBindVertexArray(m_2dVAO);
+    m_2dBoundVAO = m_2dVAO;
     glBindBuffer(GL_ARRAY_BUFFER, m_2dVBO);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    Leave2DState();
+}
+
+// =====================================================================================================================================================
+//  BATCHED 2D STREAM (see OpenGLRenderer.h).  Render thread only, like every other GL call in this renderer.
+// =====================================================================================================================================================
+bool OpenGLRenderer::CreateBatch2DResources()
+{
+    m_b2dReady = false;
+    m_b2dProgram = CreateShaderProgram(k_b2dVertGLSL, k_b2dFragGLSL);
+    if (!m_b2dProgram) return false;
+    m_b2dLocOrtho  = glGetUniformLocation(m_b2dProgram, "uOrtho");
+    m_b2dLocUseTex = glGetUniformLocation(m_b2dProgram, "uUseTex");
+    m_b2dLocTex    = glGetUniformLocation(m_b2dProgram, "uTex");
+    glUseProgram(m_b2dProgram);
+    if (m_b2dLocTex >= 0) glUniform1i(m_b2dLocTex, 0);                         // the sampler always reads unit 0: set once, never again
+    glUseProgram(0);
+
+    // Vertex layout: aPos (2 floats), aUV (2 floats), aColor (4 normalised bytes) - 20 bytes a vertex.
+    glGenVertexArrays(1, &m_b2dVAO);
+    glGenBuffers(1, &m_b2dVBO);
+    glBindVertexArray(m_b2dVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, m_b2dVBO);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(kBatch2DMaxVerts * sizeof(Batch2DVertex)), nullptr, GL_STREAM_DRAW);
+    const GLsizei stride = static_cast<GLsizei>(sizeof(Batch2DVertex));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Batch2DVertex, x)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(Batch2DVertex, u)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, reinterpret_cast<void*>(offsetof(Batch2DVertex, rgba)));
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
 
-    if (textureID) glBindTexture(GL_TEXTURE_2D, 0);
+    // PERFORMANCE: the CPU streams are reserved ONCE at their full size, so appending never reallocates mid-frame.
+    m_b2dTris.reserve(kBatch2DMaxVerts);
+    m_b2dLines.reserve(kBatch2DMaxVerts >> 3);
+    m_b2dOrthoUploaded = 0;
+    m_b2dUseTexUploaded = -1;
+    m_b2dTex = 0; m_b2dWrap = false;
+    m_b2dReady = true;
+    return true;
+}
+
+void OpenGLRenderer::ReleaseBatch2DResources()
+{
+    m_b2dReady = false;
+    m_b2dTris.clear(); m_b2dLines.clear();
+    if (m_b2dVBO)     { glDeleteBuffers(1, &m_b2dVBO);       m_b2dVBO = 0; }
+    if (m_b2dVAO)     { glDeleteVertexArrays(1, &m_b2dVAO);  m_b2dVAO = 0; }
+    if (m_b2dProgram) { glDeleteProgram(m_b2dProgram);       m_b2dProgram = 0; }
+    m_2dStateActive = false; m_2dBoundProgram = 0; m_2dBoundVAO = 0;
+}
+
+// The top-left-origin orthographic matrix (screen pixels -> NDC), rebuilt only when the render target changes size.  Every rebuild bumps
+// m_orthoVersion so each 2D program re-uploads it exactly once.  (Replaces three identical copies of this block.)
+bool OpenGLRenderer::UpdateCachedOrtho()
+{
+    const float W = static_cast<float>(m_renderTargetWidth  > 0 ? m_renderTargetWidth  : iOrigWidth);
+    const float H = static_cast<float>(m_renderTargetHeight > 0 ? m_renderTargetHeight : iOrigHeight);
+    if (W <= 0.0f || H <= 0.0f) return false;
+    if (W != m_cachedOrthoW || H != m_cachedOrthoH) {
+        m_cachedOrthoW = W; m_cachedOrthoH = H;
+        m_cachedOrtho[0]  =  2.0f / W; m_cachedOrtho[1]  = 0.0f;       m_cachedOrtho[2]  =  0.0f; m_cachedOrtho[3]  = 0.0f;
+        m_cachedOrtho[4]  =  0.0f;     m_cachedOrtho[5]  = -2.0f / H;  m_cachedOrtho[6]  =  0.0f; m_cachedOrtho[7]  = 0.0f;
+        m_cachedOrtho[8]  =  0.0f;     m_cachedOrtho[9]  = 0.0f;       m_cachedOrtho[10] = -1.0f; m_cachedOrtho[11] = 0.0f;
+        m_cachedOrtho[12] = -1.0f;     m_cachedOrtho[13] = 1.0f;       m_cachedOrtho[14] =  0.0f; m_cachedOrtho[15] = 1.0f;
+        ++m_orthoVersion;
+    }
+    return true;
+}
+
+// 2D overlay state.  Culling MUST be off: the ortho Y-flip makes every screen-space triangle clockwise (a back face), so GL_CULL_FACE would silently
+// discard all 2D.  Entered once and kept across draws; only a program change is re-issued.
+void OpenGLRenderer::Enter2DState(GLuint program)
+{
+    if (!m_2dStateActive) {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        m_2dStateActive = true;
+        m_2dBoundProgram = 0; m_2dBoundVAO = 0;
+    }
+    if (m_2dBoundProgram != program) { glUseProgram(program); m_2dBoundProgram = program; }
+}
+
+// Back to the defaults the 3D pass and every other GL user expect (what the old per-quad code restored after EVERY quad).
+void OpenGLRenderer::Leave2DState()
+{
+    if (!m_2dStateActive) return;
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
     glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
     glUseProgram(0);
+    m_2dStateActive = false; m_2dBoundProgram = 0; m_2dBoundVAO = 0;
+}
+
+// Frame start: anything still queued belongs to a frame that never presented (it may name textures deleted since) - drop it, and forget the bound
+// state (another pass may have changed it).  No GL calls.
+void OpenGLRenderer::Reset2DFrameState()
+{
+    m_b2dTris.clear(); m_b2dLines.clear();
+    m_b2dTex = 0; m_b2dWrap = false;
+    m_2dStateActive = false; m_2dBoundProgram = 0; m_2dBoundVAO = 0;
+}
+
+void OpenGLRenderer::Flush2D()
+{
+    FlushBatch2D();
+    Leave2DState();
+}
+
+void OpenGLRenderer::FlushBatch2D()
+{
+    const size_t nt = m_b2dTris.size(), nl = m_b2dLines.size();
+    if ((nt | nl) == 0) return;
+    if (!m_b2dReady || !UpdateCachedOrtho()) { m_b2dTris.clear(); m_b2dLines.clear(); return; }
+
+    Enter2DState(m_b2dProgram);
+    if (m_b2dOrthoUploaded != m_orthoVersion) { if (m_b2dLocOrtho >= 0) glUniformMatrix4fv(m_b2dLocOrtho, 1, GL_FALSE, m_cachedOrtho); m_b2dOrthoUploaded = m_orthoVersion; }
+    const int useTex = m_b2dTex ? 1 : 0;
+    if (useTex != m_b2dUseTexUploaded) { if (m_b2dLocUseTex >= 0) glUniform1i(m_b2dLocUseTex, useTex); m_b2dUseTexUploaded = useTex; }
+    if (m_b2dTex) {
+        const GLint wrapMode = m_b2dWrap ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_b2dTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
+    }
+    if (m_2dBoundVAO != m_b2dVAO) { glBindVertexArray(m_b2dVAO); m_2dBoundVAO = m_b2dVAO; }
+    glBindBuffer(GL_ARRAY_BUFFER, m_b2dVBO);
+
+    // ORPHAN the buffer (glBufferData with no data) before writing: the driver hands back fresh storage instead of waiting for the GPU to finish the
+    // previous run that is still reading the old contents - the classic stall of re-filling one small VBO thousands of times a frame.
+    const size_t stride = sizeof(Batch2DVertex);
+    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>((nt + nl) * stride), nullptr, GL_STREAM_DRAW);
+    if (nt) glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(nt * stride), m_b2dTris.data());
+    if (nl) glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(nt * stride), static_cast<GLsizeiptr>(nl * stride), m_b2dLines.data());
+    if (nt) glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(nt));
+    if (nl) {
+        // AA with MSAA off: the smoothed one-pixel outlines go on top of the fills they belong to.
+        SetPlatformLineSmoothing(true);
+        glLineWidth(1.0f);
+        glDrawArrays(GL_LINES, static_cast<GLint>(nt), static_cast<GLsizei>(nl));
+    }
+    m_b2dTris.clear(); m_b2dLines.clear();
+}
+
+void OpenGLRenderer::Batch2DKey(GLuint tex, bool wrap)
+{
+    // The wrap mode only matters for textured runs; solid runs (tex 0) merge whatever their callers passed.
+    if (tex != m_b2dTex || (tex != 0 && wrap != m_b2dWrap)) {
+        FlushBatch2D();
+        m_b2dTex = tex; m_b2dWrap = wrap;
+    }
+}
+
+void OpenGLRenderer::Batch2DReserve(size_t verts)
+{
+    if (m_b2dTris.size() + m_b2dLines.size() + verts > kBatch2DMaxVerts) FlushBatch2D();     // full: draw what is queued (order is kept), start again
+}
+
+void OpenGLRenderer::Batch2DTri(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t rgba)
+{
+    m_b2dTris.push_back({ x0, y0, 0.0f, 0.0f, rgba });
+    m_b2dTris.push_back({ x1, y1, 0.0f, 0.0f, rgba });
+    m_b2dTris.push_back({ x2, y2, 0.0f, 0.0f, rgba });
+}
+
+void OpenGLRenderer::Batch2DQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t rgba)
+{
+    m_b2dTris.push_back({ x0, y0, u0, v0, rgba });
+    m_b2dTris.push_back({ x1, y0, u1, v0, rgba });
+    m_b2dTris.push_back({ x1, y1, u1, v1, rgba });
+    m_b2dTris.push_back({ x0, y0, u0, v0, rgba });
+    m_b2dTris.push_back({ x1, y1, u1, v1, rgba });
+    m_b2dTris.push_back({ x0, y1, u0, v1, rgba });
+}
+
+void OpenGLRenderer::Batch2DFan(const Vector2* p, int n, uint32_t rgba)
+{
+    for (int i = 1; i + 1 < n; ++i) Batch2DTri(p[0].x, p[0].y, p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, rgba);
+}
+
+void OpenGLRenderer::Batch2DOutline(const Vector2* p, int n, uint32_t rgba)
+{
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        m_b2dLines.push_back({ p[j].x, p[j].y, 0.0f, 0.0f, rgba });
+        m_b2dLines.push_back({ p[i].x, p[i].y, 0.0f, 0.0f, rgba });
+    }
+}
+
+// A thick segment as ONE oriented quad.  Both ends are extended by half the width (square caps), which is what the old per-step boxes produced and
+// what closes the joins between consecutive segments of a curve.  A zero-length segment draws a width x width square, like before.
+void OpenGLRenderer::Batch2DThickSegment(float x0, float y0, float x1, float y1, float width, uint32_t rgba)
+{
+    const float half = (width > 1.0f ? width : 1.0f) * 0.5f;
+    const float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
+    float ux = 1.0f, uy = 0.0f;
+    if (len2 > 1.0e-6f) { const float inv = 1.0f / std::sqrt(len2); ux = dx * inv; uy = dy * inv; }      // (std::sqrt is one instruction; FAST_SQRT would add a GetInstance() call around the same sqrt)
+    const float ex = ux * half, ey = uy * half;                                // along the segment (the caps)
+    const float nx = -ey, ny = ex;                                             // across it (half the width)
+    const float ax = x0 - ex, ay = y0 - ey, bx = x1 + ex, by = y1 + ey;
+    Batch2DReserve(6);
+    Batch2DTri(ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, rgba);
+    Batch2DTri(ax + nx, ay + ny, bx - nx, by - ny, ax - nx, ay - ny, rgba);
 }
 
 void OpenGLRenderer::Blit2DObjectAtOffset(BlitObj2DIndexType iIndex,
@@ -1727,7 +1912,7 @@ void OpenGLRenderer::Blit2DObjectAtOffset(BlitObj2DIndexType iIndex,
     const auto& tex = m_2dTextures[idx];
     if (!tex.isLoaded) return;
     Render2DQuad(tex.textureID, iBlitX, iBlitY, iTileSzX, iTileSzY,
-                 iXOff, iYOff, iTileSzX, iTileSzY, MyColor(255,255,255,255), false);
+                 iXOff, iYOff, iTileSzX, iTileSzY, MyColor(255,255,255,255), false, tex.width, tex.height);
 }
 
 void OpenGLRenderer::Blit2DWrappedObjectAtOffset(BlitObj2DIndexType iIndex,
@@ -1738,7 +1923,7 @@ void OpenGLRenderer::Blit2DWrappedObjectAtOffset(BlitObj2DIndexType iIndex,
     const auto& tex = m_2dTextures[idx];
     if (!tex.isLoaded) return;
     Render2DQuad(tex.textureID, iBlitX, iBlitY, iOrigWidth, iOrigHeight,
-                 iXOff, iYOff, iTileSzX, iTileSzY, MyColor(255,255,255,255), true);
+                 iXOff, iYOff, iTileSzX, iTileSzY, MyColor(255,255,255,255), true, tex.width, tex.height);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1760,76 +1945,125 @@ void OpenGLRenderer::DrawVideoFrame(const Vector2& position, const Vector2& size
 void OpenGLRenderer::DrawRectangle(const Vector2& position, const Vector2& size,
                                     const MyColor& color, bool is2D)
 {
-    Render2DQuad(0,
-        static_cast<int>(position.x), static_cast<int>(position.y),
-        static_cast<int>(size.x),     static_cast<int>(size.y),
-        0, 0, 0, 0, color, false);
+    (void)is2D;
+    // Integer-snapped like the old Render2DQuad path, so every rectangle lands on the same pixels as before.
+    const int x = static_cast<int>(position.x), y = static_cast<int>(position.y);
+    const int w = static_cast<int>(size.x),     h = static_cast<int>(size.y);
+    if (w <= 0 || h <= 0) return;
+    if (!m_b2dReady) { Render2DQuadUV(0, x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, color, false); return; }
+    Batch2DKey(0, false);
+    Batch2DReserve(6);
+    Batch2DQuad(static_cast<float>(x), static_cast<float>(y), static_cast<float>(x + w), static_cast<float>(y + h), 0.0f, 0.0f, 0.0f, 0.0f, PackRGBA(color));
 }
 
+// Circles: ONE batched triangle fan (filled) or a one-pixel ring of quads (outline) instead of one full draw call per scanline (a 200 px circle used
+// to cost 400 draws).  The points come from the precalculated 64-step unit circle; small circles take every 2nd / 4th entry (32 / 16 segments).
 void OpenGLRenderer::DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled) {
     if (radius <= 0.0f) return;
-    if (filled) {
-        int r = static_cast<int>(std::ceil(radius));
-        for (int dy = -r; dy <= r; ++dy) {
-            float dx = std::sqrt(std::max(0.0f, radius * radius - (float)(dy * dy)));
-            DrawRectangle(Vector2(center.x - dx, center.y + dy), Vector2(dx * 2.0f, 1.0f), color, true);
+    if (!m_b2dReady) {
+        // Fallback (no batch shader): the original scanline rasteriser.
+        if (filled) {
+            const int r = static_cast<int>(std::ceil(radius));
+            for (int dy = -r; dy <= r; ++dy) {
+                const float dx = std::sqrt(std::max(0.0f, radius * radius - static_cast<float>(dy * dy)));
+                DrawRectangle(Vector2(center.x - dx, center.y + dy), Vector2(dx * 2.0f, 1.0f), color, true);
+            }
+        } else {
+            const int r = static_cast<int>(radius);
+            for (int dy = -r; dy <= r; ++dy) {
+                const float dx = std::sqrt(std::max(0.0f, radius * radius - static_cast<float>(dy * dy)));
+                DrawRectangle(Vector2(center.x - dx, center.y + dy), Vector2(1.0f, 1.0f), color, true);
+                if (dx > 0.5f) DrawRectangle(Vector2(center.x + dx - 1.0f, center.y + dy), Vector2(1.0f, 1.0f), color, true);
+            }
         }
+        return;
+    }
+    const UnitCircle64& t = Circle64();
+    const int shift = (radius <= 8.0f) ? 2 : ((radius <= 48.0f) ? 1 : 0);    // 16 / 32 / 64 segments
+    const int step = 1 << shift, segs = 64 >> shift;
+    const uint32_t c = PackRGBA(color);
+    const float cx = center.x, cy = center.y;
+    Batch2DKey(0, false);
+    if (filled) {
+        Batch2DReserve(static_cast<size_t>(segs) * 3);
+        for (int i = 0; i < 64; i += step)
+            Batch2DTri(cx, cy, cx + t.c[i] * radius, cy + t.s[i] * radius, cx + t.c[i + step] * radius, cy + t.s[i + step] * radius, c);
     } else {
-        int r = static_cast<int>(radius);
-        for (int dy = -r; dy <= r; ++dy) {
-            float dx = std::sqrt(std::max(0.0f, radius * radius - (float)(dy * dy)));
-            DrawRectangle(Vector2(center.x - dx, center.y + dy), Vector2(1.0f, 1.0f), color, true);
-            if (dx > 0.5f)
-                DrawRectangle(Vector2(center.x + dx - 1.0f, center.y + dy), Vector2(1.0f, 1.0f), color, true);
+        const float ri = (radius > 0.5f) ? radius - 0.5f : 0.0f, ro = radius + 0.5f;     // one pixel wide, centred on the radius
+        Batch2DReserve(static_cast<size_t>(segs) * 6);
+        for (int i = 0; i < 64; i += step) {
+            const int j = i + step;
+            const float ix0 = cx + t.c[i] * ri, iy0 = cy + t.s[i] * ri, ix1 = cx + t.c[j] * ri, iy1 = cy + t.s[j] * ri;
+            const float ox0 = cx + t.c[i] * ro, oy0 = cy + t.s[i] * ro, ox1 = cx + t.c[j] * ro, oy1 = cy + t.s[j] * ro;
+            Batch2DTri(ix0, iy0, ox0, oy0, ox1, oy1, c);
+            Batch2DTri(ix0, iy0, ox1, oy1, ix1, iy1, c);
         }
     }
 }
 
-// Native filled convex polygon: a triangle fan drawn with the same 2D shader / VAO as Render2DQuad.
-// The shared VBO only has room for a quad's six vertices, so the fan is uploaded and drawn one
-// triangle at a time (3 vertices each) - a face has at most a handful of triangles.
+// Native filled convex polygon: queued as a triangle fan in the batched stream (one draw per run instead of one per polygon).
 void OpenGLRenderer::DrawFilledPolygon(const Vector2* points, int count, const MyColor& color)
 {
     if (!points || count < 3) return;
-    if (!m_2dShaderProgram.isLinked || !m_2dVAO) return;
+    if (!m_b2dReady) { DrawFilledPolygonImmediate(points, count, color); return; }
+    const int n = (count > 4096) ? 4096 : count;                               // sanity cap: no real polygon comes close
+    // ANTI-ALIASING (Video settings).  With real multisampling (AA + MSAA on) the hardware smooths every edge and nothing more is needed.  With AA on but MSAA
+    // off, a smoothed one-pixel outline in the fill colour is drawn round the polygon: soft silhouettes and no seams between neighbouring faces.  The outline
+    // must land on top of its own fill, so in that mode the run is flushed at the end of the call (fills, then outlines: 2 draws).
+    const bool aaLines = VectorAAEnabled() && !VectorMSAAEnabled();
+    const uint32_t c = PackRGBA(color);
+    Batch2DKey(0, false);
+    Batch2DReserve(static_cast<size_t>(n - 2) * 3 + (aaLines ? static_cast<size_t>(n) << 1 : 0));
+    Batch2DFan(points, n, c);
+    if (aaLines) { Batch2DOutline(points, n, c); FlushBatch2D(); }
+}
 
-    const float W = static_cast<float>(m_renderTargetWidth  > 0 ? m_renderTargetWidth  : iOrigWidth);
-    const float H = static_cast<float>(m_renderTargetHeight > 0 ? m_renderTargetHeight : iOrigHeight);
-    if (W <= 0.0f || H <= 0.0f) return;
-
-    // Same cached top-left-origin orthographic matrix Render2DQuad uses (rebuilt only on resize).
-    if (W != m_cachedOrthoW || H != m_cachedOrthoH) {
-        m_cachedOrthoW = W; m_cachedOrthoH = H;
-        m_cachedOrtho[0]  =  2.0f/W; m_cachedOrtho[1]  = 0.0f;  m_cachedOrtho[2]  = 0.0f;  m_cachedOrtho[3]  = 0.0f;
-        m_cachedOrtho[4]  =  0.0f;   m_cachedOrtho[5]  = -2.0f/H; m_cachedOrtho[6] = 0.0f;  m_cachedOrtho[7]  = 0.0f;
-        m_cachedOrtho[8]  =  0.0f;   m_cachedOrtho[9]  = 0.0f;  m_cachedOrtho[10] = -1.0f; m_cachedOrtho[11] = 0.0f;
-        m_cachedOrtho[12] = -1.0f;   m_cachedOrtho[13] = 1.0f;  m_cachedOrtho[14] = 0.0f;  m_cachedOrtho[15] = 1.0f;
+// Many polygons of ONE colour (MyVectorRender's painter batches): all queued in one pass; with the AA outline mode, one flush for the whole batch.
+void OpenGLRenderer::DrawFilledPolygonBatch(const Vector2* const* polys, const int* counts, int n, const MyColor& color)
+{
+    if (!polys || !counts || n <= 0) return;
+    if (!m_b2dReady) { for (int k = 0; k < n; ++k) DrawFilledPolygonImmediate(polys[k], counts[k], color); return; }
+    const bool aaLines = VectorAAEnabled() && !VectorMSAAEnabled();
+    const uint32_t c = PackRGBA(color);
+    Batch2DKey(0, false);
+    for (int k = 0; k < n; ++k)
+    {
+        const Vector2* p = polys[k];
+        int cnt = counts[k];
+        if (!p || cnt < 3) continue;
+        if (cnt > 4096) cnt = 4096;
+        Batch2DReserve(static_cast<size_t>(cnt - 2) * 3 + (aaLines ? static_cast<size_t>(cnt) << 1 : 0));
+        Batch2DFan(p, cnt, c);
+        if (aaLines) Batch2DOutline(p, cnt, c);
     }
+    if (aaLines) FlushBatch2D();
+}
 
-    glUseProgram(m_2dShaderProgram.programID);
-    if (m_uniforms2D.uOrtho  >= 0) glUniformMatrix4fv(m_uniforms2D.uOrtho, 1, GL_FALSE, m_cachedOrtho);
-    if (m_uniforms2D.uColor  >= 0) glUniform4f(m_uniforms2D.uColor,
-        color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
+// The old one-call path, kept for a driver where the batch shader does not link.
+void OpenGLRenderer::DrawFilledPolygonImmediate(const Vector2* points, int count, const MyColor& color)
+{
+    if (!points || count < 3) return;
+    if (!m_2dShaderProgram.isLinked || !m_2dVAO || !UpdateCachedOrtho()) return;
+
+    Enter2DState(m_2dShaderProgram.programID);
+    if (m_2dOrthoUploaded != m_orthoVersion) {
+        if (m_uniforms2D.uOrtho >= 0) glUniformMatrix4fv(m_uniforms2D.uOrtho, 1, GL_FALSE, m_cachedOrtho);
+        if (m_uniforms2D.uTex   >= 0) glUniform1i(m_uniforms2D.uTex, 0);
+        m_2dOrthoUploaded = m_orthoVersion;
+    }
+    if (m_uniforms2D.uColor  >= 0) glUniform4f(m_uniforms2D.uColor, color.r * kInv255, color.g * kInv255, color.b * kInv255, color.a * kInv255);
     if (m_uniforms2D.uUseTex >= 0) glUniform1i(m_uniforms2D.uUseTex, 0);     // flat colour, no texture
 
-    // 2D overlay state: no depth, no culling (the ortho Y flip makes every face look back-facing), alpha blend.
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
     glBindVertexArray(m_2dVAO);
+    m_2dBoundVAO = m_2dVAO;
     glBindBuffer(GL_ARRAY_BUFFER, m_2dVBO);
     {
-        // The whole polygon in ONE upload and ONE draw (a triangle fan; it used to be a buffer upload and a draw call per triangle).  Capped at 32 vertices like the Direct2D path.
+        // The whole polygon in ONE upload and ONE draw (a triangle fan).  Capped at the 32 vertices the shared VBO holds.
         const int nv = (count > 32) ? 32 : count;
         float fan[32][4];
         for (int i = 0; i < nv; ++i) { fan[i][0] = points[i].x; fan[i][1] = points[i].y; fan[i][2] = 0.0f; fan[i][3] = 0.0f; }
         glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float) * 4 * nv, fan);
         glDrawArrays(GL_TRIANGLE_FAN, 0, nv);
-        // ANTI-ALIASING (Video settings).  With real multisampling (AA + MSAA on) the hardware smooths every edge and nothing more is needed.  With AA on but MSAA off, a smoothed
-        // one-pixel outline in the fill colour (GL_LINE_SMOOTH) is drawn round the polygon: soft silhouettes and no seams between neighbouring faces.  With AA off nothing is added
-        // and line smoothing is off, so the polygon stays aliased.
         if (VectorAAEnabled() && !VectorMSAAEnabled())
         {
             SetPlatformLineSmoothing(true);
@@ -1838,45 +2072,71 @@ void OpenGLRenderer::DrawFilledPolygon(const Vector2* points, int count, const M
         }
         else if (!VectorAAEnabled()) SetPlatformLineSmoothing(false);
     }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-
-    // Restore the 3D pipeline state exactly as Render2DQuad does.
-    glEnable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glUseProgram(0);
+    Leave2DState();
 }
 
+// Quadratic bezier as a chain of oriented thick segments, all in the batched stream.  The tessellation follows the curve's length (about 8 px a step,
+// 1 - 64 steps) and the points come from FORWARD DIFFERENCING: p(t) = A t^2 + B t + S, so each step is two vector adds instead of re-evaluating the
+// polynomial.  (The old version stamped 8 - 256 axis-aligned boxes, each its own draw call.)
 void OpenGLRenderer::DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
                                 const MyColor& color, float thickness, bool is2D)
 {
-    (void)is2D; // OpenGL has no native path API — the curve is rasterised via DrawRectangle either way.
-
-    // No native line/path primitive here, so tessellate the quadratic bezier and stamp an
-    // overlapping bounding-box rectangle per segment via the already-working DrawRectangle —
-    // the same technique DrawCircle above uses for its scanline rasterisation.
-    const float chordLen = std::sqrt((endX - startX) * (endX - startX) + (endY - startY) * (endY - startY));
+    (void)is2D;
+    if (!m_b2dReady) {
+        // Fallback (no batch shader): the original box-stamping rasteriser.
+        const float chordLen = std::sqrt((endX - startX) * (endX - startX) + (endY - startY) * (endY - startY));
+        const float bulgeLen = std::sqrt((ctrlX - startX) * (ctrlX - startX) + (ctrlY - startY) * (ctrlY - startY))
+                              + std::sqrt((endX - ctrlX) * (endX - ctrlX) + (endY - ctrlY) * (endY - ctrlY));
+        const int steps = std::clamp(static_cast<int>((chordLen + bulgeLen) * 0.25f), 8, 256);
+        const float half = std::max(1.0f, thickness) * 0.5f, inv = 1.0f / static_cast<float>(steps);
+        float prevX = startX, prevY = startY;
+        for (int i = 1; i <= steps; ++i) {
+            const float tt = static_cast<float>(i) * inv, u = 1.0f - tt;
+            const float px = u * u * startX + 2.0f * u * tt * ctrlX + tt * tt * endX;
+            const float py = u * u * startY + 2.0f * u * tt * ctrlY + tt * tt * endY;
+            DrawRectangle(Vector2(std::min(prevX, px) - half, std::min(prevY, py) - half),
+                          Vector2(std::abs(px - prevX) + thickness, std::abs(py - prevY) + thickness), color, true);
+            prevX = px; prevY = py;
+        }
+        return;
+    }
+    const float cdx = endX - startX, cdy = endY - startY;
+    const float chordLen = std::sqrt(cdx * cdx + cdy * cdy);
     const float bulgeLen = std::sqrt((ctrlX - startX) * (ctrlX - startX) + (ctrlY - startY) * (ctrlY - startY))
                           + std::sqrt((endX - ctrlX) * (endX - ctrlX) + (endY - ctrlY) * (endY - ctrlY));
-    const int steps = std::clamp(static_cast<int>((chordLen + bulgeLen) * 0.5f / 2.0f), 8, 256);
-    const float half = std::max(1.0f, thickness) * 0.5f;
-
-    float prevX = startX, prevY = startY;
-    for (int i = 1; i <= steps; ++i) {
-        const float t = static_cast<float>(i) / static_cast<float>(steps);
-        const float u = 1.0f - t;
-        const float px = u * u * startX + 2.0f * u * t * ctrlX + t * t * endX;
-        const float py = u * u * startY + 2.0f * u * t * ctrlY + t * t * endY;
-
-        const float minX = std::min(prevX, px) - half;
-        const float minY = std::min(prevY, py) - half;
-        const float w = std::abs(px - prevX) + thickness;
-        const float h = std::abs(py - prevY) + thickness;
-        DrawRectangle(Vector2(minX, minY), Vector2(w, h), color, true);
-
-        prevX = px;
-        prevY = py;
+    // A straight line (the control point on the chord) is one segment whatever its length.
+    const float bend = std::abs((ctrlX - startX) * cdy - (ctrlY - startY) * cdx);
+    const int steps = (bend < 0.5f * (chordLen + 1.0f)) ? 1 : std::clamp(static_cast<int>((chordLen + bulgeLen) * 0.0625f), 2, 64);
+    const uint32_t c = PackRGBA(color);
+    Batch2DKey(0, false);
+    Batch2DReserve(static_cast<size_t>(steps) * 6);
+    const float h = 1.0f / static_cast<float>(steps), h2 = h * h;
+    const float ax = startX - 2.0f * ctrlX + endX, ay = startY - 2.0f * ctrlY + endY;      // A
+    const float bx = 2.0f * (ctrlX - startX),      by = 2.0f * (ctrlY - startY);           // B
+    float dx = ax * h2 + bx * h, dy = ay * h2 + by * h;                                     // first difference at t = 0
+    const float ddx = 2.0f * ax * h2, ddy = 2.0f * ay * h2;                                 // constant second difference
+    float px = startX, py = startY;
+    for (int i = 0; i < steps; ++i) {
+        float nx = px + dx, ny = py + dy;
+        if (i == steps - 1) { nx = endX; ny = endY; }                                       // land exactly on the end point (no rounding drift)
+        Batch2DThickSegment(px, py, nx, ny, thickness, c);
+        px = nx; py = ny; dx += ddx; dy += ddy;
     }
+}
+
+// Straight lines and corner cuts are single oriented quads (the base class turned each into a curve of up to 256 boxes).
+void OpenGLRenderer::DrawLine(float startX, float startY, float endX, float endY, const MyColor& color, float thickness, bool is2D)
+{
+    if (!m_b2dReady) { Renderer::DrawLine(startX, startY, endX, endY, color, thickness, is2D); return; }
+    Batch2DKey(0, false);
+    Batch2DThickSegment(startX, startY, endX, endY, thickness, PackRGBA(color));
+}
+
+void OpenGLRenderer::DrawCornerCut(float startX, float startY, float endX, float endY, const MyColor& color, float thickness, bool is2D)
+{
+    if (!m_b2dReady) { Renderer::DrawCornerCut(startX, startY, endX, endY, color, thickness, is2D); return; }
+    Batch2DKey(0, false);
+    Batch2DThickSegment(startX, startY, endX, endY, thickness, PackRGBA(color));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1920,7 +2180,7 @@ void OpenGLRenderer::DrawMyText(const std::wstring& text, const Vector2& positio
     if (!texID) return;
     Render2DQuad(texID,
         static_cast<int>(position.x), static_cast<int>(position.y),
-        tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false);
+        tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false, tw, th);
 }
 
 void OpenGLRenderer::DrawMyText(const std::wstring& text, const Vector2& position,
@@ -1937,7 +2197,7 @@ void OpenGLRenderer::DrawMyText(const std::wstring& text, const Vector2& positio
     Render2DQuad(texID,
         static_cast<int>(position.x), static_cast<int>(position.y),
         clipW, th,
-        0, 0, clipW, th, MyColor(255, 255, 255, 255), false);
+        0, 0, clipW, th, MyColor(255, 255, 255, 255), false, tw, th);
 }
 
 void OpenGLRenderer::DrawMyTextWithFont(const std::wstring& text, const Vector2& position,
@@ -1949,12 +2209,13 @@ void OpenGLRenderer::DrawMyTextWithFont(const std::wstring& text, const Vector2&
     if (!texID) return;
     Render2DQuad(texID,
         static_cast<int>(position.x), static_cast<int>(position.y),
-        tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false);
+        tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false, tw, th);
 }
 
 // DrawMyTextStyled — implemented per-platform in the windows/linux/android renderer files (platform split, 24 Nov 2026).
 
 void OpenGLRenderer::PushClipRect(float x, float y, float w, float h) {
+    FlushBatch2D();                                                            // queued 2D belongs to the previous clip region
     // OpenGL scissor: Y is from the bottom of the window
     GLint glY = m_renderTargetHeight - static_cast<GLint>(y + h);
     glScissor(static_cast<GLint>(x), glY, static_cast<GLint>(w), static_cast<GLint>(h));
@@ -1962,6 +2223,7 @@ void OpenGLRenderer::PushClipRect(float x, float y, float w, float h) {
 }
 
 void OpenGLRenderer::PopClipRect() {
+    FlushBatch2D();                                                            // queued 2D was meant to be clipped
     glDisable(GL_SCISSOR_TEST);
 }
 
@@ -1978,7 +2240,7 @@ void OpenGLRenderer::DrawMyTextCentered(const std::wstring& text, const Vector2&
     if (!texID) return;
     Render2DQuad(texID,
         static_cast<int>(position.x), static_cast<int>(position.y),
-        cw, ch, 0, 0, cw, ch, MyColor(255, 255, 255, 255), false);
+        cw, ch, 0, 0, cw, ch, MyColor(255, 255, 255, 255), false, tw, th);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2021,7 +2283,7 @@ GLuint OpenGLRenderer::AcquireTextTexture(const std::wstring& text,
         auto oldest = m_textCache.begin();
         for (auto jt = m_textCache.begin(); jt != m_textCache.end(); ++jt)
             if (jt->second.lastFrame < oldest->second.lastFrame) oldest = jt;
-        if (oldest->second.id) glDeleteTextures(1, &oldest->second.id);
+        if (oldest->second.id) { FlushBatch2D(); glDeleteTextures(1, &oldest->second.id); }      // a queued run may still draw it
         m_textCache.erase(oldest);
     }
 
@@ -2037,7 +2299,7 @@ void OpenGLRenderer::EvictStaleTextCache()
 
     for (auto it = m_textCache.begin(); it != m_textCache.end(); ) {
         if (m_textCacheFrame - it->second.lastFrame > 120) {
-            if (it->second.id) glDeleteTextures(1, &it->second.id);
+            if (it->second.id) { FlushBatch2D(); glDeleteTextures(1, &it->second.id); }
             it = m_textCache.erase(it);
         } else {
             ++it;
@@ -2047,6 +2309,8 @@ void OpenGLRenderer::EvictStaleTextCache()
 
 void OpenGLRenderer::FlushTextCache()
 {
+    // Also called from Cleanup / mode changes, possibly away from the render thread: never draw here - drop anything queued instead (it could name these textures).
+    m_b2dTris.clear(); m_b2dLines.clear(); m_b2dTex = 0;
     for (auto& [key, entry] : m_textCache)
         if (entry.id) glDeleteTextures(1, &entry.id);
     m_textCache.clear();
@@ -2243,7 +2507,7 @@ bool OpenGLRenderer::SetDisplayMode()
         config.myConfig.refreshRate);
 }
 
-bool OpenGLRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int /*refreshHz*/)
+bool OpenGLRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int refreshHz)
 {
     // Flush GPU work before changing window or display mode (guide: OnBeforeResizeOrModeChange).
     OnBeforeResizeOrModeChange();
@@ -2256,12 +2520,17 @@ bool OpenGLRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int
             break;
 
         case DisplayMode::BorderlessFullscreen:
+            // Release the exclusive desktop mode before measuring the borderless
+            // monitor. Otherwise borderless inherits the exclusive resolution.
+        #if defined(PLATFORM_WINDOWS)
+            if (m_isExclusiveFullscreen && !SetWindowedScreen()) return false;      // exclusive mode only exists on Windows
+        #endif
             result = SetFullScreen();
             break;
 
         case DisplayMode::ExclusiveFullscreen:
             if (width > 0 && height > 0)
-                result = SetFullExclusive(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+                result = SetFullExclusive(static_cast<uint32_t>(width), static_cast<uint32_t>(height), refreshHz);
             else {
                 debug.logLevelMessage(LogLevel::LOG_ERROR,
                     L"[OpenGLRenderer] SetDisplayMode: invalid exclusive fullscreen dimensions");
@@ -2276,6 +2545,9 @@ bool OpenGLRenderer::SetDisplayMode(DisplayMode mode, int width, int height, int
     }
 
     if (result) {
+        const float aspect = LookupAspectRatio(iOrigWidth, iOrigHeight);
+        config.myConfig.aspectRatio = aspect;
+        myCamera.UpdateResolution(static_cast<uint32_t>(iOrigWidth), static_cast<uint32_t>(iOrigHeight), aspect);
         // Re-bind GL context and update viewport for the new surface dimensions.
         OnAfterResizeOrModeChange(iOrigWidth, iOrigHeight, mode);
         // Reposition the GameMenu to the far right of the new resolution.

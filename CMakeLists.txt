@@ -94,6 +94,9 @@ set(SOURCES
     VulkanModels.cpp
     VULKAN_Renderer.cpp
     VULKAN_RenderFrame.cpp
+    # Windows halves of the OpenGL / Vulkan renderers (empty unless that renderer is selected)
+    windows-opengl-render.cpp
+    windows-vulkan-render.cpp
     Physics.cpp
     ITPlayer.cpp
     MODPlayer.cpp
@@ -104,6 +107,7 @@ set(SOURCES
     SceneManager.cpp
     ScriptManager.cpp
     ScreenRecorder.cpp
+    SingleInstance.cpp
     ShaderLoaders.cpp
     ShaderManager.cpp
     SoundManager.cpp

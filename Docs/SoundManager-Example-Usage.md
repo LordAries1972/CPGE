@@ -213,11 +213,11 @@ enum class SFX_ID {
 
 // Update the sfxFileNames map
 const std::unordered_map<SFX_ID, std::wstring> sfxFileNames = {
-    { SFX_ID::SFX_CLICK,     L"./Assets/click1.wav" },
-    { SFX_ID::SFX_BEEP,      L"./Assets/beep1.wav" },
+    { SFX_ID::SFX_CLICK,     L"./Assets/Samples/click1.wav" },
+    { SFX_ID::SFX_BEEP,      L"./Assets/Samples/beep1.wav" },
     { SFX_ID::SFX_ALERT,     L"./Assets/alert.wav" },
     { SFX_ID::SFX_EXPLOSION, L"./Assets/explosion.wav" },
-    { SFX_ID::SFX_POWERUP,   L"./Assets/powerup.wav" }
+    { SFX_ID::SFX_POWERUP,   L"./Assets/Samples/powerup.wav" }
 };
 ```
 
@@ -1777,6 +1777,14 @@ files and new library conversions. See
 [the audio/performance audit](Vector-Audio-Performance-Audit.md). Playback remains
 unverified until a manual engine run.
 
+### SetBankLoopRate (pitch of a looping bank sound)
+`soundManager.SetBankLoopRate(slot, ratio)` changes the playback rate of a looping bank sound that is playing (1 = as recorded, 2 = an octave up, clamped 0.25 - 4); bank buffers are created with DSBCAPS_CTRLFREQUENCY, unchanged ratios cost nothing.  The demo wrapper is `SetSfxLoopRate(id, ratio)`; Racing uses it for the acceleration layer.
+
+### Ambient loops that follow a distance (PlaySfxLoopLevel)
+`PlayBankLoop` does nothing once a loop is running, so a loop whose level depends on distance must push its gain every frame. The demo helpers are `PlaySfxLoopLevel(id, level)` (starts the loop when audible, then calls `SetBankLoopGain`) and `AmbientDistanceGain(dist, range)` (1 at the listener, quadratic fall to 0 at `range`). The shared helicopter rotor (`kSfxHelicopter`, Samples/helicopter.wav) uses them in Street Thug (police helicopter) and Soldier On (gunships take the loudest/nearest, plus the supply helicopter); the electric-arc buzz (`kSfxBuzz1`, Samples/buzz1.wav) layers on the Gyrospace barrier and Decention arc hums. `kSfxWarning` now plays Samples/warning.wav for every serious warning, and `kSfxBombDrop` (Samples/bomb-drop.wav) plays when a Scramble bomb is released.
+
+### Sample folder remap
+All sound files that used to sit loose in `Assets` now live in `Assets/Samples`. The demo's bank table (`SfxInit`) resolves any bare file name (`L"firing.wav"`) through `SfxResolvePath` to `Assets/Samples/`; entries that already carry a folder (`Samples/..`, `SoldierOn/..`) are used as written. The old root `warning.wav` was renamed `Samples/warning-old.wav` because the new `Samples/warning.wav` takes that name (the game uses the new one).
 
 ## Linux / Android backend — miniaudio (23 November 2026)
 

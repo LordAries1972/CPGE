@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include "Platform.h"
 
 // -------------------------------------------------------------------------------------------------
 // RecordingGate.h — 60 fps gate for video recording (METAL_DESIGN.md §8, 2 Dec 2026).
@@ -41,6 +42,15 @@
 // -------------------------------------------------------------------------------------------------
 namespace RecordingGate
 {
+    // MOBILE / APPLE ONLY.  The 60 fps gate and the "Enable Recording" master switch exist to protect phones, tablets and Apple GPUs.  On a computer
+    // (Windows / Linux) they are switched OFF: HOME always starts / stops the recorder, a recording is never refused for a slow frame, and it is never
+    // stopped mid-way by the gate - exactly the behaviour before the Metal merge.  Every caller tests this one constant.
+    #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
+        inline constexpr bool kMobileRecordingLimits = true;
+    #else
+        inline constexpr bool kMobileRecordingLimits = false;
+    #endif
+
     // Named constants — tuned after measurement on device, not magic numbers
     // in the call sites.  (Daniel, 2 Dec 2026: the 15% reserve and the
     // 1.0 s / 0.3 s timings are starting values, to confirm or tune later.)
@@ -80,6 +90,12 @@ namespace RecordingGate
     inline void Update(float smoothedSeconds, int targetFps, bool isRecording)
     {
         g_smoothedFrameSeconds.store(smoothedSeconds, std::memory_order_relaxed);
+        if (!kMobileRecordingLimits)                                           // a computer: never gate - starting is always allowed, nothing is ever stopped
+        {
+            g_canStart.store(true, std::memory_order_relaxed);
+            g_stopRequested.store(false, std::memory_order_relaxed);
+            return;
+        }
 
         const float budget = FrameBudgetSeconds(targetFps);
 
@@ -125,6 +141,7 @@ namespace RecordingGate
     // frame, and while a recording is already running at full cost).
     inline bool CanStartRecording()
     {
+        if (!kMobileRecordingLimits) return true;                              // computers: always (also before the first frame is published)
         return g_canStart.load(std::memory_order_relaxed);
     }
 
@@ -133,6 +150,7 @@ namespace RecordingGate
     // logs once, and skips the capture for that frame.
     inline bool ConsumeStopRequest()
     {
+        if (!kMobileRecordingLimits) return false;                             // computers: the gate never stops a recording
         return g_stopRequested.exchange(false, std::memory_order_relaxed);
     }
 

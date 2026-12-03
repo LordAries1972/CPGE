@@ -226,7 +226,7 @@ void GUIManager::CreateAlertWindow(const std::wstring& message) {
 // compiler regardless of the source file's encoding (MSVC without /utf-8).
 static void RecordingButtonState(std::wstring& label, bool& disabled)
 {
-    if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+    if (screenRecorder.IsRecording())                   // the manual recorder only: the automatic high-score archive (gameplayRecorder) is not this button's
     {
         label    = L"STOP RECORDING";
         disabled = false;
@@ -432,7 +432,7 @@ void GUIManager::CreateGameMenuWindow(const std::wstring& message) {
     // The handler does what HOME does: it only sets bRecordingToggleRequested
     // and the main loop performs the start/stop — heavy encoder
     // initialisation stays out of the input handler.
-    if (config.myConfig.enableRecording)
+    if (!RecordingGate::kMobileRecordingLimits || config.myConfig.enableRecording)       // computers always show it; the switch is mobile / Apple only
     {
         GUIControl recButton;
         recButton.type = GUIControlType::Button;

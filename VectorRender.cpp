@@ -11,6 +11,7 @@
 // ================================================================================================
 
 #include "Includes.h"                    // global platform / renderer definitions (must come first)
+#include "FastTrig.h"
 #include "VectorRender.h"
 #include "Renderer.h"
 #include "Configuration.h"
@@ -22,8 +23,13 @@ extern LightsManager lightsManager;      // defined in main.cpp
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdint>
+#include <cstring>                        // memcpy / memset (the radix painter sort)
 #include <cwchar>
 #include <string>
+#if !defined(PLATFORM_WINDOWS)
+    #include "VectorCompat.h"          // MSVC wide-format rules (%s = wide text)
+#endif
 
 using namespace MyGeom;
 using MyShapes::Face;
@@ -176,13 +182,69 @@ namespace MyVR
         m_keys.push_back({ depth, static_cast<int>(m_polys.size()) - 1 });
     }
 
+    // DISPLAY ADJUSTMENT (Video tab: brightness / contrast, 0.5 - 1.5, 1 = neutral).  The 3D model shaders already apply these; this vector painter never did, so changing them had no effect on the
+    // vector games.  Every colour is mapped through the same transform as the shaders - contrast about mid-grey, then brightness - at the moment a batch is filled, so equal colours still map to equal
+    // colours and keep batching.  A 256-entry table is rebuilt only when either setting changes, and nothing at all is done while both are neutral.  The config is read live: the Video tab's sliders
+    // apply as they move, and a saved / reloaded value takes effect on the next frame.
+    static uint8_t s_dispLut[256]; static float s_dispB = -1.0f, s_dispC = -1.0f; static bool s_dispNeutral = true;
+    static void RefreshDisplayLut()
+    {
+        const float b = static_cast<float>(std::clamp(config.myConfig.brightness, 0.5L, 1.5L)), c = static_cast<float>(std::clamp(config.myConfig.contrast, 0.5L, 1.5L));
+        if (b == s_dispB && c == s_dispC) return;
+        s_dispB = b; s_dispC = c; s_dispNeutral = std::fabs(b - 1.0f) < 0.002f && std::fabs(c - 1.0f) < 0.002f;
+        for (int i = 0; i < 256; ++i) { const float x = (static_cast<float>(i) / 255.0f - 0.5f) * c + 0.5f, y = x * b; s_dispLut[i] = static_cast<uint8_t>(std::clamp(y, 0.0f, 1.0f) * 255.0f + 0.5f); }
+    }
+    // THE PAINTER'S SORT, far to near.  This runs every frame over up to kMaxPolys (32768) keys, so big frames use an LSD RADIX SORT: three 11 / 11 / 10-bit passes over a packed
+    // 64-bit key (depth bits high, submission index low) through preallocated static buffers - about 3-5 times faster than std::sort with a two-field comparator.  The float depth is
+    // turned into an unsigned integer that sorts in the same order (flip every bit of a negative, only the sign bit of a positive) and then inverted, so ASCENDING integer order is
+    // DESCENDING depth (far first).  A radix sort is STABLE, so equal depths keep their submission order exactly like the comparator's index tie-break.  Small frames (under 512 keys)
+    // keep std::sort: zeroing the 3 x 2048 histograms would cost more than it saves.  Render thread only (the buffers are function statics, grown once, never shrunk).
+    static void SortKeysFarToNear(std::vector<SortKey>& keys)
+    {
+        const size_t n = keys.size();
+        if (n < 2) return;
+        if (n < 512)
+        {
+            std::sort(keys.begin(), keys.end(), [](const SortKey& a, const SortKey& b) { return (a.depth != b.depth) ? (a.depth > b.depth) : (a.index < b.index); });
+            return;
+        }
+        static std::vector<uint64_t> bufA, bufB;
+        if (bufA.size() < n) { bufA.resize(n); bufB.resize(n); }
+        static uint32_t hist[3][2048];
+        std::memset(hist, 0, sizeof(hist));
+        for (size_t i = 0; i < n; ++i)
+        {
+            uint32_t u; std::memcpy(&u, &keys[i].depth, 4);
+            u ^= (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;                           // ascending integer order = ascending float order
+            u = ~u;                                                                       // ... = DESCENDING depth
+            bufA[i] = (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(keys[i].index);
+            ++hist[0][u & 2047u]; ++hist[1][(u >> 11) & 2047u]; ++hist[2][u >> 22];
+        }
+        for (int pass = 0; pass < 3; ++pass)                                              // exclusive prefix sums
+        {
+            uint32_t sum = 0;
+            for (int bin = 0; bin < 2048; ++bin) { const uint32_t c = hist[pass][bin]; hist[pass][bin] = sum; sum += c; }
+        }
+        for (size_t i = 0; i < n; ++i) { const uint32_t u = static_cast<uint32_t>(bufA[i] >> 32); bufB[hist[0][u & 2047u]++] = bufA[i]; }
+        for (size_t i = 0; i < n; ++i) { const uint32_t u = static_cast<uint32_t>(bufB[i] >> 32); bufA[hist[1][(u >> 11) & 2047u]++] = bufB[i]; }
+        for (size_t i = 0; i < n; ++i) { const uint32_t u = static_cast<uint32_t>(bufA[i] >> 32); bufB[hist[2][u >> 22]++] = bufA[i]; }
+        for (size_t i = 0; i < n; ++i)                                                    // back into the keys (the depth is recovered from the key; Flush only uses the index)
+        {
+            uint32_t u = ~static_cast<uint32_t>(bufB[i] >> 32);
+            u ^= (u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+            float d; std::memcpy(&d, &u, 4);
+            keys[i].depth = d; keys[i].index = static_cast<int>(static_cast<uint32_t>(bufB[i]));
+        }
+    }
+
     // Sorts far to near and fills.  Consecutive polygons of ONE colour become ONE batch (one path geometry + one fill instead of one per
     // polygon: shadows, grid lines and pellets collapse to a few calls).
     void MyVectorRender::Flush(Renderer& r)
     {
-        // far to near; equal depths keep their SUBMISSION order (std::sort is not stable, so the index is the tie-break)
-        std::sort(m_keys.begin(), m_keys.end(), [](const SortKey& a, const SortKey& b) { return (a.depth != b.depth) ? (a.depth > b.depth) : (a.index < b.index); });
+        // far to near; equal depths keep their SUBMISSION order (radix sort above: stable; std::sort path: the index is the tie-break)
+        SortKeysFarToNear(m_keys);
 
+        RefreshDisplayLut();                                                                  // (once per flush: picks up a slider change or a saved value at once)
         m_batchPts.clear(); m_batchCnt.clear();
         MyColor curColor;
         bool haveColor = false;
@@ -190,7 +252,8 @@ namespace MyVR
         auto flushBatch = [&]()
         {
             if (m_batchCnt.empty()) return;
-            r.DrawFilledPolygonBatch(m_batchPts.data(), m_batchCnt.data(), static_cast<int>(m_batchCnt.size()), curColor);
+            MyColor fillColor = curColor; if (!s_dispNeutral) { fillColor.r = s_dispLut[curColor.r]; fillColor.g = s_dispLut[curColor.g]; fillColor.b = s_dispLut[curColor.b]; }       // the Video tab's brightness / contrast
+            r.DrawFilledPolygonBatch(m_batchPts.data(), m_batchCnt.data(), static_cast<int>(m_batchCnt.size()), fillColor);
             m_batchPts.clear(); m_batchCnt.clear();
             ++batches;
         };
@@ -290,7 +353,10 @@ namespace MyVR
             shade = std::floor(shade * 10.0f + 0.5f) * 0.1f;                  // quantise: neighbouring faces share a colour -> bigger batches
             const MyColor& bc = (face.fixedColor && !lightsManager.GetVectorFlat()) ? face.color : base;          // per-face paint overrides the instance colour (except in flat mode)
             shade *= lightsManager.GetVectorBrightness();                                             // after quantising, so dim light stays smooth
-            PushPoly(pp, cnt, MyColor(static_cast<uint8_t>(bc.r * shade), static_cast<uint8_t>(bc.g * shade), static_cast<uint8_t>(bc.b * shade), static_cast<uint8_t>(bc.a * m_meshAlpha)),
+            // The light TINT (lightsManager.SetVectorTint): the lamp's colour multiplies the lit colour of every face, so a warm lamp warms the model.  Off (1,1,1) unless a game sets it.
+            float sr = shade, sg = shade, sb = shade;
+            if (lightsManager.VectorTinted() && !face.glow && !lightsManager.GetVectorFlat()) { sr *= lightsManager.GetVectorTintR(); sg *= lightsManager.GetVectorTintG(); sb *= lightsManager.GetVectorTintB(); }
+            PushPoly(pp, cnt, MyColor(static_cast<uint8_t>((std::min)(255.0f, bc.r * sr)), static_cast<uint8_t>((std::min)(255.0f, bc.g * sg)), static_cast<uint8_t>((std::min)(255.0f, bc.b * sb)), static_cast<uint8_t>(bc.a * m_meshAlpha)),
                      drawFirst ? 1.0e9f : zSum * FAST_INV_INT(cnt) - face.depthBias);          // average depth: table reciprocal instead of a divide
         }
     }
@@ -627,7 +693,7 @@ namespace MyVR
         const Mesh& octa = *meshes.octa;
         static float cs[25], sn[25];                                         // the 24-segment unit circle, built once
         static bool init = false;
-        if (!init) { for (int i = 0; i <= 24; ++i) { const float a = static_cast<float>(i) * MyMath::kTwoPi / 24.0f; cs[i] = std::cos(a); sn[i] = std::sin(a); } init = true; }
+        if (!init) { for (int i = 0; i <= 24; ++i) { const float a = static_cast<float>(i) * MyMath::kTwoPi / 24.0f; cs[i] = FastTrig::Cos(a); sn[i] = FastTrig::Sin(a); } init = true; }
         const Mat3 ident = Mat3::FromQuat(MyQuaternion::Identity());
         const int stride = m_vq.ringStride;                                  // 1, 2 or 3: 24, 12 or 8 segments (all divide 24)
 
@@ -787,7 +853,15 @@ namespace MyVR
     //==============================================================================================
     void MyVectorRender::UpdateQuality(const QualitySettings& c, float dt, bool resetScene)
     {
-        const float automaticDetail = m_autoQuality.Update(dt, c.targetFps, c.quality == 0, resetScene);
+        const bool optimise = c.quality == 0 && c.autoOptimizeGames;
+        AdaptiveGameOptions fitted;
+        if (optimise) {
+            m_autoQuality.Update(0, c.targetFps, false);
+            fitted = m_autoGames.Update(dt, c.targetFps, c.game, c.activeGameplay && !resetScene, c.environment);
+        }
+        else m_autoGames.Suspend();
+        const float automaticDetail = optimise ? fitted.detail
+            : m_autoQuality.Update(dt, c.targetFps, c.quality == 0, resetScene);
         float detail;
         switch (c.quality)
         {
@@ -797,7 +871,7 @@ namespace MyVR
         default: detail = automaticDetail; break;
         }
 
-        const float userDist = MyMath::Clamp(c.detailDist, 0.5f, 2.0f);
+        const float userDist = MyMath::Clamp(c.detailDist, 0.5f, 2.0f) * fitted.distance;
         m_vq.detail     = detail;
         if (resetScene || m_lodDetail < 0.0f || MyMath::Abs(detail - m_lodDetail) >= 0.2f || detail >= 0.999f)
             m_lodDetail = detail;
@@ -805,13 +879,14 @@ namespace MyVR
         // Hysteresis, and only the lowest levels drop shadows: off below 0.25 (the fixed Low level and Auto's bottom steps), back on above 0.35.  Auto moves the detail in steps of
         // 0.1 / 0.05 around its target; a hard threshold made every shadow pop on and off each time it crossed, and higher thresholds kept them off for minutes in a busy scene.
         if (detail < 0.25f) m_shadowsOn = false; else if (detail > 0.35f) m_shadowsOn = true;
-        m_vq.shadows    = c.shadows && m_shadowsOn;
-        m_vq.fx         = c.effects;
+        m_vq.shadows    = c.shadows && m_shadowsOn && fitted.shadows;
+        m_vq.fx         = c.effects && fitted.effects;
+        m_vq.lighting   = (std::min)(std::clamp(c.lighting, 0, 3), fitted.lighting);
         m_vq.ringStride = (detail > 0.75f) ? 1 : ((detail > 0.45f) ? 2 : 3);
         m_vq.particles  = MyMath::Clamp(c.particles, 0.25f, 1.0f) * (0.35f + 0.65f * detail);
     }
 
-    void MyVectorRender::UpdateQualityFromConfig(float dt, bool resetScene)
+    void MyVectorRender::UpdateQualityFromConfig(float dt, bool resetScene, int game, bool activeGameplay)
     {
         const MyConfig& c = config.myConfig;
         QualitySettings s;
@@ -821,6 +896,11 @@ namespace MyVR
         s.shadows    = c.vectorShadows;
         s.particles  = static_cast<float>(c.vectorParticles);
         s.effects    = c.vectorEffects;
+        s.autoOptimizeGames = c.vectorAutoOptimizeGames;
+        s.lighting = c.vectorLighting; s.game = game; s.activeGameplay = activeGameplay;
+        s.environment = AdaptiveGameQuality::Environment(static_cast<int>(m_f.w), static_cast<int>(m_f.h), c.rendererType,
+            c.vectorLighting, c.vectorShadows, c.vectorEffects, s.detailDist, s.particles,
+            c.enableVSync, c.antiAliasingEnabled, c.msaaEnabled, c.msaaSamples);
         UpdateQuality(s, dt, resetScene);
     }
 
@@ -842,6 +922,66 @@ namespace MyVR
         return MyColor(static_cast<uint8_t>(255.0f * r * value), static_cast<uint8_t>(255.0f * g * value),
                        static_cast<uint8_t>(255.0f * b * value), 255);
     }
+
+    // ---- Universal 2D drawing helpers (see VectorRender.h) --------------------------------------------------------------------------------------------------
+    void DrawThickSegment(Renderer& r, float x0, float y0, float x1, float y1, float width, const MyColor& color)
+    {
+        const float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
+        if (len2 < 1.0e-6f) return;                                                    // a zero-length segment has no direction: nothing to draw
+        const float k = width * 0.5f / std::sqrt(len2);                                // half the width along the unit normal
+        const float nx = -dy * k, ny = dx * k;
+        const Vector2 q[4] = { Vector2(x0 + nx, y0 + ny), Vector2(x1 + nx, y1 + ny), Vector2(x1 - nx, y1 - ny), Vector2(x0 - nx, y0 - ny) };
+        r.DrawFilledPolygon(q, 4, color);
+    }
+
+    void DrawCloud2D(Renderer& r, float cx, float cy, float w, unsigned seed, const MyColor& lit, const MyColor& shade, float alpha)
+    {
+        constexpr int N = 12, M = 14;                                                  // puffs, and points per puff outline
+        // PERFORMANCE: fixed static buffers (no allocation per cloud) and a sine / cosine table built once.  Render thread only.
+        static Vector2 pts[N * M];
+        static const Vector2* ptr[N]; static int cnt[N];
+        static float cs[M], sn[M]; static bool init = false;
+        if (!init)
+        {
+            for (int i = 0; i < M; ++i) { const float a = 6.2831853f * static_cast<float>(i) / static_cast<float>(M); cs[i] = FastTrig::Cos(a); sn[i] = FastTrig::Sin(a); }
+            init = true;
+        }
+        auto hash = [seed](int k, int t) { unsigned h = seed * 747796405u + static_cast<unsigned>(k) * 2891336453u + static_cast<unsigned>(t) * 1274126177u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; return static_cast<float>(h & 0xFFFF) / 65535.0f; };
+        float px[N], py[N], rd[N], dm[N];
+        for (int k = 0; k < N; ++k)
+        {
+            const float u = (static_cast<float>(k) + 0.5f) / static_cast<float>(N) * 2.0f - 1.0f;      // -1 .. 1 across the cloud
+            dm[k] = std::sqrt(MyMath::Max(0.0f, 1.0f - u * u));                                         // dome height at this puff
+            rd[k] = w * (0.060f + 0.090f * dm[k] * (0.55f + 0.9f * hash(k, 1)));
+            px[k] = cx + u * w * 0.46f + (hash(k, 2) - 0.5f) * w * 0.05f;
+            py[k] = cy - rd[k] * 0.85f - dm[k] * w * 0.11f * (0.35f + 0.65f * hash(k, 3));               // the lowest puffs rest on the base line, the middle ones pile higher
+        }
+        // One pass = every puff (or only the upper ones) as an ellipse offset / scaled by its radius, all in ONE batched fill of one colour.
+        auto pass = [&](float ox, float oy, float sc, float ry, const MyColor& c, float a, bool topOnly)
+        {
+            int n = 0;
+            for (int k = 0; k < N; ++k)
+            {
+                if (topOnly && dm[k] < 0.55f) continue;
+                Vector2* q = &pts[n * M];
+                const float x = px[k] + ox * rd[k], y = py[k] + oy * rd[k], rx = rd[k] * sc, rry = rd[k] * sc * ry;
+                for (int i = 0; i < M; ++i) q[i] = Vector2(x + cs[i] * rx, y + sn[i] * rry);
+                ptr[n] = q; cnt[n] = M; ++n;
+            }
+            if (n > 0) r.DrawFilledPolygonBatch(ptr, cnt, n, MyColor(c.r, c.g, c.b, static_cast<uint8_t>(MyMath::Clamp(a * alpha, 0.0f, 255.0f))));
+        };
+        const MyColor mid(static_cast<uint8_t>((shade.r + lit.r) / 2), static_cast<uint8_t>((shade.g + lit.g) / 2), static_cast<uint8_t>((shade.b + lit.b) / 2), 255);
+        pass(0.0f, 0.0f, 1.55f, 0.85f, lit, 26.0f, false);                             // soft haze round the edge
+        pass(0.0f, 0.18f, 1.00f, 0.92f, shade, 240.0f, false);                         // the dark underside
+        pass(-0.06f, -0.06f, 0.93f, 0.92f, mid, 245.0f, false);                        // the body
+        pass(-0.17f, -0.27f, 0.66f, 0.88f, lit, 250.0f, true);                         // sunlit tops
+        pass(-0.28f, -0.40f, 0.30f, 0.80f, MyColor(255, 255, 255, 255), 120.0f, true); // a few brighter highlights
+        {   // the flat base: a stretched ellipse in the shade colour hides the lower curve of the bottom puffs
+            Vector2 base[M];
+            for (int i = 0; i < M; ++i) base[i] = Vector2(cx + cs[i] * w * 0.52f, cy + 0.004f * w + sn[i] * w * 0.028f);
+            r.DrawFilledPolygon(base, M, MyColor(shade.r, shade.g, shade.b, static_cast<uint8_t>(MyMath::Clamp(150.0f * alpha, 0.0f, 255.0f))));
+        }
+    }
 }
 
 //==================================================================================================
@@ -856,7 +996,11 @@ namespace MyVectorText
         wchar_t buf[256];
         va_list args;
         va_start(args, fmt);
-        std::vswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, args);   // truncates (and terminates) when the text is too long
+        #if defined(PLATFORM_WINDOWS)
+            std::vswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, args);   // truncates (and terminates) when the text is too long
+        #else
+            VcVswprintf(buf, sizeof(buf) / sizeof(buf[0]), fmt, args);
+        #endif
         va_end(args);
         buf[(sizeof(buf) / sizeof(buf[0])) - 1] = L'\0';
         r.DrawMyText(std::wstring(buf), Vector2(x, y), col, size);
@@ -900,6 +1044,7 @@ namespace MyVectorText
         default: return nullptr;
         }
     }
+
     const Glyph* GetGlyph(wchar_t c)
     {
         if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - 32);          // lower case draws as the capital
@@ -950,10 +1095,45 @@ namespace MyVectorText
         static const Glyph Y = { 3, { {-0.3f, 0.5f, 0.0f, 0.0f}, {0.3f, 0.5f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, -0.5f} } };
         static const Glyph Z = { 3, { {-0.3f, 0.5f, 0.3f, 0.5f}, {0.3f, 0.5f, -0.3f, -0.5f}, {-0.3f, -0.5f, 0.3f, -0.5f} } };
         static const Glyph Dash = { 1, { {-0.2f, 0.0f, 0.2f, 0.0f} } };
+        // Small punctuation uses the same unit box as letters but sits on the
+        // baseline, keeping comma/period spacing correct in centred labels.
+        static const Glyph Period = { 1, { {0.0f, -0.40f, 0.0f, -0.50f} } };
+        static const Glyph Comma = { 2, { {0.0f, -0.40f, 0.0f, -0.50f}, {0.0f, -0.50f, -0.08f, -0.62f} } };
         switch (c) { case L'S': return &S; case L'H': return &H; case L'I': return &I; case L'P': return &P; case L'N': return &N; case L':': return &Colon;
                      case L'G': return &G; case L'A': return &A; case L'M': return &M; case L'E': return &E; case L'O': return &O; case L'V': return &V; case L'D': return &D; case L'W': return &W; case L'R': return &R;
                      case L'B': return &B; case L'C': return &C; case L'F': return &F; case L'J': return &J; case L'K': return &K; case L'L': return &L; case L'Q': return &Q;
-                     case L'T': return &T; case L'U': return &U; case L'X': return &X; case L'Y': return &Y; case L'Z': return &Z; case L'-': return &Dash; default: return GetSymbolGlyph(c); }
+                     case L'T': return &T; case L'U': return &U; case L'X': return &X; case L'Y': return &Y; case L'Z': return &Z; case L'-': return &Dash;
+                     case L'.': return &Period; case L',': return &Comma; default: return GetSymbolGlyph(c); }      // every other symbol (see GetSymbolGlyph)
+    }
+
+    void DrawVectorText(Renderer& r, const std::wstring& text, float x, float y,
+                        float h, const MyColor& col, bool centered)
+    {
+        const float adv = h * 0.78f;
+        const float start = centered ? x - static_cast<float>(text.size()) * adv * 0.5f : x;
+        const float thickness = (std::max)(1.0f, h * 0.075f);
+        for (size_t i = 0; i < text.size(); ++i) {
+            wchar_t c = text[i];
+            if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+            const Glyph* glyph = GetGlyph(c);
+            if (!glyph) continue;
+            const float gx = start + static_cast<float>(i) * adv;
+            for (int k = 0; k < glyph->n; ++k) {
+                const float x0 = gx + glyph->s[k][0] * h;
+                const float y0 = y - glyph->s[k][1] * h;
+                const float x1 = gx + glyph->s[k][2] * h;
+                const float y1 = y - glyph->s[k][3] * h;
+                const float dx = x1 - x0, dy = y1 - y0;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                if (len < 0.001f) continue;
+                const float nx = -dy / len * thickness, ny = dx / len * thickness;
+                const Vector2 quad[4] = {
+                    Vector2(x0 + nx, y0 + ny), Vector2(x1 + nx, y1 + ny),
+                    Vector2(x1 - nx, y1 - ny), Vector2(x0 - nx, y0 - ny)
+                };
+                r.DrawFilledPolygon(quad, 4, col);
+            }
+        }
     }
 
     void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h, const MyColor& col, float time, float pop)

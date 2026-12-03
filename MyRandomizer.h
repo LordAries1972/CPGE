@@ -144,6 +144,27 @@ struct UniqueNumberTracker {
 class MyRandomizer {
 public:
     // Constructor and destructor
+    // -----------------------------------------------------------------------------------------------------------------
+    // FAST STREAMS - inline, allocation free, no logging and no Initialize() needed.  Use these in per-frame and
+    // procedural-generation code; use the checked methods below where quality matters more than cost.  A stream with the
+    // same seed always repeats the same sequence (levels, replays and AI searches depend on that).
+    // -----------------------------------------------------------------------------------------------------------------
+    // Advances a linear congruential stream held by the caller and returns the new state.
+    static uint32_t LcgNext(uint32_t state) { return state * 1664525u + 1013904223u; }
+    static uint32_t LcgStep(uint32_t& state) { state = LcgNext(state); return state; }
+    // Advances a 32-bit xorshift stream held by the caller (the state must not be zero) and returns the new state.
+    static uint32_t XorStep(uint32_t& state) { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; }
+
+    // The shared gameplay stream, 0 <= value < 1.  Owned by this object: game / render thread only.
+    float NextUnit() { LcgStep(m_streamState); return static_cast<float>((m_streamState >> 8) & 0xFFFFFF) / 16777216.0f; }
+    void MixStreamSeed(uint32_t salt) { m_streamState ^= salt; }       // vary the sequence (for example with the clock)
+
+    // Per-thread stream for engine code on any thread: 0 .. kThreadRandMax (replaces the C library rand()).
+    static constexpr int kThreadRandMax = 32767;
+    static uint32_t& ThreadState() { thread_local uint32_t state = 2463534242u; return state; }
+    static int ThreadRand() { return static_cast<int>(XorStep(ThreadState()) >> 17); }
+    static double ThreadSigned() { return static_cast<double>(XorStep(ThreadState())) / 2147483648.0 - 1.0; }      // -1 <= value < 1
+
     MyRandomizer();                                                     // Initialize randomizer with high-quality seeding
     ~MyRandomizer();                                                    // Clean up randomizer resources
 
@@ -319,6 +340,7 @@ private:
     //==========================================================================
 
     // Initialization and state management
+    uint32_t m_streamState = 20240607u;                                 // the shared gameplay stream (NextUnit)
     bool m_isInitialized;                                               // Randomizer initialization status
     bool m_hasCleanedUp;                                                // Cleanup completion status
 

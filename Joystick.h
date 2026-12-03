@@ -252,6 +252,9 @@ private:
     std::array<PadInfo, MAX_JOYSTICKS> m_padInfo;                                    // what each slot's pad is (guarded by m_joyMutex)
     mutable std::recursive_mutex m_joyMutex;                                         // guards activeJoysticks and every joyGetPosEx call (recursive: readJoystickState is called with it held); mutable so const status accessors can lock it
     std::atomic<size_t> m_activeCount{ 0 };
+    // Windows winmm hard-error guard (unused by the Linux / Android backends):
+    std::atomic<unsigned long long> m_settleUntilMs{ 0 };                            // winmm is NOT touched until this tick count: a pad that just failed is mid-re-enumeration (see Joystick::ReadRawPad)
+    std::atomic<int> m_lastGoodSlot{ -1 };                                           // the slot that last answered: only ITS failure (a pad that was there and went) starts the settle wait, the probes of empty slots do not
     std::unordered_map<int, ButtonMapping> joystickMappings;
 
     // Last joystick fault, kept for the status snapshot.  Updated only by the

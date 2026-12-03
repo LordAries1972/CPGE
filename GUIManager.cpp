@@ -32,6 +32,7 @@ Dependencies: Includes.h, Renderer.h, DX11Renderer.h, DX12Renderer.h, VulkanRend
 #include "SoundManager.h"
 #include "FXManager.h"
 #include "Debug.h"
+#include "FastTrig.h"       // table sine used by the Hud / Instrument vector windows
 #include "ThreadManager.h"  // extern ThreadManager threadManager (came transitively on Windows)
 
 extern FXManager fxManager;
@@ -48,6 +49,17 @@ GUIWindow::GUIWindow(const std::string& name, GUIWindowType type, const Vector2&
     // Ensure proper initialization of all required properties
     controls.clear(); // Ensure controls list is empty initially
     isVisible = true; // Default visibility
+    // The window name is stable (the configuration window is recreated with
+    // the same name), so time+name alone can repeat the same low seed bits when
+    // a panel is reopened quickly.  A process-local sequence guarantees a new
+    // background-library choice for every vector-window instance without using
+    // a per-frame RNG or allocation.
+    static std::atomic<uint32_t> vectorWindowSequence{ 0x6D2B79F5u };
+    const uint32_t instanceSeed = vectorWindowSequence.fetch_add(0x9E3779B9u, std::memory_order_relaxed);
+    const uint64_t clockSeed = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    vectorSeed = static_cast<uint32_t>(clockSeed ^ (clockSeed >> 32) ^
+        std::hash<std::string>{}(name) ^ instanceSeed);
 }
 
 void GUIWindow::AddControl(const GUIControl& control) 
@@ -82,6 +94,9 @@ void GUIManager::AcquireClickLock() {
     m_clickLockExpiry = std::chrono::steady_clock::now() + kClickCooldown;
 }
 
+void (*GUIManager::s_windowOpenHook)(int) = nullptr;
+void (*GUIManager::s_panelDrawnHook)(float, float, float, float) = nullptr;
+
 void GUIManager::CreateMyWindow(const std::string& name, GUIWindowType type, const Vector2& position, const Vector2& size,
     const MyColor& backgroundColor, int backgroundTextureId,
     GUIWindowTemplateType templateType, const std::wstring& templateTitle) {
@@ -99,6 +114,18 @@ void GUIManager::CreateMyWindow(const std::string& name, GUIWindowType type, con
 
     if (templateType != GUIWindowTemplateType::None)
         ApplyGUIWindowTemplate(window, templateType, templateTitle);
+    if (s_windowOpenHook) s_windowOpenHook(static_cast<int>(type));                      // a panel opened: the start menu, the game selection, the system configuration ...
+}
+
+std::shared_ptr<GUIWindow> GUIManager::CreatePanelWindow(const std::string& name, const Vector2& position, const Vector2& size, const VectorWindowParams& style) {
+    if (!myRenderer || GetWindow(name)) return nullptr;
+    CreateMyWindow(name, GUIWindowType::Panel, position, size, MyColor(0, 0, 0, 0), int(BlitObj2DIndexType::NONE));
+    std::shared_ptr<GUIWindow> window = GetWindow(name);
+    if (!window) return nullptr;
+    window->isVisible   = false;                                                   // the caller shows it once its callbacks are installed
+    window->panelStyle  = style;
+    window->panelOpened = std::chrono::steady_clock::now();
+    return window;
 }
 
 void GUIManager::RemoveWindow(const std::string& name) {
@@ -139,6 +166,21 @@ void GUIManager::RemoveWindow(const std::string& name) {
     if (it->second->bWindowDestroy) {
         debug.logDebugMessage(LogLevel::LOG_WARNING, L"GUIManager::RemoveWindow - Window '%s' already marked for destruction",
             std::wstring(localWindowName.begin(), localWindowName.end()).c_str());
+        return;
+    }
+
+    // Vector windows get a real close animation instead of disappearing on
+    // the same frame as the close click.  The second RemoveWindow call is the
+    // completion callback and falls through to the normal, safe destruction
+    // path below.
+    if (it->second->IsVectorWindow() && !it->second->m_closeRequested) {
+        auto win = it->second;
+        win->m_closeRequested = true;
+        win->m_fade.active = true;
+        win->m_fade.fadeType = GUIWindowFadeType::FadeOut;
+        win->m_fade.duration = 0.48f + static_cast<float>(win->vectorSeed % 4u) * 0.08f;
+        win->m_fade.startTime = std::chrono::steady_clock::now();
+        win->m_fade.onComplete = [this, localWindowName]() { RemoveWindow(localWindowName); };
         return;
     }
 
@@ -295,7 +337,7 @@ void GUIManager::HandleAllInput(const Vector2& mousePosition, bool& isLeftClick)
     // If so, only that window may receive input — all others are blocked.
     bool anyModal = false;
     for (const auto& windowPair : windows) {
-        if (windowPair.second && !windowPair.second->bWindowDestroy &&
+        if (windowPair.second && !windowPair.second->bWindowDestroy && !windowPair.second->m_closeRequested &&
             windowPair.second->isVisible && windowPair.second->isModal) {
             anyModal = true;
             break;
@@ -303,7 +345,7 @@ void GUIManager::HandleAllInput(const Vector2& mousePosition, bool& isLeftClick)
     }
 
     for (const auto& windowPair : windows) {
-        if (!windowPair.second || windowPair.second->bWindowDestroy || !windowPair.second->isVisible)
+        if (!windowPair.second || windowPair.second->bWindowDestroy || windowPair.second->m_closeRequested || !windowPair.second->isVisible)
             continue;
         if (anyModal && !windowPair.second->isModal)
             continue;
@@ -481,6 +523,25 @@ void GUIManager::ApplyWindowFadeCallback(GUIWindowFadeType winfadeType, float ov
     }
 
     auto& win           = *it->second;
+
+    // Vector windows use the procedural close choreography instead of the
+    // generic opacity-only fade.  Keep the callback contract intact, but let
+    // Render() select the seeded shutter/collapse/scan/ring style and animate
+    // it for the full transition.  Graphic/dialog windows retain the legacy
+    // fade semantics.
+    if (win.IsVectorWindow() && winfadeType == GUIWindowFadeType::FadeOut) {
+        win.m_closeRequested = true;
+        win.m_fade.active = true;
+        win.m_fade.fadeType = GUIWindowFadeType::FadeOut;
+        win.m_fade.duration = std::max(0.42f,
+            0.48f + static_cast<float>(win.vectorSeed % 4u) * 0.08f);
+        win.m_fade.startTime = std::chrono::steady_clock::now();
+        win.m_fade.onComplete = std::move(callback);
+        win.m_fadeAlpha = 1.0f;
+        win.isVisible = true;
+        return;
+    }
+
     win.m_fade.active   = true;
     win.m_fade.fadeType = winfadeType;
     win.m_fade.duration = overTimePeriod;
@@ -489,6 +550,7 @@ void GUIManager::ApplyWindowFadeCallback(GUIWindowFadeType winfadeType, float ov
 
     if (winfadeType == GUIWindowFadeType::FadeIn) {
         // Start fully transparent and make window visible so it appears this frame
+        win.m_closeRequested = false;
         win.m_fadeAlpha = 0.0f;
         win.isVisible   = true;
     } else {
@@ -1248,6 +1310,13 @@ void GUIWindow::MoveWindow(const Vector2& newPosition, const std::unordered_map<
         for (auto& control : controls) {
             control.position += delta;
         }
+
+        // Clip rectangles use screen coordinates too. Keep the content
+        // viewport attached to the moved frame or the body will be clipped at
+        // its original location after a vector window drag.
+        if (m_hasClip) {
+            m_clipPos += delta;
+        }
     }
 }
 
@@ -1272,7 +1341,8 @@ void GUIWindow::UpdateScrollbar(int newPosition) {
     thumbSize = std::min(thumbSize, size.y); // Maximum thumb size
 
     // Fire scroll event
-    for (auto& control : controls) {
+    for (size_t ci = 0; ci < controls.size(); ++ci) {
+        auto& control = controls[ci];
         if (control.type == GUIControlType::Scrollbar && control.onScroll) {
             control.onScroll(scrollPosition);
         }
@@ -1343,6 +1413,21 @@ std::wstring GUIWindow::WrapText(const std::wstring& text, float maxWidth, float
     return wrappedText;
 }
 
+void GUIWindow::RenderPanel(Renderer* r, float time) {
+    VectorWindowParams p = panelStyle;
+    p.x = position.x; p.y = position.y; p.w = size.x; p.h = size.y; p.time = time; p.silent = true;
+    // Opening grows the frame over 0.45 s; closing runs the same animation backwards from the fade alpha.
+    const float age = std::chrono::duration<float>(std::chrono::steady_clock::now() - panelOpened).count();
+    p.open = m_closeRequested ? GUIAnim::Clamp01(m_fadeAlpha) : GUIAnim::Clamp01(age / 0.45f);
+    GUIManager::DrawVectorWindow(*r, p);
+    if (onCustomRender) {
+        try { onCustomRender(r); }
+        catch (...) {
+            // Per-frame path: intentionally silent to avoid flooding the log; the frame has already been drawn.
+        }
+    }
+}
+
 void GUIWindow::Render() {
     // Snapshot myRenderer into a local so a concurrent RemoveWindow() nulling
     // the member cannot cause a null-ptr crash mid-frame.
@@ -1369,8 +1454,350 @@ void GUIWindow::Render() {
         }
     }
 
-    // Render the background texture if it exists
-    if (backgroundTextureId != -1) {
+    const bool vectorWindow = IsVectorWindow();
+    const float vectorTime = static_cast<float>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) * 0.001f;
+    // Panel windows own their whole picture: the kit frame plus onCustomRender.
+    if (type == GUIWindowType::Panel) {
+        RenderPanel(r, vectorTime);
+        return;
+    }
+    const uint32_t backgroundStyle = vectorSeed % 33u;
+    // The same accent is reused by the frame and controls so the window
+    // inherits the colour language of its chosen animated backdrop.
+    const MyColor vectorAccent = (backgroundStyle >= 28u)
+        ? MyColor(235, 150, 255, 255)
+        : (backgroundStyle >= 24u)
+            ? MyColor(105, 205, 255, 255)
+            : (backgroundStyle >= 20u)
+                ? MyColor(80, 225, 205, 255)
+                : (backgroundStyle >= 16u)
+                    ? MyColor(150, 125, 255, 255)
+                    : MyColor(65, 190, 255, 255);
+
+    // Vector windows own their background surface.  The fixed-count FX field
+    // deliberately uses a stable name seed, so it feels random while remaining
+    // deterministic for the lifetime of a window and allocation-free per frame.
+    if (vectorWindow) {
+        // FX particles and sweep lines are intentionally allowed to orbit the
+        // whole panel, but never beyond it.  The clip is local to this pass so
+        // the following controls can establish their own content clip.
+        const float shadowPulse = 0.55f + 0.45f * std::sin(vectorTime * 1.7f + static_cast<float>(vectorSeed & 31u));
+        for (int layer = 5; layer >= 1; --layer) {
+            const float spread = static_cast<float>(layer) * 3.0f;
+            const uint8_t alpha = static_cast<uint8_t>(12.0f + shadowPulse * 7.0f + (5 - layer) * 3.0f);
+            r->DrawRectangle(Vector2(position.x - spread, position.y - spread),
+                Vector2(size.x + spread * 2.0f, size.y + spread * 2.0f),
+                fc(MyColor(0, 4, 18, alpha)), true);
+        }
+        r->PushClipRect(position.x, position.y, size.x, size.y);
+        r->DrawRectangle(position, size, fc(MyColor(
+            static_cast<uint8_t>(2 + vectorAccent.r / 24),
+            static_cast<uint8_t>(5 + vectorAccent.g / 32),
+            static_cast<uint8_t>(14 + vectorAccent.b / 20), 246)), true);
+        // A readable mid-layer keeps the backdrop visible behind dense vector
+        // controls.  It is clipped to the panel and deliberately low-alpha so
+        // the animation reads as depth rather than washing out the labels.
+        const float sweep = std::fmod(vectorTime * 72.0f + static_cast<float>(vectorSeed & 127u), size.x + size.y) - size.y;
+        for (int beam = 0; beam < 5; ++beam) {
+            const float x = position.x + sweep + beam * (size.x + 18.0f) * 0.24f;
+            r->DrawLine(x, position.y + size.y, x + size.y * 0.32f, position.y,
+                fc(MyColor(vectorAccent.r, vectorAccent.g, vectorAccent.b, 78)), 2.0f, true);
+        }
+        const float pulse = 0.5f + 0.5f * std::sin(vectorTime * 2.1f + static_cast<float>(vectorSeed & 15u));
+        for (int band = 0; band < 4; ++band) {
+            const float y = position.y + size.y * (0.18f + band * 0.22f) + std::sin(vectorTime * 1.25f + band) * 4.0f;
+            r->DrawLine(position.x + 8.0f, y, position.x + size.x - 8.0f, y,
+                fc(MyColor(vectorAccent.r, vectorAccent.g, vectorAccent.b,
+                    static_cast<uint8_t>(42.0f + pulse * 34.0f))), 1.5f, true);
+        }
+        const uint32_t seed = vectorSeed;
+        for (int i = 0; i < 46; ++i) {
+            const float fi = static_cast<float>(i);
+            const float phase = static_cast<float>((seed >> (i & 15)) & 255u) * 0.0245436926f;
+            const float px = position.x + size.x * (0.5f + 0.47f * std::sin(phase + fi * 2.17f));
+            const float py = position.y + size.y * (0.5f + 0.47f * std::cos(phase * 1.31f + fi * 1.73f));
+            const float twinkle = 0.5f + 0.5f * std::sin(vectorTime * (0.8f + (i % 5) * 0.17f) + phase);
+            const float radius = 0.8f + (i % 4) * 0.55f;
+            r->DrawCircle(Vector2(px, py), radius,
+                fc(MyColor(vectorAccent.r, static_cast<uint8_t>(vectorAccent.g * 0.55f + twinkle * 120.0f), vectorAccent.b,
+                    static_cast<uint8_t>(42.0f + twinkle * 70.0f))), true);
+            if ((i % 7) == 0) {
+                const float drift = std::fmod(vectorTime * (18.0f + i), size.x + 80.0f) - 40.0f;
+                r->DrawLine(position.x + drift, position.y + 2.0f,
+                    position.x + drift + 22.0f, position.y + size.y - 2.0f,
+                    fc(MyColor(52, 176, 255, 34)), 1.0f, true);
+            }
+        }
+        // Background library: the seed chooses one of several lightweight
+        // vector atmospheres on opening, while the shared stars remain the
+        // common visual language for every window.
+        if (backgroundStyle == 1u || backgroundStyle == 4u) {
+            for (int ring = 0; ring < 5; ++ring) {
+                const float rr = 20.0f + ring * 34.0f + std::fmod(vectorTime * 12.0f, 34.0f);
+                r->DrawCircle(Vector2(position.x + size.x * 0.5f, position.y + size.y * 0.52f), rr,
+                    fc(MyColor(35, 150, 255, static_cast<uint8_t>(12 + ring * 3))), false);
+            }
+        } else if (backgroundStyle == 2u || backgroundStyle == 5u) {
+            for (int beam = 0; beam < 7; ++beam) {
+                const float u = std::fmod(vectorTime * (24.0f + beam * 3.0f) + beam * 41.0f, size.x + 100.0f) - 50.0f;
+                r->DrawLine(position.x + u, position.y + size.y,
+                    position.x + u + size.y * 0.32f, position.y,
+                    fc(MyColor(95, 190, 255, 18)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 3u) { // waveform grid
+            for (int row = 0; row < 9; ++row) {
+                const float y = position.y + size.y * (row + 1) / 10.0f;
+                for (int seg = 0; seg < 18; ++seg) {
+                    const float x0 = position.x + size.x * seg / 18.0f;
+                    const float x1 = position.x + size.x * (seg + 1) / 18.0f;
+                    const float y0 = y + std::sin(vectorTime * 1.4f + seg * 0.7f + row) * 5.0f;
+                    const float y1 = y + std::sin(vectorTime * 1.4f + (seg + 1) * 0.7f + row) * 5.0f;
+                    r->DrawLine(x0, y0, x1, y1, fc(MyColor(40, 170, 235, 22)), 1.0f, true);
+                }
+            }
+        } else if (backgroundStyle == 6u) { // rotating radar sweep
+            const float a = vectorTime * 0.7f;
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int ring = 1; ring <= 4; ++ring) r->DrawCircle(Vector2(cx, cy), ring * 26.0f, fc(MyColor(40, 155, 220, 20)), false);
+            r->DrawLine(cx, cy, cx + std::cos(a) * size.x, cy + std::sin(a) * size.y, fc(MyColor(70, 225, 255, 65)), 1.0f, true);
+        } else if (backgroundStyle == 7u) { // falling data rain
+            for (int col = 0; col < 18; ++col) {
+                const float x = position.x + (col + 0.5f) * size.x / 18.0f;
+                const float y = position.y + std::fmod(vectorTime * (18.0f + col) + col * 29.0f, size.y + 30.0f) - 30.0f;
+                r->DrawLine(x, y, x, y + 12.0f + (col % 4) * 5.0f, fc(MyColor(55, 205, 170, 34)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 8u) { // hex lattice
+            for (int row = -1; row < 8; ++row) for (int col = -1; col < 14; ++col) {
+                const float x = position.x + col * 38.0f + ((row & 1) ? 19.0f : 0.0f);
+                const float y = position.y + row * 32.0f;
+                r->DrawLine(x, y, x + 14.0f, y, fc(MyColor(55, 130, 215, 18)), 1.0f, true);
+                r->DrawLine(x + 14.0f, y, x + 21.0f, y + 12.0f, fc(MyColor(55, 130, 215, 18)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 9u) { // breathing vertical columns
+            for (int col = 0; col < 16; ++col) {
+                const float h = 18.0f + (0.5f + 0.5f * std::sin(vectorTime * 1.8f + col * 0.55f)) * size.y * 0.42f;
+                r->DrawRectangle(Vector2(position.x + col * size.x / 16.0f, position.y + size.y - h),
+                    Vector2(size.x / 16.0f - 2.0f, h), fc(MyColor(30, 105, 190, 15)), true);
+            }
+        } else if (backgroundStyle == 10u) { // orbiting nodes
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int node = 0; node < 8; ++node) {
+                const float a = vectorTime * (0.4f + node * 0.03f) + node * 0.785f;
+                const float rr = 28.0f + node * 10.0f;
+                r->DrawCircle(Vector2(cx + std::cos(a) * rr, cy + std::sin(a) * rr * 0.55f), 2.0f + node % 2, fc(MyColor(110, 220, 255, 90)), true);
+            }
+        } else if (backgroundStyle == 11u) { // diagonal lattice
+            for (int line = -8; line < 18; ++line) {
+                const float x = position.x + line * 34.0f + std::fmod(vectorTime * 15.0f, 34.0f);
+                r->DrawLine(x, position.y, x + size.y * 0.5f, position.y + size.y, fc(MyColor(75, 135, 230, 20)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 12u) { // pulsing central core
+            const float core = 8.0f + (0.5f + 0.5f * std::sin(vectorTime * 2.3f)) * 22.0f;
+            r->DrawCircle(Vector2(position.x + size.x * 0.5f, position.y + size.y * 0.5f), core, fc(MyColor(55, 170, 255, 30)), true);
+            r->DrawCircle(Vector2(position.x + size.x * 0.5f, position.y + size.y * 0.5f), core + 8.0f, fc(MyColor(80, 220, 255, 35)), false);
+        } else if (backgroundStyle == 13u) { // side-to-side energy ribbons
+            for (int ribbon = 0; ribbon < 5; ++ribbon) {
+                const float y = position.y + size.y * (ribbon + 1) / 6.0f;
+                const float off = std::sin(vectorTime * 1.1f + ribbon) * 18.0f;
+                r->DrawLine(position.x, y + off, position.x + size.x * 0.5f, y - off,
+                    fc(MyColor(105, 145, 255, 24)), 1.0f, true);
+                r->DrawLine(position.x + size.x * 0.5f, y - off, position.x + size.x, y + off,
+                    fc(MyColor(65, 220, 255, 24)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 14u) { // starburst rays
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int ray = 0; ray < 20; ++ray) {
+                const float a = ray * 0.31415926f + vectorTime * 0.18f;
+                r->DrawLine(cx, cy, cx + std::cos(a) * size.x, cy + std::sin(a) * size.y,
+                    fc(MyColor(85, 175, 255, 15)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 15u) { // slow horizontal scan bands
+            for (int band = 0; band < 12; ++band) {
+                const float y = position.y + std::fmod(vectorTime * 22.0f + band * size.y / 12.0f, size.y);
+                r->DrawRectangle(Vector2(position.x, y), Vector2(size.x, 1.0f), fc(MyColor(65, 180, 255, 22)), true);
+            }
+        } else if (backgroundStyle == 16u) { // perspective launch tunnel
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            const float z = std::fmod(vectorTime * 0.35f, 1.0f);
+            for (int ring = 0; ring < 7; ++ring) {
+                const float q = std::fmod(z + ring / 7.0f, 1.0f);
+                const float w = 10.0f + q * size.x * 0.72f, h = 8.0f + q * size.y * 0.72f;
+                r->DrawLine(cx - w, cy - h, cx + w, cy - h, fc(MyColor(65, 190, 255, 24)), 1.0f, true);
+                r->DrawLine(cx + w, cy - h, cx + w, cy + h, fc(MyColor(65, 190, 255, 24)), 1.0f, true);
+                r->DrawLine(cx + w, cy + h, cx - w, cy + h, fc(MyColor(65, 190, 255, 24)), 1.0f, true);
+                r->DrawLine(cx - w, cy + h, cx - w, cy - h, fc(MyColor(65, 190, 255, 24)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 17u) { // vortex spiral
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int arm = 0; arm < 3; ++arm) for (int seg = 0; seg < 18; ++seg) {
+                const float a0 = vectorTime * 0.55f + arm * 2.094f + seg * 0.24f;
+                const float a1 = a0 + 0.24f;
+                const float r0 = 5.0f + seg * 7.0f, r1 = r0 + 7.0f;
+                r->DrawLine(cx + std::cos(a0) * r0, cy + std::sin(a0) * r0,
+                    cx + std::cos(a1) * r1, cy + std::sin(a1) * r1, fc(MyColor(130, 100, 255, 22)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 18u) { // triangular hologram facets
+            for (int facet = 0; facet < 12; ++facet) {
+                const float a = facet * 0.52f + vectorTime * 0.25f;
+                const float x = position.x + size.x * (0.5f + 0.42f * std::cos(a));
+                const float y = position.y + size.y * (0.5f + 0.42f * std::sin(a));
+                r->DrawLine(x, y, position.x + size.x * 0.5f, position.y + size.y * 0.5f,
+                    fc(MyColor(65, 205, 255, 28)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 19u) { // dual rotating arcs
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int seg = 0; seg < 16; ++seg) {
+                const float a = vectorTime * 0.8f + seg * 0.39f;
+                r->DrawLine(cx + std::cos(a) * 26.0f, cy + std::sin(a) * 18.0f,
+                    cx + std::cos(a + 0.18f) * 26.0f, cy + std::sin(a + 0.18f) * 18.0f,
+                    fc(MyColor(80, 220, 245, 40)), 2.0f, true);
+            }
+        } else if (backgroundStyle == 20u) { // pulsing circuit traces
+            for (int trace = 0; trace < 9; ++trace) {
+                const float y = position.y + (trace + 1) * size.y / 10.0f;
+                const float x = position.x + std::fmod(vectorTime * (14.0f + trace) + trace * 31.0f, size.x);
+                r->DrawLine(position.x, y, x, y, fc(MyColor(55, 190, 230, 20)), 1.0f, true);
+                r->DrawLine(x, y, x + 12.0f, y - 8.0f, fc(MyColor(95, 235, 255, 42)), 1.0f, true);
+                r->DrawCircle(Vector2(x + 12.0f, y - 8.0f), 2.0f, fc(MyColor(120, 245, 255, 75)), true);
+            }
+        } else if (backgroundStyle == 21u) { // rotating compass rose
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f, a = vectorTime * 0.4f;
+            for (int spoke = 0; spoke < 8; ++spoke) {
+                const float t = a + spoke * 0.785f;
+                r->DrawLine(cx, cy, cx + std::cos(t) * size.x * 0.38f, cy + std::sin(t) * size.y * 0.38f,
+                    fc(MyColor(80, 165, 255, 28)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 22u) { // cascading prism bars
+            for (int bar = 0; bar < 10; ++bar) {
+                const float x = position.x + std::fmod(vectorTime * (22.0f + bar * 2.0f) + bar * 43.0f, size.x + 70.0f) - 35.0f;
+                r->DrawLine(x, position.y + size.y, x + 32.0f, position.y,
+                    fc(MyColor(static_cast<uint8_t>(55 + bar * 12), 150, 255, 24)), 2.0f, true);
+            }
+        } else if (backgroundStyle == 23u) { // layered interference field
+            for (int row = 0; row < 18; ++row) {
+                const float y = position.y + row * size.y / 18.0f;
+                const float amp = 4.0f + (row % 4) * 2.0f;
+                r->DrawLine(position.x, y + std::sin(vectorTime * 2.0f + row) * amp,
+                    position.x + size.x, y + std::cos(vectorTime * 1.7f + row * 0.6f) * amp,
+                    fc(MyColor(85, 150, 240, 18)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 24u) { // recursive mandala petals
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int layer = 0; layer < 4; ++layer) for (int petal = 0; petal < 12; ++petal) {
+                const float a = vectorTime * (0.15f + layer * 0.04f) + petal * 0.5236f;
+                const float rr = 16.0f + layer * 24.0f;
+                const float px = cx + std::cos(a) * rr, py = cy + std::sin(a) * rr;
+                r->DrawCircle(Vector2(px, py), 4.0f + layer * 1.5f, fc(MyColor(120, 90, 255, 25)), false);
+                r->DrawLine(cx, cy, px, py, fc(MyColor(70, 180, 255, 22)), 1.0f, true);
+            }
+        } else if (backgroundStyle == 25u) { // plasma ribbon field
+            for (int ribbon = 0; ribbon < 6; ++ribbon) {
+                const float base = position.y + size.y * (ribbon + 1) / 7.0f;
+                for (int seg = 0; seg < 20; ++seg) {
+                    const float x0 = position.x + size.x * seg / 20.0f;
+                    const float x1 = position.x + size.x * (seg + 1) / 20.0f;
+                    const float y0 = base + std::sin(vectorTime * 1.7f + seg * 0.45f + ribbon) * (8.0f + ribbon);
+                    const float y1 = base + std::sin(vectorTime * 1.7f + (seg + 1) * 0.45f + ribbon) * (8.0f + ribbon);
+                    r->DrawLine(x0, y0, x1, y1, fc(MyColor(80, static_cast<uint8_t>(150 + ribbon * 12), 255, 30)), 2.0f, true);
+                }
+            }
+        } else if (backgroundStyle == 26u) { // perspective horizon grid
+            const float horizon = position.y + size.y * 0.42f;
+            for (int line = 0; line < 12; ++line) {
+                const float q = static_cast<float>(line + 1) / 12.0f;
+                const float y = horizon + q * q * size.y * 0.58f;
+                r->DrawLine(position.x, y, position.x + size.x, y, fc(MyColor(55, 145, 240, 26)), 1.0f, true);
+            }
+            for (int ray = -8; ray <= 8; ++ray)
+                r->DrawLine(position.x + size.x * 0.5f, horizon,
+                    position.x + size.x * 0.5f + ray * size.x * 0.22f, position.y + size.y,
+                    fc(MyColor(55, 175, 255, 22)), 1.0f, true);
+        } else if (backgroundStyle == 27u) { // flocking data motes
+            for (int mote = 0; mote < 28; ++mote) {
+                const float a = vectorTime * (0.25f + (mote % 5) * 0.06f) + mote * 1.17f;
+                const float px = position.x + size.x * (0.5f + 0.43f * std::sin(a + mote));
+                const float py = position.y + size.y * (0.5f + 0.43f * std::sin(a * 1.31f + mote * 0.4f));
+                const float tx = px + std::cos(a) * 9.0f, ty = py + std::sin(a) * 9.0f;
+                r->DrawLine(px, py, tx, ty, fc(MyColor(90, 235, 210, 42)), 1.0f, true);
+                r->DrawCircle(Vector2(px, py), 1.0f + (mote % 3), fc(MyColor(120, 255, 230, 70)), true);
+            }
+        } else if (backgroundStyle == 28u) { // portal iris
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            for (int ring = 0; ring < 8; ++ring) {
+                const float rr = 10.0f + ring * 17.0f + std::sin(vectorTime * 1.2f + ring) * 4.0f;
+                for (int arc = 0; arc < 6; ++arc) {
+                    const float a0 = vectorTime * 0.55f + arc * 1.047f + ring * 0.13f;
+                    const float a1 = a0 + 0.48f;
+                    r->DrawLine(cx + std::cos(a0) * rr, cy + std::sin(a0) * rr,
+                        cx + std::cos(a1) * rr, cy + std::sin(a1) * rr,
+                        fc(MyColor(160, 90, 255, 34)), 1.5f, true);
+                }
+            }
+        } else if (backgroundStyle == 29u) { // orbiting solar system
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
+            r->DrawCircle(Vector2(cx, cy), 9.0f + std::sin(vectorTime * 2.0f) * 2.0f, fc(MyColor(255, 170, 70, 75)), true);
+            for (int orbit = 0; orbit < 4; ++orbit) {
+                const float rr = 22.0f + orbit * 19.0f;
+                r->DrawCircle(Vector2(cx, cy), rr, fc(MyColor(80, 150, 230, 22)), false);
+                const float a = vectorTime * (0.5f - orbit * 0.06f) + orbit * 1.4f;
+                r->DrawCircle(Vector2(cx + std::cos(a) * rr, cy + std::sin(a) * rr * 0.6f), 2.0f + orbit, fc(MyColor(115, 225, 255, 75)), true);
+            }
+        } else if (backgroundStyle == 30u) { // chromatic interference waves
+            for (int wave = 0; wave < 5; ++wave) {
+                const float phase = vectorTime * (1.0f + wave * 0.13f);
+                for (int seg = 0; seg < 22; ++seg) {
+                    const float x0 = position.x + size.x * seg / 22.0f, x1 = position.x + size.x * (seg + 1) / 22.0f;
+                    const float y0 = position.y + size.y * (0.18f + wave * 0.16f) + std::sin(phase + seg * 0.6f) * 12.0f;
+                    const float y1 = position.y + size.y * (0.18f + wave * 0.16f) + std::sin(phase + (seg + 1) * 0.6f) * 12.0f;
+                    r->DrawLine(x0, y0, x1, y1, fc(MyColor(static_cast<uint8_t>(80 + wave * 30), 120, 255, 25)), 1.0f, true);
+                }
+            }
+        } else if (backgroundStyle == 31u) { // rotating polyhedral cage
+            const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f, a = vectorTime * 0.42f;
+            const float pts[8][2] = { {-1,-1},{1,-1},{1,1},{-1,1},{-0.55f,-0.55f},{0.55f,-0.55f},{0.55f,0.55f},{-0.55f,0.55f} };
+            for (int edge = 0; edge < 4; ++edge) {
+                const int n = (edge + 1) & 3, in = edge + 4, inn = n + 4;
+                const float x0 = cx + (pts[edge][0] * std::cos(a) - pts[edge][1] * std::sin(a)) * size.x * 0.25f;
+                const float y0 = cy + (pts[edge][0] * std::sin(a) + pts[edge][1] * std::cos(a)) * size.y * 0.25f;
+                const float x1 = cx + (pts[n][0] * std::cos(a) - pts[n][1] * std::sin(a)) * size.x * 0.25f;
+                const float y1 = cy + (pts[n][0] * std::sin(a) + pts[n][1] * std::cos(a)) * size.y * 0.25f;
+                r->DrawLine(x0, y0, x1, y1, fc(MyColor(70, 215, 255, 42)), 1.5f, true);
+                (void)in; (void)inn;
+            }
+        } else if (backgroundStyle == 32u) { // high-score matrix dots
+            // Port the high-score screen's falling matrix rhythm into the
+            // reusable vector backdrop library.  Columns use deterministic
+            // phases derived from the per-window seed, so this remains
+            // allocation-free while every newly opened window gets a distinct
+            // stream pattern.
+            for (int column = 0; column < 30; ++column) {
+                uint32_t h = vectorSeed ^ (static_cast<uint32_t>(column) * 0x9E3779B9u);
+                h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15;
+                const float phase = static_cast<float>(h & 0xFFFFu) / 65535.0f;
+                const float speed = 0.18f + static_cast<float>((h >> 16) & 0xFFu) / 255.0f * 0.28f;
+                const float head = position.y + std::fmod(vectorTime * speed * size.y + phase * (size.y + 40.0f), size.y + 40.0f) - 20.0f;
+                const float x = position.x + (static_cast<float>(column) + 0.5f) * size.x / 30.0f;
+                const int dots = 5 + static_cast<int>((h >> 24) & 7u);
+                for (int dot = 0; dot < dots; ++dot) {
+                    const float y = head - static_cast<float>(dot) * size.y * 0.032f;
+                    if (y < position.y - 4.0f || y > position.y + size.y + 4.0f) continue;
+                    const float trail = 1.0f - static_cast<float>(dot) / static_cast<float>(dots);
+                    const float flicker = 0.72f + 0.28f * std::sin(vectorTime * (3.0f + column * 0.07f) + phase * 6.2831853f + dot);
+                    const float radius = 0.8f + (dot == 0 ? 1.0f : 0.35f);
+                    r->DrawCircle(Vector2(x, y), radius,
+                        fc(MyColor(static_cast<uint8_t>(45.0f + 65.0f * trail),
+                                   static_cast<uint8_t>(185.0f + 70.0f * trail),
+                                   static_cast<uint8_t>(105.0f + 75.0f * trail),
+                                   static_cast<uint8_t>(18.0f + 105.0f * trail * flicker))), true);
+                }
+            }
+        }
+        r->PopClipRect();
+    }
+    // Render the background texture if it exists for ordinary windows.
+    else if (backgroundTextureId != -1) {
         r->DrawTexture(backgroundTextureId, position, size,
                        fc(MyColor(255, 255, 255, 255)), true);
     }
@@ -1379,20 +1806,32 @@ void GUIWindow::Render() {
         r->DrawRectangle(position, size, fc(backgroundColor), true);
     }
 
-    // Render each control.
+    // Render each control. Vector windows replace the stock button/slider
+    // skins with retained, hit-test-compatible vector controls; callbacks and
+    // input routing remain the same, so settings do not need a second model.
     // Controls marked clipContent=true are wrapped in a renderer scissor rect so that
     // content overflowing the bevel box (e.g. scrolled tab controls) is pixel-accurately
     // clipped.  The clip is pushed on the first visible clipContent control and popped
     // when the first subsequent visible non-clipContent control is hit (or at loop end),
     // so title bar, tab buttons, and bottom buttons are never scissored.
     bool clipActive = false;
-    for (auto& control : controls) {
+    for (size_t ci = 0; ci < controls.size(); ++ci) {
+        auto& control = controls[ci];
         // The render thread holds a snapshot shared_ptr so the window object stays
         // alive, but RemoveWindow can set bWindowDestroy while we are mid-loop.
         // Check each iteration so we never touch a control whose callbacks were
         // already nulled by RemoveWindow.
         if (bWindowDestroy) break;
         if (!control.isVisible) continue;
+
+        // A vector window must never fall through to bitmap-backed skins,
+        // including controls that use the generic TextArea/TitleBar paths.
+        // Keep the source control metadata intact for input, but suppress
+        // texture selection for this render pass.
+        if (vectorWindow) {
+            control.bgTextureId = int(BlitObj2DIndexType::NONE);
+            control.bgTextureHoverId = int(BlitObj2DIndexType::NONE);
+        }
 
         // Push clip rect the first time we hit a clipContent control
         if (control.clipContent && !clipActive && m_hasClip) {
@@ -1405,7 +1844,215 @@ void GUIWindow::Render() {
             clipActive = false;
         }
 
-        MyColor bgColor = control.isHovered ? control.hoverColor : control.bgColor;
+        // Hover highlighting belongs only to interactive controls.  The
+        // vector window background, titlebar and decorative panels must keep
+        // their stable animated chrome when the pointer passes over them.
+        const bool hoverPaint = control.isHovered &&
+            (control.type == GUIControlType::Button ||
+             control.type == GUIControlType::HSlider ||
+             control.type == GUIControlType::ToggleSlider ||
+             control.type == GUIControlType::TextInput ||
+             control.type == GUIControlType::ListBox ||
+             control.type == GUIControlType::ComboBox);
+        MyColor bgColor = hoverPaint ? control.hoverColor : control.bgColor;
+
+        if (vectorWindow && (control.type == GUIControlType::Button ||
+                             control.type == GUIControlType::HSlider ||
+                             control.type == GUIControlType::ToggleSlider ||
+                             control.type == GUIControlType::Panel)) {
+            const float pulse = 0.5f + 0.5f * std::sin(vectorTime * 2.2f + static_cast<float>(ci) * 0.41f);
+            const float hoverPhase = vectorTime * (1.65f + static_cast<float>((vectorSeed + static_cast<uint32_t>(ci) * 13u) % 7u) * 0.11f)
+                + static_cast<float>((vectorSeed >> (ci & 7u)) & 31u) * 0.17f;
+            const float hoverPulse = control.isHovered && !control.isDisabled
+                ? 0.5f + 0.5f * std::sin(hoverPhase) : 0.0f;
+            const float lift = control.isHovered ? (-2.0f - pulse) : 0.0f;
+            const Vector2 drawPos(control.position.x, control.position.y + lift);
+            // Vector controls are intentionally glass/transparent: the window's
+            // animated backdrop remains visible through the control body.  The
+            // shadow and perimeter energy still provide depth and a clear hit
+            // target without restoring an opaque bitmap-style panel.
+            const MyColor body = control.isDisabled
+                ? fc(MyColor(22, 28, 42, 34))
+                : fc(control.isHovered
+                    ? MyColor(static_cast<uint8_t>(vectorAccent.r * 0.28f),
+                              static_cast<uint8_t>(vectorAccent.g * (0.36f + hoverPulse * 0.20f)),
+                              static_cast<uint8_t>(vectorAccent.b * (0.44f + hoverPulse * 0.20f)), 18)
+                    : MyColor(12, 28, 52, 0));
+            // Vector controls use layered geometry instead of bitmap skins:
+            // a recessed body, animated perimeter energy and a crisp inner
+            // highlight make the same control readable at every resolution.
+                r->DrawRectangle(Vector2(control.position.x + 3.0f, control.position.y + 4.0f),
+                Vector2(control.size.x - 4.0f, control.size.y - 3.0f), fc(MyColor(0, 0, 0, 42)), true);
+            r->DrawRectangle(drawPos, control.size, body, true);
+            const MyColor edge = fc(control.isDisabled
+                ? MyColor(70, 78, 96, 140)
+                : MyColor(static_cast<uint8_t>(vectorAccent.r * (0.55f + pulse * 0.35f)),
+                          static_cast<uint8_t>(vectorAccent.g * (0.70f + pulse * 0.30f)),
+                          vectorAccent.b, 220));
+            // ToggleSlider supplies its own capsule and glass highlight below;
+            // the generic top rails visually cut across that control, so leave
+            // those two rails out while retaining the shared depth treatment
+            // for buttons, panels, and ordinary sliders.
+            if (control.type != GUIControlType::ToggleSlider) {
+                r->DrawLine(drawPos.x, drawPos.y,
+                    drawPos.x + control.size.x, drawPos.y, edge, 1.0f, true);
+                r->DrawLine(drawPos.x + 3.0f, drawPos.y + 2.0f,
+                    drawPos.x + control.size.x - 3.0f, drawPos.y + 2.0f,
+                    fc(MyColor(170, 235, 255, 90)), 1.0f, true);
+            }
+            r->DrawLine(drawPos.x, drawPos.y + control.size.y - 1.0f,
+                drawPos.x + control.size.x, drawPos.y + control.size.y - 1.0f,
+                fc(MyColor(6, 18, 38, 230)), 1.0f, true);
+
+            // Small, deterministic effect library.  Each control gets a
+            // different family from the window seed; hover raises intensity
+            // without changing geometry or input behaviour.
+            const int effect = static_cast<int>((vectorSeed + static_cast<uint32_t>(ci) * 7u) % 10u);
+            const float effectPower = control.isHovered ? (0.62f + hoverPulse * 0.38f) : 0.42f;
+            const MyColor fx = fc(MyColor(vectorAccent.r, vectorAccent.g, vectorAccent.b,
+                static_cast<uint8_t>((38.0f + pulse * 80.0f + hoverPulse * 54.0f) * effectPower)));
+            const float ex = drawPos.x, ey = drawPos.y;
+            const float ew = control.size.x, eh = control.size.y;
+            switch (effect) {
+            case 0: // travelling top/bottom scan
+            {
+                const float u = std::fmod(vectorTime * (0.18f + effectPower * 0.12f) + ci * 0.13f, 1.0f);
+                const float sx = ex + u * ew;
+                r->DrawLine(sx, ey + 2.0f, sx + 10.0f, ey + eh - 2.0f, fx, 1.0f, true);
+                break;
+            }
+            case 1: // four animated corner brackets
+                r->DrawLine(ex, ey, ex + 9.0f, ey, fx, 1.3f, true);
+                r->DrawLine(ex, ey, ex, ey + 6.0f, fx, 1.3f, true);
+                r->DrawLine(ex + ew, ey + eh, ex + ew - 9.0f, ey + eh, fx, 1.3f, true);
+                r->DrawLine(ex + ew, ey + eh, ex + ew, ey + eh - 6.0f, fx, 1.3f, true);
+                break;
+            case 2: // central pulse marker
+                r->DrawCircle(Vector2(ex + ew * 0.5f, ey + eh * 0.5f),
+                    2.0f + pulse * 3.0f * effectPower, fx, false);
+                break;
+            case 3: // diagonal telemetry ticks
+                r->DrawLine(ex + 4.0f, ey + eh - 3.0f, ex + 13.0f, ey + eh - 3.0f, fx, 1.0f, true);
+                r->DrawLine(ex + ew - 13.0f, ey + 3.0f, ex + ew - 4.0f, ey + 3.0f, fx, 1.0f, true);
+                break;
+            case 4: // hover spark field
+                if (control.isHovered) for (int spark = 0; spark < 4; ++spark) {
+                    const float a = vectorTime * (1.4f + spark * 0.2f) + spark * 1.57f;
+                    r->DrawCircle(Vector2(ex + ew * (0.18f + 0.64f * (0.5f + 0.5f * std::sin(a))),
+                                          ey + eh * (0.20f + 0.60f * (0.5f + 0.5f * std::cos(a)))),
+                        1.0f + 0.5f * pulse, fx, true);
+                }
+                break;
+            case 5: // moving edge pulse
+                r->DrawLine(ex + ew * (0.15f + 0.7f * pulse), ey + eh - 2.0f,
+                    ex + ew * (0.25f + 0.7f * pulse), ey + eh - 2.0f, fx, 1.5f, true);
+                break;
+            case 6: // twin status LEDs
+                r->DrawCircle(Vector2(ex + 5.0f, ey + eh * 0.5f), 1.5f + pulse, fx, true);
+                r->DrawCircle(Vector2(ex + ew - 5.0f, ey + eh * 0.5f), 1.5f + (1.0f - pulse), fx, true);
+                break;
+            case 7: // stepped telemetry bars
+                for (int bar = 0; bar < 4; ++bar)
+                    r->DrawRectangle(Vector2(ex + ew - 18.0f + bar * 4.0f, ey + eh - 3.0f - (bar + 1) * 2.0f),
+                        Vector2(2.0f, (bar + 1) * 2.0f), fx, true);
+                break;
+            case 8: // expanding hover reticle
+                if (control.isHovered) {
+                    const float rr = 3.0f + pulse * 5.0f;
+                    r->DrawCircle(Vector2(ex + ew * 0.5f, ey + eh * 0.5f), rr, fx, false);
+                    r->DrawLine(ex + ew * 0.5f - rr - 3.0f, ey + eh * 0.5f,
+                        ex + ew * 0.5f - rr, ey + eh * 0.5f, fx, 1.0f, true);
+                    r->DrawLine(ex + ew * 0.5f + rr, ey + eh * 0.5f,
+                        ex + ew * 0.5f + rr + 3.0f, ey + eh * 0.5f, fx, 1.0f, true);
+                }
+                break;
+            default: // diagonal data sweep
+                r->DrawLine(ex + ew * pulse, ey + 2.0f, ex + ew * pulse - 12.0f, ey + eh - 2.0f, fx, 1.0f, true);
+                r->DrawLine(ex + ew * pulse + 8.0f, ey + 2.0f, ex + ew * pulse - 4.0f, ey + eh - 2.0f, fx, 1.0f, true);
+                break;
+            }
+
+            // Buttons get a second, breathing perimeter while hovered. The
+            // seeded phase differs per control, so neighbouring buttons do not
+            // pulse in lockstep or all flash at once.
+            if (control.type == GUIControlType::Button && control.isHovered && !control.isDisabled) {
+                const uint8_t hoverAlpha = static_cast<uint8_t>(70.0f + hoverPulse * 130.0f);
+                const MyColor hoverEdge = fc(MyColor(86, 224, 255, hoverAlpha));
+                r->DrawLine(ex + 1.0f, ey + 1.0f, ex + ew - 1.0f, ey + 1.0f, hoverEdge, 1.5f, true);
+                r->DrawLine(ex + ew - 1.0f, ey + 1.0f, ex + ew - 1.0f, ey + eh - 1.0f, hoverEdge, 1.5f, true);
+                r->DrawLine(ex + ew - 1.0f, ey + eh - 1.0f, ex + 1.0f, ey + eh - 1.0f, hoverEdge, 1.5f, true);
+                r->DrawLine(ex + 1.0f, ey + eh - 1.0f, ex + 1.0f, ey + 1.0f, hoverEdge, 1.5f, true);
+            }
+
+            if (control.type == GUIControlType::Button || control.type == GUIControlType::Panel) {
+                if (!control.label.empty())
+                    MyVectorText::DrawVectorText(*r, control.label,
+                        drawPos.x + control.size.x * 0.5f,
+                        drawPos.y + control.size.y * 0.5f,
+                        control.lblFontSize * 0.72f, fc(control.txtColor), true);
+            } else if (control.type == GUIControlType::ToggleSlider) {
+                // Detailed vector toggle: a recessed capsule, state colour,
+                // animated scan line, concentric illuminated thumb and a
+                // tiny vector ON/OFF legend.  Hit testing remains the shared
+                // ToggleSlider path, so no control semantics are duplicated.
+                const bool on = control.sliderValue >= 0.5f;
+                const float pad = (std::max)(3.0f, control.size.y * 0.12f);
+                const float trackH = (std::max)(8.0f, control.size.y - pad * 2.0f);
+                const float trackY = drawPos.y + (control.size.y - trackH) * 0.5f;
+                const float radius = trackH * 0.5f;
+                const float left = drawPos.x + radius;
+                const float right = drawPos.x + control.size.x - radius;
+                const MyColor track = control.isDisabled ? MyColor(28, 35, 52, 190)
+                    : (on ? MyColor(20, 132, 112, 235) : MyColor(42, 53, 76, 235));
+                r->DrawRectangle(Vector2(left, trackY), Vector2(right - left, trackH), fc(track), true);
+                r->DrawCircle(Vector2(left, trackY + radius), radius, fc(track), true);
+                r->DrawCircle(Vector2(right, trackY + radius), radius, fc(track), true);
+                r->DrawLine(left, trackY + 1.0f, right, trackY + 1.0f,
+                    fc(on ? MyColor(145, 255, 232, 170) : MyColor(130, 165, 210, 110)), 1.0f, true);
+                const float kx = on ? right - radius : left;
+                const float ky = trackY + radius;
+                const float glow = control.isDisabled ? 0.0f : (0.35f + 0.25f * pulse);
+                r->DrawCircle(Vector2(kx, ky), radius + 3.0f,
+                    fc(on ? MyColor(40, 255, 210, static_cast<uint8_t>(35.0f + glow * 80.0f))
+                         : MyColor(80, 150, 255, static_cast<uint8_t>(25.0f + glow * 60.0f))), true);
+                r->DrawCircle(Vector2(kx + 1.2f, ky + 1.8f), radius * 0.86f,
+                    fc(MyColor(0, 0, 0, 130)), true);
+                r->DrawCircle(Vector2(kx, ky), radius * 0.86f,
+                    fc(on ? MyColor(210, 255, 240, 255) : MyColor(190, 204, 232, 255)), true);
+                r->DrawCircle(Vector2(kx - radius * 0.22f, ky - radius * 0.25f), radius * 0.34f,
+                    fc(MyColor(255, 255, 255, 180)), true);
+                r->DrawCircle(Vector2(kx, ky), radius * 0.86f,
+                    fc(on ? MyColor(90, 255, 220, 210) : MyColor(120, 160, 220, 180)), false);
+                MyVectorText::DrawVectorText(*r, on ? L"ON" : L"OFF",
+                    on ? drawPos.x + 5.0f : drawPos.x + control.size.x - 20.0f,
+                    drawPos.y + control.size.y * 0.5f, (std::max)(4.0f, control.size.y * 0.20f),
+                    fc(on ? MyColor(220, 255, 244, 210) : MyColor(175, 200, 235, 180)), false);
+            } else {
+                const float knobW = HSLIDER_KNOB_WIDTH;
+                const float usable = (std::max)(1.0f, control.size.x - knobW);
+                const float range = control.sliderMax - control.sliderMin;
+                const float norm = range > 0.0001f ? std::clamp((control.sliderValue - control.sliderMin) / range, 0.0f, 1.0f) : 0.0f;
+                const float kx = drawPos.x + norm * usable;
+                const float cy = drawPos.y + control.size.y * 0.5f;
+                r->DrawLine(control.position.x + knobW * 0.5f, cy,
+                    control.position.x + control.size.x - knobW * 0.5f, control.position.y + control.size.y * 0.5f,
+                    fc(MyColor(44, 116, 168, 210)), 4.0f, true);
+                r->DrawLine(control.position.x + knobW * 0.5f, cy - 2.0f,
+                    kx + knobW * 0.5f, cy - 2.0f, fc(MyColor(90, 225, 255, 180)), 2.0f, true);
+                r->DrawCircle(Vector2(kx + knobW * 0.5f, cy), knobW * 0.56f,
+                    fc(MyColor(0, 0, 0, 150)), true);
+                // Layered light bands give the slider thumb a lit, glassy 3D
+                // surface without textures or per-frame allocations.
+                r->DrawCircle(Vector2(kx + knobW * 0.5f, cy), knobW * 0.50f,
+                    fc(MyColor(30, 120, 180, 220)), true);
+                r->DrawCircle(Vector2(kx + knobW * 0.5f, cy), knobW * 0.42f, edge, true);
+                r->DrawCircle(Vector2(kx + knobW * 0.5f - knobW * 0.10f, cy - knobW * 0.12f),
+                    knobW * 0.24f, fc(MyColor(190, 250, 255, 180)), true);
+                r->DrawCircle(Vector2(kx + knobW * 0.36f, cy - knobW * 0.14f), knobW * 0.13f,
+                    fc(MyColor(230, 255, 255, 200)), true);
+            }
+            continue;
+        }
 
         switch (control.type) {
             case GUIControlType::Button: {
@@ -1503,8 +2150,24 @@ void GUIWindow::Render() {
                 else
                 {
                     // Draw the text area background using the control's color
-                    r->DrawRectangle(control.position, control.size, fc(bgColor), true);
+                    MyColor areaColor = bgColor;
+                    // The configuration bevel is a transparent vector surface;
+                    // keeping it nearly opaque hides the animated backdrop that
+                    // was already rendered correctly underneath it.
+                    if (vectorWindow)
+                        areaColor.a = 0;
+                    r->DrawRectangle(control.position, control.size, fc(areaColor), true);
 
+                }
+
+                if (vectorWindow) {
+                    // Vector windows never fall back to the renderer font for
+                    // labels; use the shared stroke-glyph table instead.
+                    MyVectorText::DrawVectorText(*r, control.label,
+                        control.position.x + 5.0f,
+                        control.position.y + control.lblFontSize * 0.72f,
+                        control.lblFontSize * 0.68f, fc(control.txtColor), false);
+                    break;
                 }
 
                 // Calculate offsets for text area.
@@ -1559,6 +2222,14 @@ void GUIWindow::Render() {
                 {
                     r->DrawRectangle(control.position, control.size, fc(bgColor), true);
                 }
+                if (vectorWindow) {
+                    if (!control.label.empty())
+                        MyVectorText::DrawVectorText(*r, control.label,
+                            control.position.x + control.size.x * 0.5f,
+                            control.position.y + control.size.y * 0.5f,
+                            control.lblFontSize * 0.72f, fc(control.txtColor), true);
+                    break;
+                }
                 // Caption vertical centring: startY = barTop + (barHeight - captionHeight) / 2
                 if (!control.label.empty())
                 {
@@ -1587,6 +2258,28 @@ void GUIWindow::Render() {
                 break;
             }
             case GUIControlType::Scrollbar: {
+                if (vectorWindow) {
+                    const float p = 0.5f + 0.5f * std::sin(vectorTime * 2.1f + static_cast<float>(ci));
+                    // The track is transparent; only the animated thumb and
+                    // its light bands are painted over the moving backdrop.
+                    r->DrawRectangle(control.position, control.size, fc(MyColor(5, 14, 28, 0)), true);
+                    r->DrawRectangle(Vector2(control.position.x + 2.0f, control.position.y + 2.0f),
+                        Vector2(control.size.x - 4.0f, control.size.y - 4.0f), fc(MyColor(12, 31, 54, 220)), true);
+                    const float thumbH = (std::max)(18.0f, control.size.y * 0.22f);
+                    const float thumbY = control.position.y + 3.0f + (control.size.y - thumbH - 6.0f) *
+                        std::clamp(control.sliderValue, 0.0f, 1.0f);
+                    r->DrawRectangle(Vector2(control.position.x + 2.0f, thumbY + 2.0f),
+                        Vector2(control.size.x - 4.0f, thumbH), fc(MyColor(0, 0, 0, 150)), true);
+                    r->DrawRectangle(Vector2(control.position.x + 3.0f, thumbY),
+                        Vector2(control.size.x - 6.0f, thumbH), fc(MyColor(28, 125, 205, 235)), true);
+                    r->DrawRectangle(Vector2(control.position.x + 4.0f, thumbY + 1.0f),
+                        Vector2(control.size.x - 8.0f, std::max(1.0f, thumbH * 0.18f)),
+                        fc(MyColor(155, 240, 255, static_cast<uint8_t>(110.0f + p * 100.0f))), true);
+                    r->DrawLine(control.position.x + 4.0f, thumbY + thumbH - 2.0f,
+                        control.position.x + control.size.x - 4.0f, thumbY + thumbH - 2.0f,
+                        fc(MyColor(5, 34, 72, 220)), 1.0f, true);
+                    break;
+                }
                 // Draw the scrollbar background
                 r->DrawRectangle(control.position, control.size, fc(bgColor), true);
                 break;
@@ -2302,9 +2995,401 @@ void GUIWindow::Render() {
     // Custom rendering extension — drawn on top of all controls; used by windows
     // (e.g. ConsoleWindow) that require content beyond the generic GUIControl set.
     if (onCustomRender) {
+        if (vectorWindow) r->PushClipRect(position.x, position.y, size.x, size.y);
         try { onCustomRender(r); }
         catch (...) {
             // Per-frame path: intentionally silent to avoid flooding the log; generic controls already drew.
         }
+        if (vectorWindow) r->PopClipRect();
     }
+
+    if (vectorWindow) {
+        // Shared animated outer frame.  Segment phases create a colour wave
+        // travelling clockwise around every vector window; alpha is faded per
+        // segment so the frame glides rather than flashing as one solid line.
+        constexpr int kFrameSegments = 20;
+        r->PushClipRect(position.x, position.y, size.x, size.y);
+        const float framePad = 2.0f;
+        const float fx0 = position.x + framePad, fy0 = position.y + framePad;
+        const float fx1 = position.x + size.x - framePad, fy1 = position.y + size.y - framePad;
+        for (int seg = 0; seg < kFrameSegments; ++seg) {
+            const float phase = vectorTime * 1.55f + static_cast<float>(seg) * 0.52f + (vectorSeed & 15u) * 0.08f;
+            const float wave = 0.5f + 0.5f * std::sin(phase);
+            const float hue = 0.5f + 0.5f * std::sin(phase + 2.1f);
+            const MyColor glowEdge(
+                static_cast<uint8_t>(vectorAccent.r * (0.35f + hue * 0.45f)),
+                static_cast<uint8_t>(vectorAccent.g * (0.65f + wave * 0.35f)),
+                vectorAccent.b,
+                static_cast<uint8_t>(35.0f + wave * 70.0f * m_fadeAlpha));
+            const MyColor edge(
+                static_cast<uint8_t>(vectorAccent.r * (0.65f + hue * 0.35f)),
+                static_cast<uint8_t>(vectorAccent.g * (0.78f + wave * 0.22f)),
+                vectorAccent.b,
+                static_cast<uint8_t>(125.0f + wave * 130.0f * m_fadeAlpha));
+            const int side = seg / 5;
+            const float t0 = (seg % 5) * 0.2f, t1 = (seg % 5 + 1) * 0.2f;
+            if (side == 0) {
+                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, glowEdge, 6.0f, true);
+                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, edge, 3.0f, true);
+            } else if (side == 1) {
+                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, glowEdge, 6.0f, true);
+                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, edge, 3.0f, true);
+            } else if (side == 2) {
+                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, glowEdge, 6.0f, true);
+                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, edge, 3.0f, true);
+            } else {
+                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, glowEdge, 6.0f, true);
+                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, edge, 3.0f, true);
+            }
+        }
+        const float cornerPulse = 3.0f + 2.0f * (0.5f + 0.5f * std::sin(vectorTime * 3.0f));
+        const MyColor cornerCol(vectorAccent.r, vectorAccent.g, vectorAccent.b,
+            static_cast<uint8_t>(170.0f + 80.0f * m_fadeAlpha));
+        r->DrawCircle(Vector2(fx0, fy0), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx1, fy0), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx1, fy1), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx0, fy1), cornerPulse, cornerCol, true);
+        r->PopClipRect();
+    }
+
+    // Vector close choreography.  The style is stable for this window but
+    // varies across windows, so closing several panels does not look cloned.
+    if (vectorWindow && m_closeRequested) {
+        const float out = MyMath::Clamp01(1.0f - m_fadeAlpha);
+        const float cx = position.x + size.x * 0.5f;
+        const float cy = position.y + size.y * 0.5f;
+        const float closeAlpha = (80.0f + out * 150.0f) *
+            (0.55f + 0.45f * m_fadeAlpha);
+        const MyColor closeFx = MyColor(75, 220, 255,
+            static_cast<uint8_t>(std::clamp(closeAlpha, 0.0f, 255.0f)));
+        r->PushClipRect(position.x, position.y, size.x, size.y);
+        switch (vectorSeed % 6u) {
+        case 0: // horizontal shutter
+            for (int band = 0; band < 9; ++band) {
+                const float y = position.y + size.y * (static_cast<float>(band) / 9.0f);
+                r->DrawRectangle(Vector2(position.x, y), Vector2(size.x * out, 2.0f), closeFx, true);
+            }
+            break;
+        case 1: // collapsing frame
+            r->DrawLine(position.x, position.y, cx - (cx - position.x) * out, cy, closeFx, 2.0f, true);
+            r->DrawLine(position.x + size.x, position.y, cx + (cx - position.x) * out, cy, closeFx, 2.0f, true);
+            r->DrawLine(position.x, position.y + size.y, cx - (cx - position.x) * out, cy, closeFx, 2.0f, true);
+            r->DrawLine(position.x + size.x, position.y + size.y, cx + (cx - position.x) * out, cy, closeFx, 2.0f, true);
+            break;
+        case 2: // expanding reticle burst
+            r->DrawCircle(Vector2(cx, cy), (size.x + size.y) * 0.08f + out * (size.x + size.y) * 0.36f, closeFx, false);
+            for (int ray = 0; ray < 8; ++ray) {
+                const float a = static_cast<float>(ray) * 0.78539816f;
+                const float len = out * (size.x + size.y) * 0.24f;
+                r->DrawLine(cx + std::cos(a) * len, cy + std::sin(a) * len,
+                    cx + std::cos(a) * (len + 14.0f), cy + std::sin(a) * (len + 14.0f), closeFx, 1.5f, true);
+            }
+            break;
+        case 3: // scanline disintegration
+            for (int line = 0; line < 14; ++line) {
+                const float y = position.y + size.y * (static_cast<float>(line) / 14.0f);
+                const float phase = std::fmod(vectorTime * 90.0f + line * 31.0f, size.x);
+                r->DrawLine(position.x + phase * out, y, position.x + phase * out + 22.0f, y, closeFx, 1.0f, true);
+            }
+            break;
+        case 4: // corner shards fly inward
+            for (int corner = 0; corner < 4; ++corner) {
+                const float sx = (corner & 1) ? position.x + size.x : position.x;
+                const float sy = (corner & 2) ? position.y + size.y : position.y;
+                r->DrawLine(sx, sy, cx + (sx - cx) * (1.0f - out), cy + (sy - cy) * (1.0f - out), closeFx, 2.0f, true);
+            }
+            break;
+        default: // rotating holographic ring
+            r->DrawCircle(Vector2(cx, cy), (size.y * 0.18f) + out * size.y * 0.42f, closeFx, false);
+            r->DrawLine(cx - size.x * 0.42f * out, cy, cx + size.x * 0.42f * out, cy, closeFx, 1.0f, true);
+            r->DrawLine(cx, cy - size.y * 0.42f * out, cx, cy + size.y * 0.42f * out, closeFx, 1.0f, true);
+            break;
+        }
+        r->PopClipRect();
+    }
+}
+
+// ================================================================================================
+//  VECTOR WINDOW KIT (see GUIManager.h)
+// ================================================================================================
+namespace {
+    // A small integer hash giving 0..1: the animations' pseudo-random columns, sparkles and speeds (stable from frame to frame).
+    float VwHash(int a, int b, int c)
+    {
+        uint32_t h = static_cast<uint32_t>(a) * 374761393u + static_cast<uint32_t>(b) * 668265263u + static_cast<uint32_t>(c) * 2246822519u; h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16;
+        return static_cast<float>(h & 0xFFFFFFu) / 16777216.0f;
+    }
+    MyColor VwA(const MyColor& c, int a) { return MyColor(c.r, c.g, c.b, static_cast<uint8_t>((std::max)(0, (std::min)(255, a)))); }
+    void VwRect(Renderer& r, float x, float y, float w, float h, const MyColor& c) { if (w > 0.0f && h > 0.0f) r.DrawRectangle(Vector2(x, y), Vector2(w, h), c, true); }
+    float VwFract(float v) { return v - std::floor(v); }
+    float VwWave(float v) { return 0.5f + 0.5f * std::sin(v); }                                       // 0..1 sine
+
+    // A thick 2D line segment as one filled quad.
+    void VwSeg(Renderer& r, float x0, float y0, float x1, float y1, float w, const MyColor& c)
+    {
+        const float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.001f) return;
+        const float nx = -dy / len * w * 0.5f, ny = dx / len * w * 0.5f;
+        const Vector2 q[4] = { Vector2(x0 + nx, y0 + ny), Vector2(x1 + nx, y1 + ny), Vector2(x1 - nx, y1 - ny), Vector2(x0 - nx, y0 - ny) };
+        r.DrawFilledPolygon(q, 4, c);
+    }
+
+    // VectorWindowType::Flat.  The four edges run the full side (they overlap in the corners); a fully transparent body is skipped.
+    void VwFlat(Renderer& r, float x, float y, float w, float h, const MyColor& fill, const MyColor& edge, float t)
+    {
+        if (fill.a > 0) VwRect(r, x, y, w, h, fill);
+        if (t <= 0.0f) return;
+        VwRect(r, x, y, w, t, edge); VwRect(r, x, y + h - t, w, t, edge);
+        VwRect(r, x, y, t, h, edge); VwRect(r, x + w - t, y, t, h, edge);
+    }
+
+    // VectorWindowType::Hud.  About 90 small shapes, fixed layout.  "outer" is the edge against the screen border, "inner" the edge facing the play area (where the tab, ticks and lamps
+    // sit); dir points from outer to inner, so one body draws both the top band and the mirrored bottom band.
+    void VwHud(Renderer& r, const VectorWindowParams& p)
+    {
+        const float t = p.time, H = p.screenH; const bool m = p.mirrored; const MyColor& col = p.accent;
+        const float x0 = p.x, x1 = p.x + p.w, y0 = p.y, y1 = p.y + p.h, pw = p.w, ph = p.h, cut = H * 0.030f, cx = (x0 + x1) * 0.5f;
+        const float outer = m ? y1 : y0, inner = m ? y0 : y1, dir = m ? -1.0f : 1.0f;
+        auto C = [&](float k, int a) { return MyColor(static_cast<uint8_t>((std::min)(255.0f, col.r * k)), static_cast<uint8_t>((std::min)(255.0f, col.g * k)), static_cast<uint8_t>((std::min)(255.0f, col.b * k)), static_cast<uint8_t>(a)); };
+        // the glass pane: a centre block plus two inset side strips gives the stepped corners (the bottom band is denser: it usually carries more to read)
+        const MyColor pane(static_cast<uint8_t>(6 + col.r / 40), static_cast<uint8_t>(14 + col.g / 40), static_cast<uint8_t>(28 + col.b / 30), static_cast<uint8_t>(m ? 96 : 62));
+        r.DrawRectangle(Vector2(x0 + cut, y0), Vector2(pw - 2.0f * cut, ph), pane, true);
+        r.DrawRectangle(Vector2(x0, y0 + cut * 0.7f), Vector2(cut, ph - 1.4f * cut), pane, true);
+        r.DrawRectangle(Vector2(x1 - cut, y0 + cut * 0.7f), Vector2(cut, ph - 1.4f * cut), pane, true);
+        // perspective grid: radial lines from a vanishing point beyond the outer edge, with a brighter wave running sideways across them and a slight hologram sway
+        for (int k = -7; k <= 7; ++k)
+        {
+            const float fk = static_cast<float>(k);
+            const float wave = (std::max)(0.0f, FastTrig::Sin(t * 1.7f - dir * fk * 0.5f)); const int al = (m ? 22 : 26) + static_cast<int>((m ? 36.0f : 40.0f) * wave * wave * wave * wave);
+            VwSeg(r, cx + fk * pw * 0.012f, outer + dir * 2.0f, cx + fk * pw * 0.046f + FastTrig::Sin(t * 0.6f + dir * fk * 0.4f) * pw * 0.0025f, inner - dir * 2.0f, 1.0f, C(0.8f, al));
+        }
+        for (int k = 0; k < 5; ++k)                                                                  // rows roll toward the inner edge on a top band, toward the outer edge on a bottom band
+        {
+            const float u = MyMath::Repeat(static_cast<float>(k) * 0.2f + dir * t * 0.10f, 1.0f), y = outer + dir * ph * u * u, fade = FastTrig::Sin(u * 3.14159265f);
+            r.DrawRectangle(Vector2(x0 + cut, y), Vector2(pw - 2.0f * cut, 1.0f), C(0.8f, static_cast<int>((m ? 8.0f : 10.0f) + (m ? 44.0f : 50.0f) * fade)), true);
+        }
+        // the outline (stepped octagon): a dark offset copy (the thickness), a wide glow and a bright edge
+        const Vector2 P[9] = { Vector2(x0 + cut, outer), Vector2(x1 - cut, outer), Vector2(x1, outer + dir * cut * 0.7f), Vector2(x1, inner - dir * cut * 0.7f), Vector2(x1 - cut, inner),
+                               Vector2(x0 + cut, inner), Vector2(x0, inner - dir * cut * 0.7f), Vector2(x0, outer + dir * cut * 0.7f), Vector2(x0 + cut, outer) };
+        for (int pass = 0; pass < 3; ++pass)
+            for (int k = 0; k < 8; ++k)
+            {
+                const float off = (pass == 0) ? dir * H * 0.005f : 0.0f;
+                const MyColor c = (pass == 0) ? MyColor(0, 0, 0, 110) : ((pass == 1) ? C(0.9f, 55) : C(1.0f, 215));
+                VwSeg(r, P[k].x, P[k].y + off, P[k + 1].x, P[k + 1].y + off, (pass == 1) ? 5.0f : 2.0f, c);
+            }
+        r.DrawRectangle(Vector2(x0 + cut * 1.2f, m ? outer - 6.0f : outer + 5.0f), Vector2(pw - 2.4f * cut, 1.0f), MyColor(235, 245, 255, 90), true);   // bevel highlight inside the outer edge
+        {   // the scanner: a bright segment sweeping along the outer edge (left to right on a top band, right to left on a bottom band)
+            const float f = t * 0.22f - std::floor(t * 0.22f), len = pw * 0.10f;
+            const float sx = x0 + cut + (pw - 2.0f * cut) * (m ? 1.0f - f : f);
+            const float from = m ? (std::max)(sx - len, x0 + cut) : sx, to = m ? sx : (std::min)(sx + len, x1 - cut);
+            VwSeg(r, from, outer, to, outer, 4.0f, MyColor(235, 250, 255, 200));
+        }
+        const float bl = cut * 1.3f;                                                                 // corner brackets
+        for (int sx = 0; sx < 2; ++sx)
+            for (int sy = 0; sy < 2; ++sy)
+            {
+                const float px = sx ? x1 : x0, py = sy ? y1 : y0, dx = sx ? -1.0f : 1.0f, dy = sy ? -1.0f : 1.0f;
+                VwSeg(r, px, py + dy * cut * 0.45f, px, py + dy * cut * 0.45f + dy * bl * 0.6f, 3.0f, C(1.0f, 255));
+                VwSeg(r, px + dx * cut * 0.45f, py, px + dx * cut * 0.45f + dx * bl * 0.6f, py, 3.0f, C(1.0f, 255));
+            }
+        {   // the centre tab beyond the inner edge
+            const float tw = pw * 0.16f, th = H * 0.014f, tip = inner + dir * th;
+            r.DrawRectangle(Vector2(cx - tw, (std::min)(inner, tip)), Vector2(tw * 2.0f, th), pane, true);
+            VwSeg(r, cx - tw, inner, cx - tw * 0.85f, tip, 2.0f, C(1.0f, 215));
+            VwSeg(r, cx + tw, inner, cx + tw * 0.85f, tip, 2.0f, C(1.0f, 215));
+            VwSeg(r, cx - tw * 0.85f, tip, cx + tw * 0.85f, tip, 2.0f, C(1.0f, 215));
+        }
+        for (int k = 0; k < 12; ++k)                                                                 // measuring ticks at the inner edge, either side of the centre
+        {
+            const float tx = pw * 0.012f * static_cast<float>(k), th = (k % 4 == 0) ? H * 0.010f : H * 0.005f, ty = m ? inner : inner - th;
+            r.DrawRectangle(Vector2(x0 + cut * 1.6f + tx, ty), Vector2(1.0f, th), C(1.0f, 130), true);
+            r.DrawRectangle(Vector2(x1 - cut * 1.6f - tx, ty), Vector2(1.0f, th), C(1.0f, 130), true);
+        }
+        for (int k = 0; k < 3; ++k)                                                                  // three pulsing status lamps by the inner left corner
+        {
+            const float a = 0.5f + 0.5f * FastTrig::Sin(t * 3.0f + static_cast<float>(k) * 1.4f), s = H * 0.008f, ly = m ? inner + cut * 0.9f - s : inner - cut * 0.9f;
+            r.DrawRectangle(Vector2(x0 + cut * 1.4f + static_cast<float>(k) * s * 2.2f, ly), Vector2(s, s), C(1.0f, static_cast<int>(70 + 185 * a)), true);
+        }
+    }
+
+    // VectorWindowType::Instrument.
+    void VwInstrument(Renderer& r, const VectorWindowParams& p)
+    {
+        const float x0 = p.x, y0 = p.y, x1 = p.x + p.w, y1 = p.y + p.h, hh = GUIManager::VectorInstrumentHeader(p.h), l = (std::min)(p.w, p.h) * 0.07f; const MyColor& c = p.accent;
+        VwRect(r, x0, y0, p.w, hh, VwA(c, 40)); VwRect(r, x0, y0 + hh, p.w, 1.5f, VwA(c, 210));
+        r.DrawCircle(Vector2(x1 - p.w * 0.05f, y0 + hh * 0.5f), hh * 0.17f, VwA(c, static_cast<int>(150 + 90 * FastTrig::Sin(p.time * 3.0f))), true);
+        const MyColor tick = VwA(c, 220);
+        r.DrawLine(x0, y1 - 1.0f, x0 + l, y1 - 1.0f, tick, 2.0f); r.DrawLine(x0, y1 - 1.0f, x0, y1 - 1.0f - l, tick, 2.0f);
+        r.DrawLine(x1, y1 - 1.0f, x1 - l, y1 - 1.0f, tick, 2.0f); r.DrawLine(x1, y1 - 1.0f, x1, y1 - 1.0f - l, tick, 2.0f);
+    }
+}
+
+void GUIManager::DrawVectorFlat(Renderer& r, float x, float y, float w, float h, const MyColor& fill, const MyColor& edge, float border)
+{
+    VwFlat(r, x, y, w, h, fill, edge, border);      // straight to the primitive: no parameter block to build for the commonest HUD box
+}
+
+float GUIManager::VectorEase(float k) { k = (std::max)(0.0f, (std::min)(1.0f, k)); return k * k * (3.0f - 2.0f * k); }
+
+int GUIManager::VectorRoundRect(Vector2* pts, float x, float y, float w, float h, float rc)
+{
+    const float cxs[4] = { x + w - rc, x + w - rc, x + rc, x + rc }, cys[4] = { y + rc, y + h - rc, y + h - rc, y + rc }, a0[4] = { -1.5707963f, 0.0f, 1.5707963f, 3.1415927f }; int n = 0;
+    for (int c = 0; c < 4; ++c) for (int k = 0; k <= 6; ++k) { const float a = a0[c] + 1.5707963f * static_cast<float>(k) / 6.0f; pts[n++] = Vector2(cxs[c] + std::cos(a) * rc, cys[c] + std::sin(a) * rc); }
+    return n;
+}
+
+void GUIManager::DrawVectorWindow(Renderer& r, const VectorWindowParams& p)
+{
+    const float k = VectorEase(p.open); if (k <= 0.0f) return; const float t = p.time;
+    // THE WINDOW / PANEL BOUNDARY: HUD panels leave here, before any window behaviour (panel hook, open sound, open animation).
+    if (IsVectorPanel(p.type))
+    {
+        if (p.type == VectorWindowType::Flat) VwFlat(r, p.x, p.y, p.w, p.h, p.fill, p.accent, p.border);
+        else if (p.type == VectorWindowType::Hud) VwHud(r, p);
+        else VwInstrument(r, p);
+        return;
+    }
+    if (s_panelDrawnHook) s_panelDrawnHook(p.x, p.y, p.w, p.h);
+    // OPEN SOUND for the vector windows: a window that was not drawn during the last 0.4 s and appears while still opening (open < 0.6) has just opened.  A small table remembers the windows by
+    // their size and place (8 px steps) and when each was last drawn; lite in-game HUD panels never trigger it, and windows that are already fully open when first drawn stay silent.
+    if (s_windowOpenHook && !p.lite && !p.silent && p.open < 0.6f)
+    {
+        struct Seen { unsigned key; double at; };
+        static Seen s_seen[12]; static int s_next = 0;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const unsigned key = (static_cast<unsigned>(p.w / 8.0f) * 73856093u) ^ (static_cast<unsigned>(p.h / 8.0f) * 19349663u) ^ (static_cast<unsigned>(std::fabs(p.x) / 8.0f) * 83492791u) ^ (static_cast<unsigned>(std::fabs(p.y) / 8.0f) * 2654435761u);
+        int found = -1; for (int i = 0; i < 12; ++i) if (s_seen[i].key == key) { found = i; break; }
+        const bool fresh = found < 0 || now - s_seen[found].at > 0.4;
+        if (found < 0) { found = s_next; s_next = (s_next + 1) % 12; s_seen[found].key = key; }
+        s_seen[found].at = now;
+        if (fresh) s_windowOpenHook(-1);
+    }
+    const float inten = p.intensity >= 0.0f ? p.intensity : (p.type == VectorWindowType::Map ? 0.4f : (p.type == VectorWindowType::Dialog ? 0.7f : (p.type == VectorWindowType::Menu ? 0.85f : 1.0f)));
+    const bool tab = p.showTab && p.type != VectorWindowType::Dialog; const MyColor& acc = p.accent;
+    const float hh = p.h * (0.12f + 0.88f * k), yy = p.y + (p.h - hh) * 0.5f, ww = p.w * (0.55f + 0.45f * k), xx = p.x + (p.w - ww) * 0.5f;
+    const float rc = p.cornerRadius >= 0.0f ? (std::min)(p.cornerRadius, (std::min)(ww, hh) * 0.4f) : (std::min)(ww, hh) * (p.type == VectorWindowType::Menu ? 0.06f : 0.045f) + 10.0f; const int A = static_cast<int>(255.0f * (0.45f + 0.55f * k) * (std::max)(0.0f, (std::min)(1.0f, p.bodyAlpha)));
+    Vector2 body[32], tmp[32]; const int n = VectorRoundRect(body, xx, yy, ww, hh, rc);
+    // depth: three soft shadows offset down-right, then the dark glass body with a lit top and a dark foot
+    // (the lite variant skips the three soft drop shadows: each is a full rounded-rectangle polygon)
+    if (!p.lite) for (int s = 3; s >= 1; --s) { const int m = VectorRoundRect(tmp, xx + 3.0f * static_cast<float>(s), yy + 5.0f * static_cast<float>(s), ww, hh, rc); r.DrawFilledPolygon(tmp, m, MyColor(0, 0, 0, static_cast<uint8_t>((52 - 14 * s) * (std::max)(0.0f, (std::min)(1.0f, p.bodyAlpha))))); }
+    r.DrawFilledPolygon(body, n, MyColor(3, 7, 17, static_cast<uint8_t>(A)));
+    // the lit-top / dark-foot gradient: eight + six strips normally, three + two in the lite variant (each strip twice as tall and a touch stronger, so the look is the same)
+    { const float gx = xx + rc * 0.5f, gw = ww - rc; const int topN = p.lite ? 3 : 8, footN = p.lite ? 2 : 6; const float sk = p.lite ? 2.6f : 1.0f;
+      for (int g = 0; g < topN; ++g) VwRect(r, gx, yy + rc * 0.5f + hh * 0.012f * sk * static_cast<float>(g), gw, hh * 0.012f * sk, VwA(acc, static_cast<int>((30 - 3 * g * sk) * (p.lite ? 0.8f : 1.0f))));
+      for (int g = 0; g < footN; ++g) VwRect(r, gx, yy + hh - rc * 0.5f - hh * 0.015f * sk * static_cast<float>(g + 1), gw, hh * 0.015f * sk, MyColor(0, 0, 4, static_cast<uint8_t>(18 + 6 * g * sk))); }
+    // the animated background, inside the straight part of the glass (clear of the curved corners)
+    if (k > 0.55f)
+    {
+        const float bx = xx + rc * 0.6f, by = yy + rc * 0.6f, bw = ww - rc * 1.2f, bh = hh - rc * 1.2f, vpx = bx + bw * 0.5f, vpy = by + bh * 0.30f; auto al = [&](float v) { return static_cast<int>(v * inten); };
+        // the lite variant: five grid lines (not ten), every second perspective line (not all nineteen)
+        const int gridN = p.lite ? 5 : 10, jStep = p.lite ? 2 : 1;
+        for (int i = 0; i < gridN; ++i) { const float u = VwFract(t * 0.45f + static_cast<float>(i) / static_cast<float>(gridN)), ly = vpy + (by + bh - vpy) * u * u; r.DrawLine(bx, ly, bx + bw, ly, VwA(acc, al(80.0f * u)), 1.0f); }                  // the grid rushes toward you
+        for (int j = -9; j <= 9; j += jStep) { const float xb = vpx + static_cast<float>(j) * bw * 0.075f; if (xb < bx || xb > bx + bw) continue; r.DrawLine(vpx + static_cast<float>(j) * bw * 0.012f, vpy, xb, by + bh, VwA(acc, al(40.0f)), 1.0f); }
+        { const float y1 = by + VwFract(t * 0.30f) * bh, y2 = by + (1.0f - VwFract(t * 0.21f)) * bh;                                                                                              // two scan bands
+          VwRect(r, bx, (std::max)(by, y1 - bh * 0.05f), bw, (std::min)(bh * 0.05f, y1 - by), VwA(acc, al(34.0f))); r.DrawLine(bx, y1, bx + bw, y1, VwA(acc, al(120.0f)), 1.5f);
+          VwRect(r, bx, y2, bw, (std::min)(bh * 0.04f, by + bh - y2), MyColor(180, 220, 255, static_cast<uint8_t>(al(20.0f)))); r.DrawLine(bx, y2, bx + bw, y2, MyColor(200, 230, 255, static_cast<uint8_t>(al(90.0f))), 1.0f); }
+        for (int j = 0; j < (p.lite ? 8 : 24); ++j)                                                                                                                                               // data rain (eight streams in the lite variant)
+        {
+            const float xc = bx + bw * VwHash(j, 1, 9), sp = 0.25f + 0.6f * VwHash(j, 2, 9), head = VwFract(t * sp + VwHash(j, 3, 9)), len = bh * (0.06f + 0.14f * VwHash(j, 4, 9)), y1 = by + head * bh, y0 = (std::max)(by, y1 - len);
+            r.DrawLine(xc, y0, xc, y1, VwA(acc, al(70.0f)), 1.0f); VwRect(r, xc - 1.0f, y1 - 3.0f, 2.0f, 4.0f, MyColor(230, 245, 255, static_cast<uint8_t>(al(190.0f))));
+        }
+        for (int i = 0; i < (p.lite ? 1 : 3); ++i) { const float u = VwFract(t * 0.35f + static_cast<float>(i) / 3.0f); r.DrawCircle(Vector2(bx + bw * 0.5f, by + bh * 0.5f), u * bh * 0.48f, VwA(acc, al(95.0f * (1.0f - u))), false); }   // pulse rings
+        for (int i = 0; i < (p.lite ? 8 : 30); ++i) { const float tw = VwWave(t * (2.0f + 3.0f * VwHash(i, 5, 9)) + static_cast<float>(i)); VwRect(r, bx + bw * VwHash(i, 6, 9), by + bh * VwHash(i, 7, 9), 2.0f, 2.0f, MyColor(210, 235, 255, static_cast<uint8_t>(al(170.0f * tw)))); }   // sparkles
+    }
+    // the frame: a glow, the raised bevel (top / left edges lit, bottom / right dark), an inner rim, then the energy pulse and the tab
+    const float ccx = xx + ww * 0.5f, ccy = yy + hh * 0.5f; float cum[33]; cum[0] = 0.0f;
+    for (int i = 0; i < n; ++i) { const Vector2& a = body[i]; const Vector2& b = body[(i + 1) % n]; cum[i + 1] = cum[i] + std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)); }
+    const MyColor lit(static_cast<uint8_t>(acc.r + (255 - acc.r) * 0.55f), static_cast<uint8_t>(acc.g + (255 - acc.g) * 0.55f), static_cast<uint8_t>(acc.b + (255 - acc.b) * 0.55f), 255), shade(static_cast<uint8_t>(acc.r * 0.3f), static_cast<uint8_t>(acc.g * 0.3f), static_cast<uint8_t>(acc.b * 0.3f), 255);
+    for (int i = 0; i < n; ++i)
+    {
+        const Vector2& a = body[i]; const Vector2& b = body[(i + 1) % n]; if (!p.lite) { r.DrawLine(a.x, a.y, b.x, b.y, VwA(acc, 26), 8.0f); r.DrawLine(a.x, a.y, b.x, b.y, VwA(acc, 60), 4.5f); }
+        const bool top = ((a.x + b.x) * 0.5f - ccx) + ((a.y + b.y) * 0.5f - ccy) < 0.0f; r.DrawLine(a.x, a.y, b.x, b.y, top ? lit : shade, 2.0f);
+    }
+    if (!p.lite) { Vector2 in[32]; const int m = VectorRoundRect(in, xx + 6.0f, yy + 6.0f, ww - 12.0f, hh - 12.0f, (std::max)(2.0f, rc - 5.0f)); for (int i = 0; i < m; ++i) { const Vector2& a = in[i]; const Vector2& b = in[(i + 1) % m]; r.DrawLine(a.x, a.y, b.x, b.y, VwA(acc, 70), 1.0f); } }
+    if (k > 0.98f)
+    {
+        const float L = cum[n], head = VwFract(t * 0.22f) * L, tail = 0.12f * L;
+        for (int i = 0; i < n; ++i)
+        {
+            const float s0 = cum[i], s1 = cum[i + 1];
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                const float off = pass ? L : 0.0f, lo = (std::max)(s0, head - tail - off), hi = (std::min)(s1, head - off); if (hi <= lo) continue;
+                const Vector2& a = body[i]; const Vector2& b = body[(i + 1) % n]; const float seg = (std::max)(0.001f, s1 - s0), f0 = (lo - s0) / seg, f1 = (hi - s0) / seg, u = (hi - (head - off - tail)) / tail;
+                r.DrawLine(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0, a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1, MyColor(255, 255, 255, static_cast<uint8_t>(40.0f + 215.0f * (std::max)(0.0f, (std::min)(1.0f, u)))), 3.5f);
+            }
+        }
+        if (tab)
+        {
+            const float tx = xx + rc * 1.3f, tw = ww * 0.20f; const Vector2 tb[4] = { Vector2(tx, yy - 7.0f), Vector2(tx + tw, yy - 7.0f), Vector2(tx + tw + 12.0f, yy + 3.0f), Vector2(tx - 12.0f, yy + 3.0f) }; r.DrawFilledPolygon(tb, 4, VwA(acc, 235));
+            for (int i = 0; i < 5; ++i) { const float on = (std::max)(0.0f, (std::min)(1.0f, 1.0f - std::fabs(std::fmod(t * 4.0f, 7.0f) - static_cast<float>(i)) * 0.6f)); r.DrawCircle(Vector2(tx + tw * 0.62f + static_cast<float>(i) * 9.0f, yy - 2.0f), 2.2f, MyColor(255, 255, 255, static_cast<uint8_t>(60.0f + 195.0f * on)), true); }
+        }
+    }
+}
+
+void GUIManager::DrawVectorControl(Renderer& r, float x, float y, float w, float h, const MyColor& acc, bool hover, bool selected, float t)
+{
+    // body: a dark glass slab, lighter when hovered, accent-tinted when selected; a raised bevel (light top / left, dark bottom / right)
+    const MyColor body = selected ? MyColor(static_cast<uint8_t>(20 + acc.r * 0.10f), static_cast<uint8_t>(44 + acc.g * 0.10f), static_cast<uint8_t>(62 + acc.b * 0.10f), 245) : (hover ? MyColor(20, 40, 60, 235) : MyColor(10, 20, 34, 215));
+    VwRect(r, x, y, w, h, body); VwRect(r, x, y, w, h * 0.45f, MyColor(255, 255, 255, static_cast<uint8_t>(selected ? 16 : 8)));                    // a faint highlight over the top half
+    const MyColor lit = selected ? MyColor(140, 235, 255, 255) : MyColor(90, 130, 165, 255), shade = MyColor(4, 10, 18, 255);
+    VwRect(r, x, y, w, 1.5f, lit); VwRect(r, x, y, 1.5f, h, lit); VwRect(r, x, y + h - 1.5f, w, 1.5f, shade); VwRect(r, x + w - 1.5f, y, 1.5f, h, shade);
+    if (hover && !selected) VwRect(r, x, y + h - 2.0f, w, 2.0f, VwA(acc, 140));
+    if (selected)
+    {
+        VwRect(r, x, y, 4.0f + 3.0f * VwWave(t * 5.0f), h, MyColor(120, 255, 200, 255));                                                          // the pulsing selection bar
+        const float sx = x + VwFract(t * 0.7f) * (w - 40.0f); VwRect(r, sx, y + 1.5f, 40.0f, h - 3.0f, MyColor(255, 255, 255, 20));                  // a shimmer travelling across the row
+        VwRect(r, x + 4.0f, y + h - 3.0f, (w - 8.0f) * (0.35f + 0.65f * VwWave(t * 2.0f)), 1.5f, VwA(acc, 200));                                    // a breathing underline
+    }
+}
+
+void GUIManager::VectorScrollThumb(float y, float h, float w, float visibleFrac, float pos01, float& thumbY, float& thumbH)
+{
+    // the thumb never gets shorter than two bar widths, so it stays easy to grab on very long pages
+    thumbH = (std::min)(h, (std::max)(w * 2.0f, h * GUIAnim::Clamp01(visibleFrac)));
+    thumbY = y + (h - thumbH) * GUIAnim::Clamp01(pos01);
+}
+
+void GUIManager::DrawVectorScrollbar(Renderer& r, float x, float y, float w, float h, float visibleFrac, float pos01, const MyColor& acc, bool hover, bool dragging, float t)
+{
+    VwRect(r, x, y, w, h, MyColor(4, 10, 22, 230));                                                                  // the track
+    VwRect(r, x, y, 1.0f, h, VwA(acc, 90)); VwRect(r, x + w - 1.0f, y, 1.0f, h, VwA(acc, 90));
+    for (int i = 0; i < 6; ++i) { const float u = VwFract(t * 0.25f + static_cast<float>(i) / 6.0f); VwRect(r, x + w * 0.3f, y + u * (h - 2.0f), w * 0.4f, 2.0f, VwA(acc, 60)); }   // ticks drifting down the track
+    float ty = y, th = h; VectorScrollThumb(y, h, w, visibleFrac, pos01, ty, th);
+    const int glow = dragging ? 90 : (hover ? 60 : static_cast<int>(20.0f + 25.0f * GUIAnim::Pulse(t, 2.5f)));
+    VwRect(r, x - 3.0f, ty - 3.0f, w + 6.0f, th + 6.0f, VwA(acc, glow));
+    VwRect(r, x + 1.0f, ty, w - 2.0f, th, dragging ? MyColor(255, 214, 90, 255) : VwA(acc, hover ? 255 : 215));
+    VwRect(r, x + 2.0f, ty + 1.0f, (w - 4.0f) * 0.4f, th - 2.0f, MyColor(255, 255, 255, 70));                       // the lit side
+    for (int i = -1; i <= 1; ++i) VwRect(r, x + 3.0f, ty + th * 0.5f + static_cast<float>(i) * 4.0f, w - 6.0f, 1.5f, MyColor(0, 0, 10, 160));   // grip lines
+}
+
+void GUIManager::DrawVectorSearchBar(Renderer& r, float x, float y, float w, float h, const std::wstring& text, const std::wstring& placeholder, float fontSize, const MyColor& acc, float t)
+{
+    VwRect(r, x, y, w, h, MyColor(3, 8, 20, 240));
+    VwRect(r, x, y, w, 1.5f, VwA(acc, 200)); VwRect(r, x, y + h - 1.5f, w, 1.5f, VwA(acc, 200)); VwRect(r, x, y, 1.5f, h, VwA(acc, 200)); VwRect(r, x + w - 1.5f, y, 1.5f, h, VwA(acc, 200));
+    const float sweep = VwFract(t * 0.35f); VwRect(r, x + sweep * (w - w * 0.18f), y + h - 3.0f, w * 0.18f, 3.0f, MyColor(255, 255, 255, 120));
+    // the magnifier rocks gently while it waits for text
+    const float mx = x + h * 0.62f + std::sin(t * 2.0f) * h * 0.05f, my = y + h * 0.44f, mr = h * 0.20f;
+    r.DrawCircle(Vector2(mx, my), mr, acc, false); r.DrawCircle(Vector2(mx, my), mr * 0.55f, VwA(acc, static_cast<int>(40.0f + 60.0f * GUIAnim::Pulse(t, 3.0f))), true);
+    r.DrawLine(mx + mr * 0.7f, my + mr * 0.7f, mx + mr * 1.8f, my + mr * 1.8f, acc, 2.5f);
+    const float tx = x + h * 1.35f, ty = y + (h - fontSize * 1.3f) * 0.5f;
+    if (text.empty()) r.DrawMyText(placeholder, Vector2(tx + 8.0f, ty), MyColor(130, 150, 185, 220), fontSize);
+    else r.DrawMyText(text, Vector2(tx, ty), MyColor(255, 255, 255, 255), fontSize);
+    // THE CARET sits exactly after the typed text: the width is measured with the renderer's own font, not estimated.  It is measured again only when the text or size changes.
+    static std::wstring s_measured; static float s_measuredSize = -1.0f, s_measuredWidth = 0.0f;
+    if (s_measured != text || s_measuredSize != fontSize)
+    {
+        s_measured = text; s_measuredSize = fontSize; s_measuredWidth = 0.0f;
+        if (!text.empty())
+        {
+            // The back ends answer in two ways: Direct3D returns the x that would CENTRE the text in the box, the others return the width itself.  A very wide box tells them apart.
+            // static: the lambda below can then read it without a capture (MSVC rejects an uncaptured local constant here, error C3493)
+            static constexpr float kBox = 4096.0f;
+            auto widthOf = [&r, fontSize](const std::wstring& s) { const float v = r.CalculateTextWidth(s, fontSize, kBox); return (v > kBox * 0.25f) ? kBox - 2.0f * v : v; };
+            // a closing mark is appended and then taken off again, because trailing spaces are otherwise not counted
+            s_measuredWidth = (std::max)(0.0f, widthOf(text + L"|") - widthOf(L"|"));
+        }
+    }
+    if (VwFract(t * 1.4f) < 0.6f) VwRect(r, tx + s_measuredWidth + 1.0f, y + h * 0.2f, 2.0f, h * 0.6f, MyColor(255, 230, 120, 255));
 }

@@ -95,6 +95,7 @@
 #include "Color.h"
 #include "Debug.h"
 #include "Configuration.h"
+#include "RenderAngle.h"                                                        // Video tab "Render Angle" (canvas + rotate pass)
 #include <chrono>
 #include <memory>
 
@@ -337,6 +338,20 @@ public:
     // Persisted in GameConfig.cfg as "showDebugInfo".
     bool bDebugOSDActive = false;
     std::chrono::steady_clock::time_point debugOSDStartTime;
+
+    // Where the last completed frame spent its time on the render thread, in milliseconds (all builds; read by the
+    // vector profiler).  Only the Vulkan render loop fills it in; elsewhere every value stays 0.
+    struct RenderStageTimes {
+        float pace = 0.0f;      // frame pacer sleep (spare time: large means the frame is cheap)
+        float fence = 0.0f;     // waiting for the GPU to finish the previous use of this frame slot
+        float acquire = 0.0f;   // waiting for a swap chain image
+        float overlay = 0.0f;   // 2D layer: begin, scene drawing (includes the game's overlay callback), end
+        float upload = 0.0f;    // copying the 2D layer to the GPU (DirectX 12: video capture while recording)
+        float record = 0.0f;    // command recording (3D, composites, queued 2D)
+        float submit = 0.0f;    // queue submit
+        float present = 0.0f;   // present (plus screen capture while recording)
+    };
+    const RenderStageTimes& LastStageTimes() const { return m_stageTimes; }
 
     #if defined(_DEBUG)
     // F12 timing capture for renderer performance investigations.  The render
@@ -602,6 +617,26 @@ public:
     virtual void PushClipRect(float x, float y, float w, float h) {}
     virtual void PopClipRect() {}
 
+    // Android screen rotation.  SetOverlayViewport confines the following 2D drawing to the band of the window that starts at row `top`
+    // and is `height` pixels tall, with (0,0) at its top-left (height 0 = the whole window); false = this back-end cannot.
+    // QueryWindowExtent reports the surface's current size so the main loop can follow a rotation.
+    virtual bool SetOverlayViewport(int top, int height) { (void)top; (void)height; return false; }
+    virtual bool QueryWindowExtent(int& width, int& height) { (void)width; (void)height; return false; }
+    // Fast 2D path for heavy vector scenes.  Between BeginGpu2D() (true = active) and EndGpu2D(), filled polygons,
+    // rectangles and circles may be drawn directly by the GPU.  Text, curves and blits drawn by the usual calls still
+    // appear ON TOP of everything queued this way, so only bracket drawing that is made of those three shapes.
+    // (DirectX 11 and 12 also queue lines, curves and ellipses, and flush before text and blits, so order is kept there.)
+    // Back-ends whose 2D is already native (or has no such path) keep this default and return false.
+    virtual bool BeginGpu2D() { return false; }
+    virtual void EndGpu2D() {}
+    // Back-ends that QUEUE 2D drawing internally (OpenGL batches every 2D primitive into a few draw calls) draw the queue
+    // now and restore their normal pipeline state.  Code that is about to issue raw graphics-API calls of its own in the
+    // middle of a frame (FXManager's full-screen fade quad) calls this first, so painter's order and GL state stay correct.
+    // Default: nothing is queued, nothing to do.
+    virtual void Flush2D() {}
+    // The last frame's 2D load (vertices and draw calls), for the debug display; false = not counted by this back-end.
+    virtual bool Get2DStats(uint32_t& vertices, uint32_t& draws) const { (void)vertices; (void)draws; return false; }
+
     // Primitive Drawing Functions
     virtual void DrawRectangle(const Vector2& position, const Vector2& size, const MyColor& color, bool is2D) = 0;
     virtual void DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled = true) = 0;
@@ -705,6 +740,7 @@ private:
 
 // Your protected base declarations go here!
 protected:
+    RenderStageTimes m_stageTimes;                                  // written by the render loop at the end of each frame
     LPCWSTR sName = L"default_";                                                        // Base default Renderer Name
     Renderer() = default;                                                               // Protected constructor to prevent instantiation
 };
@@ -720,6 +756,8 @@ protected:
 // ---------------------------------------------------------------------------------------------
 using Overlay2DCallback = void (*)(Renderer& r, int clientWidth, int clientHeight);
 inline Overlay2DCallback g_Overlay2DCallback = nullptr;
+// Optional second pass drawn AFTER the GUI windows, for controls that must stay above them (the Android HUD menu over the console).
+inline Overlay2DCallback g_Overlay2DTopCallback = nullptr;
 
 // Do this as this is a singleton abstract virtual base class.
 extern std::shared_ptr<Renderer> renderer;

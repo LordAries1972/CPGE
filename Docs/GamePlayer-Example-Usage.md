@@ -1158,3 +1158,16 @@ All examples include comprehensive error handling and debug output to help with 
 - Game loop timing is clamped to prevent performance issues
 
 This example provides a complete foundation for integrating the GamePlayer system into your game engine with proper error handling, debugging, and performance optimization.
+
+## Live game progress (the arcade games)
+
+The arcade games keep the player record current through one call, made by the shared game HUD:
+
+```cpp
+gamePlayer.UpdatePlayerProgress(playerID, score, bestScore, lives, level, PlayerState::ACTIVE);   // once per frame
+gamePlayer.SuspendPlayer(playerID);                                                                // attract mode / replay
+const PlayerInfo* me = gamePlayer.GetPlayerInfo(playerID);
+```
+
+`playerName` is updated when a high-score name is entered. Games that draw no score HUD (Chess, 3D Chess, Xiangqi, Go) do not report yet.
+For multi-player, give each local or network player its own ID (0 - 7) and report each separately; each game still holds a single set of score / lives today.

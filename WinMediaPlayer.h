@@ -50,7 +50,9 @@ public:
 
     // Asks the playlist thread to play `file` (matched by file name against the current track and the playlist) starting at `positionMs`, then continue the playlist from there.  The
     // work happens on the player's own thread (MFPlay's thread affinity); this only records the request.  False when the playlist thread is not running or the file is not in the list.
-    bool requestTrack(const std::wstring& file, double positionMs);
+    // fadeOutMs > 0 (used by the global radio panel): the CURRENT song is first faded to silence over that time, then the new one is loaded, started silent and faded in over fadeInMs.
+    // The fade-out runs on the player's own thread while it keeps pumping messages, so nothing blocks the game.  0 = the original instant switch.
+    bool requestTrack(const std::wstring& file, double positionMs, int fadeOutMs = 0, int fadeInMs = 0);
 
     // config.myConfig.musicVolume as 0.0-1.0 (master volume is applied by the output device).
     static float ConfigMusicVolume();
@@ -107,6 +109,8 @@ private:
     std::wstring requestedTrack;                // requestTrack(): the playlist entry to play next (guarded by mtx)
     std::atomic<bool> trackRequested{ false };  // requestTrack(): the playlist thread should switch to requestedTrack
     std::atomic<double> requestedSeekMs{ -1.0 };// requestTrack(): where to start inside it (< 0: from the beginning)
+    std::atomic<int> requestedFadeOutMs{ 0 };   // requestTrack(): fade the old song out over this long before switching (0 = switch at once)
+    std::atomic<int> requestedFadeInMs{ 0 };    // requestTrack(): fade the new song in over this long (0 = the default 2 s)
     std::atomic<double> seekAfterLoad{ -1.0 };  // applied once the new media item is ready (see OnMediaPlayerEvent)
     std::atomic<bool> advanceRequested{ false };// a track ended: the playlist thread starts the next one (never from inside the MFPlay callback)
     std::atomic<float> volume{ 1.0f };

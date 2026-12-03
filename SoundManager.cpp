@@ -160,6 +160,9 @@ namespace {
         if (frames == 0) return false;
         ma_audio_buffer* buffer = new ma_audio_buffer();
         ma_audio_buffer_config cfg = ma_audio_buffer_config_init(format, fmt.nChannels, frames, pcm.data(), nullptr);
+        // The init helper leaves the rate at 0, which miniaudio reads as "already at the device rate": a 24 kHz voice line then plays at twice
+        // its speed on a 48 kHz device (and 44.1 kHz effects about 9% fast).  Declaring the WAV's own rate makes the engine resample it.
+        cfg.sampleRate = fmt.nSamplesPerSec;
         if (ma_audio_buffer_init(&cfg, buffer) != MA_SUCCESS) { delete buffer; return false; }
         ma_sound* sound = new ma_sound();
         if (ma_sound_init_from_data_source(engine, buffer, 0, nullptr, sound) != MA_SUCCESS) {
@@ -851,7 +854,7 @@ bool SoundManager::RegisterBankSound(int slot, const std::wstring& file, int voi
 
     DSBUFFERDESC d = {};
     d.dwSize = sizeof(d);
-    d.dwFlags = DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2;     // GLOBALFOCUS: keeps playing when the window loses focus
+    d.dwFlags = DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLFREQUENCY | DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2;     // GLOBALFOCUS: keeps playing when the window loses focus; CTRLFREQUENCY: the pitch can follow engine revs (SetBankLoopRate)
     d.dwBufferBytes = static_cast<DWORD>(sfx.audioData.size());
     d.lpwfxFormat = &sfx.waveFormat;
     LPDIRECTSOUNDBUFFER master = nullptr;
@@ -860,7 +863,7 @@ bool SoundManager::RegisterBankSound(int slot, const std::wstring& file, int voi
     if (SUCCEEDED(master->Lock(0, d.dwBufferBytes, &p, &n, nullptr, nullptr, 0))) { memcpy(p, sfx.audioData.data(), n); master->Unlock(p, n, nullptr, 0); }
 
     BankSound bs;
-    bs.minGapMs = minGapMs; bs.maxPlayMs = maxPlayMs; bs.gain = gain;
+    bs.minGapMs = minGapMs; bs.maxPlayMs = maxPlayMs; bs.gain = gain; bs.baseFreq = sfx.waveFormat.nSamplesPerSec;
     bs.voices.push_back({ master, 0, 0.0f });
     for (int i = 1; i < voices; ++i) {                          // extra voices SHARE the master's sample data
         LPDIRECTSOUNDBUFFER dup = nullptr;
@@ -889,6 +892,7 @@ bool SoundManager::RegisterBankSound(int slot, const std::wstring& file, int voi
     BankSound bs;
     bs.minGapMs = minGapMs; bs.maxPlayMs = maxPlayMs; bs.gain = gain;
     bs.pcm = std::move(sfx);   // the slot's PCM; every voice's buffer references it (no copy per voice)
+    bs.baseFreq = bs.pcm.waveFormat.nSamplesPerSec;             // non-zero marks the slot as pitchable (PlayBankSound / SetBankLoopRate)
     for (int i = 0; i < voices; ++i) {                          // extra voices each get their own ma_sound + ma_audio_buffer (their own read cursor) over the SAME PCM
         ma_audio_buffer* buffer = nullptr;
         ma_sound* sound = nullptr;
@@ -917,7 +921,7 @@ bool SoundManager::IsBankSoundLoaded(int slot) {
     return slot >= 0 && static_cast<size_t>(slot) < m_bank.size() && m_bank[slot].ok;
 }
 
-void SoundManager::PlayBankSound(int slot, float volume) {
+void SoundManager::PlayBankSound(int slot, float volume, float rate) {
 #if defined(PLATFORM_WINDOWS)
     std::lock_guard<std::mutex> lock(m_bankMutex);
     if (slot < 0 || static_cast<size_t>(slot) >= m_bank.size() || !m_bank[slot].ok) return;
@@ -936,6 +940,15 @@ void SoundManager::PlayBankSound(int slot, float volume) {
     pick->level = volume * b.gain;
     pick->loop = false;                                         // a one-shot effect: not ambient
     pick->buf->Stop();
+    if (b.baseFreq != 0) {                                      // per-play PITCH: every one-shot sets its voice's rate (a stolen voice may still hold an earlier, different one)
+        const float ratio = rate < 0.25f ? 0.25f : (rate > 4.0f ? 4.0f : rate);
+        const float cur = pick->appliedRate > 0.0f ? pick->appliedRate : 1.0f;     // a never-touched voice plays at its own rate
+        if (std::fabs(ratio - cur) >= 0.004f) {                 // unchanged rates cost no driver call
+            float f = static_cast<float>(b.baseFreq) * ratio;
+            f = f < static_cast<float>(DSBFREQUENCY_MIN) ? static_cast<float>(DSBFREQUENCY_MIN) : (f > static_cast<float>(DSBFREQUENCY_MAX) ? static_cast<float>(DSBFREQUENCY_MAX) : f);
+            if (SUCCEEDED(pick->buf->SetFrequency(static_cast<DWORD>(f)))) pick->appliedRate = ratio;
+        }
+    }
     pick->buf->SetCurrentPosition(0);
     ApplyBankVoiceVolume(*pick);
     pick->buf->Play(0, 0, 0);
@@ -960,6 +973,7 @@ void SoundManager::PlayBankSound(int slot, float volume) {
     ma_sound_stop(sound);
     ma_sound_seek_to_pcm_frame(sound, 0);
     ma_sound_set_looping(sound, MA_FALSE);                      // a stolen loop voice must not keep looping
+    ma_sound_set_pitch(sound, rate < 0.25f ? 0.25f : (rate > 4.0f ? 4.0f : rate));   // per-play pitch (a stolen voice may still hold an earlier one)
     ApplyBankVoiceVolume(*pick);
     ma_sound_start(sound);
     pick->started = now; b.lastPlayed = now;
@@ -1004,6 +1018,27 @@ void SoundManager::SetBankLoopGain(int slot, float volume) {
     BankVoice& v = m_bank[slot].voices[0];
     v.level = volume * m_bank[slot].gain;
     ApplyBankVoiceVolume(v);
+}
+
+void SoundManager::SetBankLoopRate(int slot, float ratio) {
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+    std::lock_guard<std::mutex> lock(m_bankMutex);
+    if (slot < 0 || static_cast<size_t>(slot) >= m_bank.size() || !m_bank[slot].ok || m_bank[slot].baseFreq == 0) return;
+    BankVoice& v = m_bank[slot].voices[0];
+    if (!v.buf) return;
+    ratio = ratio < 0.25f ? 0.25f : (ratio > 4.0f ? 4.0f : ratio);
+    if (v.appliedRate > 0.0f && std::fabs(ratio - v.appliedRate) < 0.004f) return;               // unchanged: no driver call
+    #if defined(PLATFORM_WINDOWS)
+        float f = static_cast<float>(m_bank[slot].baseFreq) * ratio;
+        f = f < static_cast<float>(DSBFREQUENCY_MIN) ? static_cast<float>(DSBFREQUENCY_MIN) : (f > static_cast<float>(DSBFREQUENCY_MAX) ? static_cast<float>(DSBFREQUENCY_MAX) : f);
+        if (SUCCEEDED(v.buf->SetFrequency(static_cast<DWORD>(f)))) v.appliedRate = ratio;
+    #else
+        ma_sound_set_pitch(static_cast<ma_sound*>(v.buf), ratio);   // miniaudio takes the ratio directly
+        v.appliedRate = ratio;
+    #endif
+#else
+    (void)slot; (void)ratio;
+#endif
 }
 
 void SoundManager::StopBankSound(int slot) {

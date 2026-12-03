@@ -74,6 +74,13 @@ public:
     // Erase all buffered lines.
     void Clear();
 
+    // TOUCH (Android; called from the input thread).  PinchZoom multiplies the text size of the log by `ratio` (finger spread now / before),
+    // kept between 1x and 4x for the rest of the run; the log re-wraps to suit.  DragScroll turns a finger's vertical movement (pixels, down =
+    // positive = older lines) into scrolled lines.  ContainsTextPoint: whether a point lies on the log text (not the title bar, scroll bar or command bar).
+    void PinchZoom(float ratio);
+    void DragScroll(float dyPixels);
+    bool ContainsTextPoint(float x, float y) const;
+
     // Register a callback invoked when the user submits a command (Enter key).
     // Receives the raw command text (without the "> " prefix).
     void SetCommandCallback(std::function<void(const std::wstring&)> cb);
@@ -119,6 +126,9 @@ private:
     std::mutex                  m_mutex;
     int                         m_scrollOffset = 0;
     std::atomic<int>            m_visibleLines { CONSOLE_VISIBLE_LINES };
+    std::atomic<float>          m_textZoom   { 1.0f };      // pinch zoom of the log text (input thread writes, render thread reads)
+    std::atomic<float>          m_lineHeight { 12.0f };     // the log's line pitch as last drawn, in pixels (for drag scrolling)
+    float                       m_dragRemainder = 0.0f;     // part of a line not yet scrolled (input thread only)
 
     // Scrollbar track rect cached each RenderContent() call for click hit-testing.
     float m_sbX   = 0.0f;
@@ -139,4 +149,11 @@ private:
     // Dispatches built-in commands (e.g. "clear") then the external callback.
     // Prints an unknown-command message when no handler recognises the input.
     void ProcessCommand(const std::wstring& cmd);
+
+    // Set by the "/about" command (input thread), consumed by RenderContent on the render thread,
+    // where the camera and light state it reports can be read safely.
+    std::atomic<bool> m_aboutPending { false };
+
+    // Prints the debug-information block (SystemInfo.h) into the console buffer.
+    void PrintAbout(Renderer& r);
 };

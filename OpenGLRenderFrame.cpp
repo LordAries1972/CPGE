@@ -18,6 +18,7 @@
    DO NOT INCLUDE THIS FILE!!! THE PROJECT ITSELF SCOPES THIS FILE!
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
+#include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
 
@@ -263,8 +264,19 @@ static void UploadModelUniformsDynamic(GLuint prog,
 // ---------------------------------------------------------------------------------------------------------------
 static int GLFreeVideoMemoryMB();                                               // Defined below GLStageCheck
 
+// PERFORMANCE: glGetError makes a threaded driver (NVIDIA "threaded optimisation", Mesa glthread) wait for its worker thread, and the checks below run
+// several times PER MODEL.  They now run on one frame in 64 only (a mask, not a modulo).  GL error flags are sticky until read, so an error raised on any
+// frame is still caught - just reported against the stage checked first on the next checking frame.
+static bool s_glStageCheckFrame = true;
+static void GLStageCheckBeginFrame()
+{
+    static uint32_t frame = 0;
+    s_glStageCheckFrame = ((frame++ & 63u) == 0u);
+}
+
 static void GLStageCheck(const wchar_t* stage)
 {
+    if (!s_glStageCheckFrame) return;
     static std::set<std::pair<std::wstring, unsigned>> reported;
     for (int guard = 0; guard < 8; ++guard)
     {
@@ -467,6 +479,10 @@ inline void OpenGLRenderer::RenderGamePlay(float deltaTime)
     if (!bIsInitialized.load()) return;
     if (!threadManager.threadVars.bLoaderTaskFinished.load()) return;
 
+    // Batched 2D: the background blits / starfield queued before the 3D pass must reach the back buffer first, and the 2D state is left so the
+    // 3D code below starts from the defaults it expects.
+    Flush2D();
+
     // Restore 3D pipeline states
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -518,6 +534,7 @@ inline void OpenGLRenderer::RenderGamePlay(float deltaTime)
         }
     }
 
+    GLStageCheckBeginFrame();                                                   // decides whether this frame runs the GL error checks
     GLStageCheck(L"start of RenderGamePlay");
 
     // Planar reflection planning: registers reflector planes + decides active BEFORE the ShadowBuffer UBO is uploaded.
@@ -920,7 +937,7 @@ inline void OpenGLRenderer::RenderGamePlay(float deltaTime)
     // The shadow, planar and capture passes all rebind framebuffers and change viewport / mask /
     // cull state.  Each one restores what it touched, but re-assert the main-pass state here so a
     // leak from any of them can never blank the 3D scene.
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, MainFramebufferGL());                    // Render Angle canvas, or the window (0)
     glViewport(0, 0, m_renderTargetWidth, m_renderTargetHeight);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
@@ -1027,6 +1044,7 @@ void OpenGLRenderer::RenderFrame()
             static FramePacer framePacer;
             framePacer.Wait(config.myConfig.vectorTargetFps);
 
+            Reset2DFrameState();    // batched 2D: drop anything an aborted frame left queued, forget the bound 2D state (before the text cache may delete textures)
             EvictStaleTextCache();  // advance frame counter; evict unused text textures
 
             // ---- Delta time ----
@@ -1037,13 +1055,13 @@ void OpenGLRenderer::RenderFrame()
             static float history[8] = {};
             static int   histIdx    = 0;
             history[histIdx] = std::clamp(rawDelta, 1.0f / 120.0f, 1.0f / 10.0f);
-            histIdx = (histIdx + 1) % 8;
-            float weightedSum = 0.0f, totalWeight = 0.0f;
-            for (int i = 0; i < 8; ++i) {
-                float w = static_cast<float>(i + 1) / 8.0f;
-                weightedSum += history[(histIdx - 1 - i + 8) % 8] * w;
-                totalWeight += w;
-            }
+            histIdx = (histIdx + 1) & 7;                                        // % 8 as a mask (histIdx is never negative)
+            // Weights (i + 1) / 8 for the 8 newest frames are constants, and so is their sum (36 / 8 = 4.5): no divide in the loop.
+            static constexpr float kHistWeight[8] = { 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f };
+            float weightedSum = 0.0f;
+            const float totalWeight = 4.5f;
+            for (int i = 0; i < 8; ++i)
+                weightedSum += history[(histIdx - 1 - i + 8) & 7] * kHistWeight[i];     // index is 0..14 before the mask, never negative
             float deltaTime = std::clamp(weightedSum / totalWeight, 0.001f, 0.1f);
             lastFrameTime   = now;
 
@@ -1051,8 +1069,12 @@ void OpenGLRenderer::RenderFrame()
             // smoothed delta to the lock-free gate state once per frame.  The
             // gate maintains the start/stop sustain timers from it; the
             // CaptureFrame site below consumes a latched stop request.
+            // Only the MANUAL recorder (screenRecorder: HOME / Game Menu) is
+            // gated in this project: gameplayRecorder is the automatic
+            // high-score archive (ArcadeReplay.inl), which must cover the whole
+            // run however heavy the game is, so it never trips the stop rule.
             RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
-                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+                                  screenRecorder.IsRecording());
 
             #if defined(_DEBUG)
                 const bool bCollectTiming = (scene.stSceneType == SceneType::SCENE_GAMETITLE) && IsTimingCaptureActive();
@@ -1090,6 +1112,8 @@ void OpenGLRenderer::RenderFrame()
             // framebuffer is at a non-native configured resolution) and caused glViewport to
             // disagree with the 2D blitting code that always uses iOrigWidth x iOrigHeight.
             // Using these members directly keeps both coordinate spaces in sync for all modes.
+            SyncRenderAngleGL();                                        // Render Angle: iOrig = canvas, canvas FBO bound (no-op at 0 deg)
+            RenderAngle::SetShown(m_angle);                             // the angle on screen now: the pointer mapping follows it
             int renderW = iOrigWidth;
             int renderH = iOrigHeight;
             glViewport(0, 0, renderW, renderH);
@@ -1194,8 +1218,9 @@ void OpenGLRenderer::RenderFrame()
                     if (threadManager.threadVars.bLoaderTaskFinished.load() &&
                         m_2dTextures[int(BlitObj2DIndexType::IMG_TSOO)].isLoaded)
                     {
-                        int startX = (iOrigWidth  - 536) / 2; // Centered horizontally
-                        int startY = (iOrigHeight - 466) / 2; // Centered vertically
+                        // >> 1 halves exactly for the usual case; on a window smaller than the image (negative) it rounds down instead of toward 0: at most 1 px.
+                        int startX = (iOrigWidth  - 536) >> 1; // Centered horizontally
+                        int startY = (iOrigHeight - 466) >> 1; // Centered vertically
                         if (fxManager.IsImageFadeStrobeActive(BlitObj2DIndexType::IMG_TSOO))
                             fxManager.RenderImageFadeStrobe(BlitObj2DIndexType::IMG_TSOO, startX, startY, 536, 466);
                         else
@@ -1222,34 +1247,19 @@ void OpenGLRenderer::RenderFrame()
             if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
             // ---- FPS / debug info display ----
+            // Shared frame counter (SystemInfo.h): ticked every frame so the console /about stays current.
+            fps = SysDebugFrame(iOrigWidth, iOrigHeight);
+
+            // F2 debug overlay: version, platform, render system and live values (shared text builder).
             if (USE_FPS_DISPLAY && config.myConfig.showDebugInfo)
             {
-                static auto lastFPSTime  = std::chrono::steady_clock::now();
-                static int  frameCounter = 0;
-                auto        curTime      = std::chrono::steady_clock::now();
-                float       elapsed      = std::chrono::duration<float>(curTime - lastFPSTime).count();
-                ++frameCounter;
-                if (elapsed >= 1.0f) {
-                    fps          = static_cast<float>(frameCounter) / elapsed;
-                    frameCounter = 0;
-                    lastFPSTime  = curTime;
-                }
-
                 #if defined(_WIN32) || defined(_WIN64)
-                    glm::vec3 coords = myCamera.GetPosition();
+                    const glm::vec3 coords = myCamera.GetPosition();
                     const float dbgFontSize = std::clamp(static_cast<float>(renderH) / 108.0f, 8.0f, 12.0f);
-                    std::wstring dbgText =
-                        L"FPS: " + std::to_wstring(fps) +
-                        L"\nMOUSE: x" + std::to_wstring(myMouseCoords.x) +
-                        L", y" + std::to_wstring(myMouseCoords.y) +
-                        L"\nClient Width: " + std::to_wstring(iOrigWidth) + L", Client Height:" + std::to_wstring(iOrigHeight) +
-                        L"\nCamera X: " + std::to_wstring(coords.x) +
-                        L", Y: "  + std::to_wstring(coords.y) +
-                        L", Z: "  + std::to_wstring(coords.z) +
-                        L", Yaw: " + std::to_wstring(myCamera.m_yaw) +
-                        L", Pitch: " + std::to_wstring(myCamera.m_pitch) + L"\n" +
-                        L"Global Light Count: " + std::to_wstring(lightsManager.GetLightCount()) + L"\n";
-                    DrawMyText(dbgText, Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), dbgFontSize);
+                    DrawMyText(SysDebugInfoTextW(myMouseCoords.x, myMouseCoords.y,
+                        coords.x, coords.y, coords.z,
+                        myCamera.m_yaw, myCamera.m_pitch, lightsManager.GetLightCount()),
+                        Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), dbgFontSize);
                 #endif
             }
 
@@ -1313,26 +1323,7 @@ void OpenGLRenderer::RenderFrame()
                         const float riFontSize = std::clamp(
                             static_cast<float>(iOrigHeight) / 86.0f, 8.0f, 12.0f);
 
-                        // e.g. "Debug CPGE v0.0.1723 15-06-2026"
-                        static const std::wstring buildDate = []() -> std::wstring {
-                            const char* d = __DATE__; // "Mmm DD YYYY", e.g. "Jun 15 2026"
-                            const char* m = "JanFebMarAprMayJunJulAugSepOctNovDec";
-                            int mon = 1;
-                            for (int i = 0; i < 12; i++) {
-                                if (d[0]==m[i*3] && d[1]==m[i*3+1] && d[2]==m[i*3+2]) { mon=i+1; break; }
-                            }
-                            int day  = (d[4]==' ') ? (d[5]-'0') : ((d[4]-'0')*10+(d[5]-'0'));
-                            int year = (d[7]-'0')*1000+(d[8]-'0')*100+(d[9]-'0')*10+(d[10]-'0');
-                            wchar_t buf[12];
-                            swprintf_s(buf, 12, L"%02d-%02d-%04d", day, mon, year);
-                            return std::wstring(buf);
-                        }();
-                        const std::wstring riText =
-                            std::wstring(BUILD_TYPE_W L" " RENDERER_NAME_W L" " GAME_NAME_W L" v") +
-                            std::to_wstring(CURRENT_BUILD_VERSION)    + L"." +
-                            std::to_wstring(CURRENT_BUILD_SUBVERSION) + L"." +
-                            std::to_wstring(CURRENT_BUILD)            + L" " +
-                            buildDate;
+                        const std::wstring& riText = SysVersionTagW();
 
                         int tw = 0, th = 0;
                         GLuint riTex = RenderTextToTexture(riText, L"Arial", riFontSize,
@@ -1342,7 +1333,8 @@ void OpenGLRenderer::RenderFrame()
                             Render2DQuad(riTex,
                                 iOrigWidth  - tw - 4,
                                 iOrigHeight - th - 2,
-                                tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false);
+                                tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false, tw, th);
+                            FlushBatch2D();                     // the queued quad still reads riTex: draw it before the texture goes
                             glDeleteTextures(1, &riTex);
                         }
                     }
@@ -1396,24 +1388,24 @@ void OpenGLRenderer::RenderFrame()
             // declared for __USE_OPENGL__ on Windows and Linux); it is a
             // no-op while neither recorder is running.
             //
-            // 60 fps recording gate (METAL_DESIGN.md §8): if the render
-            // thread's sustained frame time tripped the stop rule, finalise
-            // the file now instead of capturing another frame — recording
-            // yields, the game never drops a frame for the encoder.  One
-            // StopRecording() per recorder, one-shot log; the menu label
-            // flips back via the main loop's ConsumeStateChanged() poll.
-            if (RecordingGate::ConsumeStopRequest())
+            // 60 fps recording gate (METAL_DESIGN.md §8): if the render thread's sustained
+            // frame time tripped the stop rule, finalise the MANUAL recording now (a valid
+            // file, one-shot log; the menu label flips back via the main loop's
+            // ConsumeStateChanged() poll).  The high-score archive (gameplayRecorder) is
+            // deliberately left running - see RecordingGate::Update above.
+            Flush2D();              // batched 2D: everything queued this frame reaches the back buffer before it is captured / presented
+            if (RecordingGate::ConsumeStopRequest() && screenRecorder.IsRecording())
             {
-                if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
-                if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                screenRecorder.StopRecording();
                 debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
             }
-            else
-            {
-                if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
-                    screenRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
-                if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(static_cast<UINT>(renderW), static_cast<UINT>(renderH));
-            }
+            // Render Angle: rotate the canvas into the window, then record the WINDOW (what the player sees).
+            PresentRenderAngleGL();
+            const int capW = (m_angle != 0) ? m_anglePhysW : renderW;
+            const int capH = (m_angle != 0) ? m_anglePhysH : renderH;
+            if (screenRecorder.IsRecording() || gameplayRecorder.IsRecording())
+                screenRecorder.CaptureFrame(static_cast<UINT>(capW), static_cast<UINT>(capH));
+            if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(static_cast<UINT>(capW), static_cast<UINT>(capH));
 
             PresentPlatformFrame();
 
@@ -1444,5 +1436,175 @@ void OpenGLRenderer::RenderFrame()
 }
 
 #pragma warning(pop)
+
+// ---------------------------------------------------------------------------------------------------------------
+// Render Angle (see RenderAngle.h) - OpenGL path, shared by Windows / Linux / macOS (Android / iOS latch 0, so none
+// of this ever runs there).
+// ---------------------------------------------------------------------------------------------------------------
+
+// Top of every frame.  Every resize / display-mode path writes the PHYSICAL drawable size into iOrigWidth /
+// iOrigHeight.  This function then publishes the canvas size instead, so whenever iOrig no longer matches the canvas
+// it last published a resize has happened and that value is adopted as the new physical size.  Steady state: two
+// compares + one glBindFramebuffer.  The FBO is rebuilt only after a size change.
+void OpenGLRenderer::SyncRenderAngleGL()
+{
+    // LIVE change (the Video tab previews the angle as it is chosen; Close puts the old one back).  Drop the canvas and the rotate program
+    // (the angle is compiled into it).  If the picture WAS rotated, iOrig still holds the canvas: put the physical size back first, so the
+    // rebuild below (or the plain unrotated frame) starts from the real drawable size.
+    if (m_angle != RenderAngle::Get())
+    {
+        const bool wasRotated = (m_angle != 0);
+        ReleaseRenderAngleGL();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (wasRotated && m_anglePhysW > 0 && m_anglePhysH > 0)
+        {
+            iOrigWidth  = m_anglePhysW;
+            iOrigHeight = m_anglePhysH;
+            m_renderTargetWidth  = m_anglePhysW;
+            m_renderTargetHeight = m_anglePhysH;
+        }
+        m_angle = RenderAngle::Get();
+        if (m_angle == 0 && iOrigWidth > 0 && iOrigHeight > 0)
+            myCamera.UpdateResolution(static_cast<uint32_t>(iOrigWidth), static_cast<uint32_t>(iOrigHeight), static_cast<float>(iOrigWidth) / static_cast<float>(iOrigHeight));
+    }
+    if (m_angle == 0) return;
+
+    if (!m_angleFBO || iOrigWidth != m_angleCanvasW || iOrigHeight != m_angleCanvasH)
+    {
+        m_anglePhysW = (std::max)(1, static_cast<int>(iOrigWidth));
+        m_anglePhysH = (std::max)(1, static_cast<int>(iOrigHeight));
+        RenderAngle::SetPresentSize(m_anglePhysW, m_anglePhysH);                // for the pointer mapping (Linux / macOS)
+        int cw = 0, ch = 0;
+        RenderAngle::CanvasSize<int>(m_anglePhysW, m_anglePhysH, cw, ch);
+
+        ReleaseRenderAngleGL();                                                 // old canvas (program + VAO are rebuilt lazily by the present pass)
+        glGenTextures(1, &m_angleTex);
+        glBindTexture(GL_TEXTURE_2D, m_angleTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cw, ch, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);       // texelFetch only - no filtering
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenRenderbuffers(1, &m_angleDepthRB);
+        glBindRenderbuffer(GL_RENDERBUFFER, m_angleDepthRB);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, cw, ch);     // the main pass uses depth + stencil
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+        glGenFramebuffers(1, &m_angleFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_angleFBO);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_angleTex, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, m_angleDepthRB);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            debug.logDebugMessage(LogLevel::LOG_ERROR, L"[OpenGLRenderer] Render Angle canvas %dx%d incomplete - rendering unrotated.", cw, ch);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            ReleaseRenderAngleGL();
+            m_angle = RenderAngle::Latch(0);
+            return;                                                             // iOrig keeps the physical size
+        }
+
+        m_angleCanvasW = cw;
+        m_angleCanvasH = ch;
+        iOrigWidth  = cw;
+        iOrigHeight = ch;
+        m_renderTargetWidth  = cw;
+        m_renderTargetHeight = ch;
+        // Camera gets the canvas aspect (portrait at 90 / 270); config.myConfig.aspectRatio stays the physical display's.
+        myCamera.UpdateResolution(static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), static_cast<float>(cw) / static_cast<float>(ch));
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, m_angleFBO);                              // the whole frame draws into the canvas
+}
+
+// Rotated copy of the canvas into the window framebuffer (0).  Runs after Flush2D() and BEFORE the recorders read
+// the window, so recordings show the rotated picture.  One full-screen triangle with texelFetch (canvas and window have
+// the same pixel count).  Both framebuffers use GL's bottom-left origin - see the OpenGL table in RenderAngle.h.
+void OpenGLRenderer::PresentRenderAngleGL()
+{
+    if (m_angle == 0 || !m_angleFBO) return;
+
+    if (!m_angleProg)
+    {
+        static const char* kVS =
+            "#version 330 core\n"
+            "void main()\n"
+            "{\n"
+            "    vec2 uv = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+            "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
+            "}\n";
+        std::string fs =
+            "#version 330 core\n"
+            "#define ANGLE " + std::to_string(m_angle) + "\n"
+            "uniform sampler2D uCanvas;\n"
+            "out vec4 fragColor;\n"
+            "void main()\n"
+            "{\n"
+            "    ivec2 sz = textureSize(uCanvas, 0);\n"
+            "    ivec2 p  = ivec2(gl_FragCoord.xy);\n"
+            "#if ANGLE == 1\n"
+            "    ivec2 c = ivec2(sz.x - 1 - p.y, p.x);\n"                       // 90 CW : canvas top -> window right
+            "#elif ANGLE == 2\n"
+            "    ivec2 c = ivec2(sz.x - 1 - p.x, sz.y - 1 - p.y);\n"
+            "#else\n"
+            "    ivec2 c = ivec2(p.y, sz.y - 1 - p.x);\n"                       // 270 CW: canvas top -> window left
+            "#endif\n"
+            "    fragColor = texelFetch(uCanvas, c, 0);\n"
+            "}\n";
+        m_angleProg = CreateShaderProgram(kVS, fs);
+        if (!m_angleProg) return;
+        glUseProgram(m_angleProg);
+        glUniform1i(glGetUniformLocation(m_angleProg, "uCanvas"), 0);
+        if (!m_angleVAO) glGenVertexArrays(1, &m_angleVAO);
+    }
+
+    // Save the state the copy changes so the next frame starts exactly as on the unrotated path.
+    const GLboolean depthOn   = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean blendOn   = glIsEnabled(GL_BLEND);
+    const GLboolean cullOn    = glIsEnabled(GL_CULL_FACE);
+    const GLboolean scissorOn = glIsEnabled(GL_SCISSOR_TEST);
+    GLint prevProg = 0, prevVAO = 0, prevTex = 0, prevActive = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVAO);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, m_anglePhysW, m_anglePhysH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(m_angleProg);
+    glBindTexture(GL_TEXTURE_2D, m_angleTex);
+    glBindVertexArray(m_angleVAO);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glBindVertexArray(static_cast<GLuint>(prevVAO));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glActiveTexture(static_cast<GLenum>(prevActive));
+    glUseProgram(static_cast<GLuint>(prevProg));
+    if (depthOn)   glEnable(GL_DEPTH_TEST);
+    if (blendOn)   glEnable(GL_BLEND);
+    if (cullOn)    glEnable(GL_CULL_FACE);
+    if (scissorOn) glEnable(GL_SCISSOR_TEST);
+    // Framebuffer 0 stays bound for the recorder's glReadPixels and the swap; SyncRenderAngleGL() rebinds the canvas
+    // at the top of the next frame.
+}
+
+// Frees the canvas FBO / texture / depth.  The program + VAO are freed too (Cleanup() and failure paths); a resize
+// only needs a new canvas, but they are cheap to rebuild and this keeps one release path.
+void OpenGLRenderer::ReleaseRenderAngleGL()
+{
+    if (m_angleFBO)     { glDeleteFramebuffers(1, &m_angleFBO);      m_angleFBO     = 0; }
+    if (m_angleTex)     { glDeleteTextures(1, &m_angleTex);          m_angleTex     = 0; }
+    if (m_angleDepthRB) { glDeleteRenderbuffers(1, &m_angleDepthRB); m_angleDepthRB = 0; }
+    if (m_angleProg)    { glDeleteProgram(m_angleProg);              m_angleProg    = 0; }
+    if (m_angleVAO)     { glDeleteVertexArrays(1, &m_angleVAO);      m_angleVAO     = 0; }
+    m_angleCanvasW = m_angleCanvasH = 0;
+}
 
 #endif // __USE_OPENGL__

@@ -1,4 +1,5 @@
 #include "Includes.h"
+#include "MyRandomizer.h"
 #include "MPTMPlayer.h"
 #include "Debug.h"
 #include "Configuration.h"
@@ -2460,7 +2461,7 @@ void MPTMPlayer::ApplyTickEffects() {
                 delta = (voice.autoVibratoPos < 128) ? static_cast<int>(voice.autoVibratoDepth) : -static_cast<int>(voice.autoVibratoDepth);
                 break;
             case 3: // random
-                delta = ((rand() & 1) ? 1 : -1) * static_cast<int>(voice.autoVibratoDepth);
+                delta = ((MyRandomizer::ThreadRand() & 1) ? 1 : -1) * static_cast<int>(voice.autoVibratoDepth);
                 break;
             }
             // IT auto-vibrato delta is in units of 1/64th of a semitone (per 256 depth units).
@@ -3033,9 +3034,7 @@ double MPTMPlayer::Waveform(uint8_t pos, uint8_t type) const {
     case 2: // square
         return phase < 32 ? 1.0 : -1.0;
     case 3: { // random
-        static thread_local std::mt19937 rng{ std::random_device{}() };
-        static thread_local std::uniform_real_distribution<double> dist(-1.0, 1.0);
-        return dist(rng);
+        return MyRandomizer::ThreadSigned();
     }
     default: // sine
         return std::sin(static_cast<double>(phase) * (3.14159265358979323846 * 2.0 / 64.0));

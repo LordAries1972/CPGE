@@ -243,6 +243,7 @@ public:
     bool Resize(uint32_t width, uint32_t height) override;
     bool SetFullScreen()                          override;
     bool SetFullExclusive(uint32_t width, uint32_t height) override;
+    bool SetFullExclusive(uint32_t width, uint32_t height, int refreshHz);
     bool SetWindowedScreen()                      override;
     bool SetDisplayMode(DisplayMode mode, int width, int height, int refreshHz) override;
     bool SetDisplayMode() override;
@@ -251,6 +252,14 @@ public:
     void WaitForGPUToFinish()          override;
 
     void PushClipRect(float x, float y, float w, float h) override;
+#if !defined(PLATFORM_WINDOWS)
+    bool SetOverlayViewport(int top, int height) override { m_2dViewTop = top; m_2dViewHeight = height; return true; }
+    bool QueryWindowExtent(int& width, int& height) override;
+    bool Get2DStats(uint32_t& vertices, uint32_t& draws) const override { vertices = m_2dLastVertices; draws = m_2dLastDraws; return true; }
+#else
+    bool BeginGpu2D() override;
+    void EndGpu2D() override { m_gpu2d = false; }
+#endif
     void PopClipRect() override;
 
     void DrawRectangle(const Vector2& position, const Vector2& size, const MyColor& color, bool is2D) override;
@@ -394,6 +403,37 @@ private:
     std::vector<VkFramebuffer> m_framebuffers;                      // main-pass framebuffers (built for m_renderPassMS when MSAA is active)
 
     // ------------------------------------------
+    // Render Angle (RenderAngle.h).  With an angle latched m_swapchainExtent / iOrigWidth / iOrigHeight describe the
+    // CANVAS (portrait at 90 / 270) and the main pass renders into m_angleViews[imageIndex] instead of the swapchain
+    // image; RecordRenderAngle() then rotates the canvas into the swapchain image in a tiny extra render pass.
+    // At angle 0 none of the per-image vectors are filled and the frame is unchanged.
+    // ------------------------------------------
+    int                          m_angle              = 0;            // latched in Initialize(): 0..3
+    VkExtent2D                   m_anglePresentExtent = { 0, 0 };     // REAL swapchain size (== m_swapchainExtent at angle 0)
+    std::vector<VkImage>         m_angleImages;                       // one canvas per swapchain image
+    std::vector<VkDeviceMemory>  m_angleMemory;
+    std::vector<VkImageView>     m_angleViews;
+    std::vector<VkFramebuffer>   m_angleFramebuffers;                 // rotate pass -> swapchain image views
+    std::vector<VkDescriptorSet> m_angleSets;                         // canvas i as a combined image sampler
+    VkDescriptorPool             m_angleDescPool      = VK_NULL_HANDLE;
+    VkRenderPass                 m_angleRenderPass    = VK_NULL_HANDLE; // swapchain format, UNDEFINED -> PRESENT_SRC
+    VkDescriptorSetLayout        m_angleSetLayout     = VK_NULL_HANDLE;
+    VkPipelineLayout             m_anglePipeLayout    = VK_NULL_HANDLE;
+    VkPipeline                   m_anglePipeline      = VK_NULL_HANDLE;
+    VkSampler                    m_angleSampler       = VK_NULL_HANDLE;
+    VkFormat                     m_angleFormat        = VK_FORMAT_UNDEFINED;
+    bool     EnsureRenderAnglePipeline(VkFormat format);              // render pass + layouts + pipeline (rebuilt only if the format changes)
+    void     CreateRenderAngleImages();                               // canvases (end of CreateImageViews)
+    void     CreateRenderAngleFramebuffers();                         // rotate framebuffers + descriptor sets (end of CreateFramebuffers)
+    void     DestroyRenderAngleSwapResources();                       // per-swapchain parts (CleanupSwapChain)
+    void     DestroyRenderAnglePipeline();                            // everything else (Cleanup)
+    void     RecordRenderAngle(VkCommandBuffer cmd, uint32_t imageIndex); // after the main pass, before vkEndCommandBuffer
+    void     ApplyRenderAngleChange();                                // LIVE change (Video tab preview): rebuild swapchain-sized targets for the new angle
+    // Physical size for swapchain re-creation (the canvas size must never be fed back into ChooseSwapExtent).
+    uint32_t PresentWidthVK()  const { return m_angle ? m_anglePresentExtent.width  : static_cast<uint32_t>(m_renderTargetWidth); }
+    uint32_t PresentHeightVK() const { return m_angle ? m_anglePresentExtent.height : static_cast<uint32_t>(m_renderTargetHeight); }
+
+    // ------------------------------------------
     // Multisampled anti-aliasing (Video settings: Anti-Aliasing + MSAA + MSAA Samples)
     // The sample count is fixed at Initialize() (restart-required setting) from the config, clamped to what the
     // device supports.  With MSAA active the main pass renders into m_msaaColor* + a multisampled depth image
@@ -401,6 +441,8 @@ private:
     // ------------------------------------------
     VkSampleCountFlagBits m_msaaSamples        = VK_SAMPLE_COUNT_1_BIT;
     bool                  m_sampleShadingOk    = false;             // device supports sampleRateShading (enabled at device creation)
+    bool                  m_wireframeOk        = false;             // device supports fillModeNonSolid (many mobile GPUs do not)
+    bool                  m_anisotropyOk       = false;             // device supports samplerAnisotropy
     VkRenderPass          m_renderPassMS       = VK_NULL_HANDLE;
     VkImage               m_msaaColorImage     = VK_NULL_HANDLE;
     VkDeviceMemory        m_msaaColorMemory    = VK_NULL_HANDLE;
@@ -622,6 +664,8 @@ private:
     // Upload the CPU-side overlay into the overlay texture: the D2D WIC bitmap
     // on Windows, the RGBA staging buffer on Linux/Android.
     void UploadOverlayToVulkan(VkCommandBuffer cmd);
+    void RebuildForSize(uint32_t width, uint32_t height);           // swap chain + size-dependent resources; no frame may be in flight on the CPU
+    bool m_overlayHasMovie = false;                                 // Linux / Android: the full-screen overlay holds a movie frame (else its composite is skipped)
     void UploadBgOverlayToVulkan(VkCommandBuffer cmd);
 
 #if defined(PLATFORM_WINDOWS)
@@ -678,47 +722,65 @@ private:
     xcb_connection_t* m_xcbConnection = nullptr;
     xcb_window_t      m_xcbWindow     = 0;
 
-    // Phase C native Vulkan 2D blits (Linux only). Blits are issued from
-    // RenderPlatformOverlay(), which runs BEFORE the main render pass begins,
-    // so they cannot draw immediately: each blit appends one quad to a
-    // per-frame queue, and ReplayQueued2DBlits() draws the queue inside the
-    // pass. Two queues preserve the Windows draw order — background quads
-    // replay before 3D models, overlay quads after 3D (before the fade).
-    // m_drawToBackground routes a blit to the background queue, mirroring
-    // the Windows Blit2DCenteredZoom routing.
-    struct LinuxBlitQuad
-    {
-        int   texIndex = -1;    // m_textures2D index, or -1 = 1x1 white m_defaultTexture (coloured pixels)
-        float dx = 0.0f, dy = 0.0f, dw = 0.0f, dh = 0.0f;   // destination rect, pixels
-        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;   // source sub-rect, float UVs
-        float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;       // vertex tint (alpha in a; push-constant opacity stays 1)
-    };
-    // Queue capacity, re-checked 25 Nov 2026 against the real callers: the
-    // tilemap scroller emits (screenW/tileW + 2) x (screenH/tileH + 2) quads,
-    // so 16 px tiles at 1920x1080 need ~8,540 quads; starfield (~80 dots) and
-    // fireworks (~6 rockets x 48 particles + trails, ~1,000 px worst case)
-    // add ~1,000 more. 16384 covers that worst case with headroom; overflow
-    // drops extras with a throttled warning, never a crash.
-    static constexpr uint32_t kLinuxBlitMaxQuads = 16384;
-    std::vector<LinuxBlitQuad> m_linuxBlitQueueBg;
-    std::vector<LinuxBlitQuad> m_linuxBlitQueueOverlay;
-    // Per-frame-in-flight dynamic vertex buffers for the queued quads
-    // (4 strip verts per quad, same VkVertex2D layout as the unit quad).
-    // Host-visible + coherent, persistently mapped; sized for kLinuxBlitMaxQuads.
-    // Created lazily on the first blit so init stays untouched, destroyed in
-    // ReleasePlatformOverlayResources() (called from Cleanup()).
-    VkBuffer       m_linuxBlitVB[VK_MAX_FRAMES_IN_FLIGHT]       = {};
-    VkDeviceMemory m_linuxBlitVBMem[VK_MAX_FRAMES_IN_FLIGHT]    = {};
-    void*          m_linuxBlitVBMapped[VK_MAX_FRAMES_IN_FLIGHT] = {};
-    bool           m_linuxBlitVBReady = false;
-    uint32_t       m_linuxBlitDropped = 0;   // overflowed quads, throttled warning
-    void EnsureLinuxBlitBuffers();
-    void DestroyLinuxBlitBuffers();
-    void EnqueueLinuxBlit(int texIndex, float dx, float dy, float dw, float dh,
-                          float u0, float v0, float u1, float v1,
-                          float r, float g, float b, float a);
 #elif defined(PLATFORM_ANDROID)
     ANativeWindow*    m_nativeWindow  = nullptr;
+#endif
+
+    // ---- Native 2D triangle queue (Vulkan2DQueue.inl) ----
+    // Used for ALL 2D on Linux / Android.  Windows uses it between BeginGpu2D() and EndGpu2D(): the
+    // polygons of a heavy vector game then go straight to the GPU instead of being rasterised on the
+    // CPU by Direct2D and uploaded as a full-screen picture.
+    // Shapes, blits and text become triangles in pixel coordinates, queued before the render pass
+    // and recorded inside it by ReplayQueued2DBlits().  Queue 0 is under the 3D models, 1 over them.
+    static constexpr size_t kVk2DStartVertices = 65536;             // first allocation (about 2 MB)
+    static constexpr size_t kVk2DMaxVertices   = 2u * 1024u * 1024u; // hard limit per queue per frame
+    static constexpr int    kVk2DClipDepth     = 8;
+    struct Vk2DDraw
+    {
+        int      texIndex;          // m_textures2D index, or -1 = the 1x1 white texture
+        uint32_t first, count;      // vertex range
+        bool     clipped;
+        VkRect2D clip;
+        int      viewTop, viewHeight;   // overlay viewport the draw was queued under (height 0 = whole window)
+    };
+    struct Vk2DQueue  { std::vector<VkVertex2D> vertices; std::vector<Vk2DDraw> draws; };
+    struct Vk2DBuffer { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; void* mapped = nullptr; size_t capacity = 0; };
+    Vk2DQueue  m_2dQueue[2];
+    Vk2DBuffer m_2dBuffer[VK_MAX_FRAMES_IN_FLIGHT][2];
+    VkPipeline m_2dListPipeline   = VK_NULL_HANDLE;                 // the 2D pipeline with triangle-list topology
+    VkPipeline m_2dListPipelineMS = VK_NULL_HANDLE;                 // ... for the multisampled pass
+    VkRect2D   m_2dClip[kVk2DClipDepth] = {};
+    int        m_2dClipDepth = 0;
+    int        m_2dViewTop = 0, m_2dViewHeight = 0;                 // current overlay viewport (SetOverlayViewport)
+    uint32_t   m_2dBuildVertices = 0, m_2dBuildDraws = 0;           // being counted this frame
+    uint32_t   m_2dLastVertices = 0, m_2dLastDraws = 0;             // the last complete frame (debug display)
+    uint32_t   m_2dDropped = 0;                                     // primitives refused at the limit (throttled warning)
+    VkVertex2D* Add2DVertices(int texIndex, uint32_t count);
+    VkVertex2D  Colour2DVertex(const MyColor& color) const;
+    void Add2DQuad(const VkVertex2D& proto, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3);
+    void Add2DSegment(const VkVertex2D& proto, float x0, float y0, float x1, float y1, float thickness);
+    void Add2DTexturedQuad(int texIndex, float dx, float dy, float dw, float dh, float u0, float v0, float u1, float v1, const MyColor& tint);
+    bool Ensure2DBuffer(Vk2DBuffer& b, size_t vertexCount);
+    void Destroy2DBuffer(Vk2DBuffer& b);
+    VkPipeline m_2dPremulPipeline   = VK_NULL_HANDLE;               // Windows: composites the (premultiplied) D2D layer over GPU 2D
+    VkPipeline m_2dPremulPipelineMS = VK_NULL_HANDLE;               // ... for the multisampled pass
+    bool       m_2dFeather = false;                                 // soften polygon edges by 1 px (anti-aliasing wanted, no MSAA)
+    void Queue2DPolygon(const Vector2* points, int count, const MyColor& color);
+    void Queue2DRectangle(const Vector2& position, const Vector2& size, const MyColor& color);
+    void Queue2DCircle(const Vector2& center, float radius, const MyColor& color, bool filled);
+    bool Replay2DQueue(VkCommandBuffer cmd, int which, uint32_t screenWidth, uint32_t screenHeight);   // true = something was recorded
+    void Release2DQueueResources();
+#if defined(PLATFORM_WINDOWS)
+    bool       m_gpu2d = false;                                     // between BeginGpu2D() and EndGpu2D()
+    // The pipeline that puts the D2D layer on top of GPU-drawn shapes (Direct2D stores premultiplied alpha).
+    VkPipeline Premul2DPipeline() const
+    {
+        const VkPipeline p = (m_msaaSamples != VK_SAMPLE_COUNT_1_BIT && m_2dPremulPipelineMS != VK_NULL_HANDLE) ? m_2dPremulPipelineMS : m_2dPremulPipeline;
+        return p != VK_NULL_HANDLE ? p : Main2DPipeline();
+    }
+#else
+    void Draw2DTextRun(const std::wstring& text, size_t first, size_t last, float x, float y, const MyColor& color, float fontSize);
+    void Draw2DText(const std::wstring& text, const Vector2& position, float maxWidth, const MyColor& color, float fontSize);
 #endif
 
     // ------------------------------------------

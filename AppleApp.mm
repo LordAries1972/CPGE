@@ -65,11 +65,17 @@
 #include "KeyboardHandler.h"    // KeyboardHandler::GetInstance()
 
 #include <cstdlib>              // exit() (iOS engine-thread termination)
+#include <filesystem>           // InstallAssets: bundle Assets/ -> writable home
+#include <fstream>              // InstallAssets: the .cpge_assets manifest
+#include <set>                  // InstallAssets: lines of the previous install
+#include <string>
 #include <thread>
+#include <unistd.h>             // chdir (Run: the writable home is the working directory)
 
 // Bridges implemented in main.cpp (Apple arm).
 extern "C" int AppleApp_RunEngine(void* metalLayer);
 extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action);
+extern "C" void AppleApp_SetPointerSpace(float width, float height);   // the view's size in the pointer's pixels (Render Angle mapping)
 
 // Bridge implemented in apple-joystick.mm (Apple arm) — plain-C entry
 // points, same pattern as the main.cpp bridges above. Start registers
@@ -141,6 +147,15 @@ namespace AppleApp
 
 int Run(int argc, char* argv[])
 {
+    // The engine and the vector games use RELATIVE paths ("GameConfig.cfg", "Assets/...") and write next to them, but an app
+    // started from Finder / SpringBoard runs with "/" (read-only) as its working directory.  Make the writable home the working
+    // directory before anything loads (applicationDidFinishLaunching reads GameConfig.cfg on this thread), mirroring Android's
+    // chdir into internalDataPath.  A failed chdir is logged by the first failed write; the engine still starts.
+    {
+        const std::string home = GetWritableDataPath();
+        if (!home.empty())
+            (void)chdir(home.c_str());
+    }
 #if TARGET_OS_OSX
     // NSApplicationMain creates the app, runs the event loop on this
     // (main) thread and returns only at quit. The delegate (below) builds
@@ -216,6 +231,53 @@ std::string GetWritableDataPath()
         g_writableDataPath = path ? std::string([path UTF8String]) : std::string();
         return g_writableDataPath;
     }
+}
+
+bool InstallAssets()
+{
+    namespace fs = std::filesystem;
+    const std::string home = GetWritableDataPath();
+    const fs::path source = GetBundleResourcePath() / "Assets";
+    std::error_code error;
+    if (home.empty() || !fs::is_directory(source, error))
+        return false;
+    const fs::path target = fs::path(home) / "Assets";
+    const fs::path stamp = fs::path(home) / ".cpge_assets";
+
+    std::set<std::string> installed;                    // the lines of the previous successful install
+    {
+        std::ifstream old(stamp);
+        for (std::string line; std::getline(old, line); ) installed.insert(line);
+    }
+
+    // PERFORMANCE: one directory walk (a stat per file, no reads) on every launch; only new or changed files are copied, so an
+    // unchanged bundle costs a few milliseconds.  The manifest string is built once and written once.
+    std::string manifest;
+    bool ok = true;
+    fs::recursive_directory_iterator it(source, fs::directory_options::skip_permission_denied, error), end;
+    if (error) return false;
+    for (; it != end; it.increment(error))
+    {
+        if (error) { ok = false; break; }
+        std::error_code entryError;
+        if (!it->is_regular_file(entryError)) continue;
+        const std::string rel = it->path().lexically_relative(source).generic_string();
+        const std::string line = std::to_string(it->file_size(entryError)) + " " + rel;
+        manifest += line;
+        manifest += '\n';
+        const fs::path dest = target / rel;
+        if (installed.count(line) && fs::exists(dest, entryError)) continue;   // unchanged in the bundle: keep the player's copy
+        fs::create_directories(dest.parent_path(), entryError);
+        if (!fs::copy_file(it->path(), dest, fs::copy_options::overwrite_existing, entryError))
+        {
+            ok = false;
+            fs::remove(dest, entryError);              // never leave a half-written file behind
+        }
+    }
+
+    // Record the manifest only after a complete install, so a failed one is retried on the next launch.
+    if (ok) std::ofstream(stamp, std::ios::binary | std::ios::trunc) << manifest;
+    return ok;
 }
 
 float GetContentScale()
@@ -439,6 +501,7 @@ void CenterWindow()
             const CGFloat scale = [[view window] backingScaleFactor];
             const float x = (float)(inView.x * scale);
             const float y = (float)((view.bounds.size.height - inView.y) * scale);
+            AppleApp_SetPointerSpace((float)(view.bounds.size.width * scale), (float)(view.bounds.size.height * scale));   // pointer pixel space for the Render Angle mapping
             int32_t action = 2;  // move
             if ([event type] == NSEventTypeLeftMouseDown) action = 0;
             else if ([event type] == NSEventTypeLeftMouseUp) action = 1;

@@ -609,6 +609,9 @@ if (pad.valid()) log(pad.typeName);              // "Xbox 360 controller", "Dual
 * **Right stick**: an Xbox-style pad keeps its triggers on Z, so its right stick is on the U / R axes; PlayStation and most other pads use Z / R (the vector demo's pad input now asks the type).
 * The vector demo reads its pad through `ReadPadButtons`, so a PlayStation pad's cross is "south" (fire / A) and its R2 resets the racing car, with no per-pad code in the games.
 
+## Reconnect / "Unknown Hard Error" (2026-11-23, uncompiled)
+Symptom: after a pad dropped out and came back, Windows showed *Critical Error: DXCPGE.exe - System Error - Unknown Hard Error*. winmm's joystick driver was being probed (the 3-second re-scan, the 1-second search for a lost pad, the per-frame read) while the USB / Bluetooth device was still re-enumerating; that makes Windows raise a critical-error box. Fixes: `WinMain` calls `SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)` so such failures just return an error; `Joystick::ReadRawPad` and `readJoystickState` stop calling winmm for 2.5 s after the pad that was working fails (`m_settleUntilMs`, started only by that pad's own failure via `m_lastGoodSlot`, not by the probes of empty slots), and `detectJoysticks` skips its scan in the same window.
+Why a pad cuts out (the code cannot fix these): USB selective suspend / power saving (Device Manager > USB Root Hub / the pad > Power Management, and Power Options > USB settings), a loose or long cable or a hub (plug straight into the PC), a Bluetooth link that sleeps (disable "allow the computer to turn off this device"), a flat battery, or another program grabbing the device. The `[Joystick] Active controllers changed` lines in the log show when it happens.
 
 ## Linux backend — evdev (23 November 2026)
 

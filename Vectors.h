@@ -1091,31 +1091,58 @@ private:
 //  NeedsName() becomes true: the caller collects a name and passes it to SubmitName() (the games are paused meanwhile).
 //  A run that is abandoned (restart / switching game) is entered under the last name used.  The file is only written
 //  when something changed, and then only at those moments, every few seconds, or on Flush() - never every frame.
-//  File format, one record per line:   "S <game> <score> <wave> <name>"   "W <game> <bestWave>"
+//  GAME MODES: a game with several modes (Classic / Survival ..., Career / Free Roam ...) keeps a SEPARATE table, best wave and demo best for each, so scores never mix.  The caller
+//  reports the mode with SetMode(game, mode); queries default to the game's current mode.  A game with one mode uses mode 0 and needs no calls.
+//  File format, one record per line:   "S <game> <score> <wave> <name> ... <demo> <mode> <startWave>"   "W <game> <bestWave> <mode>"   (records written before modes existed load as mode 0)
 // ================================================================================================
 class MyHighScores
 {
 public:
-    static constexpr int kMaxGames = 38;                  // covers the arcade scene IDs, including Soldier On at 36
+    static constexpr int kMaxGames = 49;  /* High Rise Agent 2027 is scene 48 */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
     static constexpr int kTopCount = 5;
+    static constexpr int kMaxModes = 8;                   // separate tables per game
+    // Records written before modes were kept apart, whose mode cannot be known: preserved (with their recordings) in this slot, which no screen shows, so they never mix into a real table.
+    static constexpr int kUnknownMode = kMaxModes - 1;
     static constexpr int kNameLen  = 10;                     // characters in a name (the buffer holds one more for the terminator)
     struct Entry {
         int score = 0, wave = 1; char name[kNameLen + 1] = { 0 }; bool demo = false;
         double seconds = 0.0, raceSeconds = 0.0;
         uint64_t replay = 0; int raceContext = -1;
+        int mode = 0;                                       // the game mode the score was set in
+        int startWave = 0;                                  // the wave the run began on (0 = not recorded); a time-ranked table lists startWave -> wave
     };
 
     void SetFile(const std::filesystem::path& file);        // also loads the saved table (first call only)
     void SetActiveGame(int game, bool autonomous = false);   // enters the old run in the table, flushes, starts a fresh run
     // Player play-back of a recorded run re-creates its old game state: while muted the table ignores every report, so a replay can never change a score, a wave or a retained recording.
     void SetMuted(bool muted) { m_muted = muted; }
+    bool IsMuted() const { return m_muted; }
     void ReportWave(int wave);                              // the player reached `wave` in the current run
+    // A run begins on `wave`: remembers it for the table and restarts the run clock, so a time never includes the start window.  Call after SetMode.
+    void ReportStartWave(int wave);
+    // TIME-RANKED tables (Space Invaders 2026 = game 42, SURVIVAL = mode 3): the longer a run lasts the higher it places; the score is kept but does not rank.
+    static bool TimeRanked(int game, int mode) { return game == 42 && mode == 3; }
+    bool ActiveTimeRanked() const { return m_active >= 0 && TimeRanked(m_active, ModeOf(m_active, -1)); }
+    double PendingSeconds() const { return m_pendingSeconds; }
+    int  PendingStartWave() const { return m_pendingStartWave; }
+    int  PendingWave() const { return m_pendingWave; }
+    // The 0-based place the pending run takes in its table (kTopCount = none).
+    int  PendingRank() const
+    {
+        const int m = ModeOf(m_active, m_pendingMode); int r = 0;
+        while (r < kTopCount && !Beats(m_pendingScore, m_pendingSeconds, m_top[Clamp(m_active)][m][r], TimeRanked(m_active, m))) ++r;
+        return r;
+    }
+    // The mode `game` is being played in.  Changing it while a run is in progress first enters that run in the OLD mode's table.  Cheap enough to call every frame.
+    void SetMode(int game, int mode);
+    int  Mode(int game) const { return m_mode[Clamp(game)]; }
+    int  LastMode() const { return m_lastMode; }            // the mode of the table LastRank() refers to
     void Update(int score, bool gameOver, float dt);        // per frame: track the run, detect its end, autosave when due
     void Flush();                                           // write now if anything changed
     void SubmitName(const char* name);                      // finish a pending entry (an empty name becomes "PLAYER")
     // Autonomous results rank normally and preserve every earlier qualifying run.
-    bool RecordDemoScore(int game, int score, int wave, double seconds = 0.0, uint64_t replay = 0);
-    Entry DemoBest(int game) const { return m_demoBest[Clamp(game)]; }
+    bool RecordDemoScore(int game, int score, int wave, double seconds = 0.0, uint64_t replay = 0, int mode = -1);
+    Entry DemoBest(int game, int mode = -1) const { return m_demoBest[Clamp(game)][ModeOf(game, mode)]; }
     void SetRunRecording(uint64_t id) { m_runReplay = id; }
     void ReportRaceTime(double seconds, int context);
     bool RecordingReferenced(uint64_t id) const;
@@ -1123,42 +1150,57 @@ public:
     void DiscardRecording(uint64_t id) const;
     void PruneRecordings() const;
     void ClearRecording(uint64_t id);
-    int TimeContextCount(int game) const { return static_cast<int>(m_times[Clamp(game)].size()); }
+    bool RemoveInvalidRecording(uint64_t id);                  // an entry whose recording is invalid: the ENTRY is removed from every table (the ones below move up) and all of its files are deleted
+    void ValidateRecordings();                                 // start-up: removes every entry whose recording (video AND object-state file) no longer exists
+    int TimeContextCount(int game) const;                      // race-time tables that belong to a known mode
     int TimeContext(int game, int index) const;
     const Entry& TopTime(int game, int context, int rank) const;
-    bool PendingTimeOnly() const { return m_pending && !Qualifies(m_pendingScore); }
+    bool PendingTimeOnly() const { return m_pending && !Qualifies(m_pendingScore, m_pendingSeconds); }
 
     bool HasFile() const { return !m_file.empty(); }
     bool NeedsName() const { return m_pending; }            // a qualifying run has ended and is waiting for a name
     int  PendingScore() const { return m_pendingScore; }
     int  RunWave() const { return m_runWave; }
     int  ActiveGame() const { return m_active; }
-    // Best score of a game together with the best wave ever reached in it.
-    Entry Best(int game) const { Entry e = m_top[Clamp(game)][0]; e.wave = m_bestWave[Clamp(game)]; return e; }
+    // Best score of a game (in the given mode; -1 = its current mode) together with the best wave ever reached in it.
+    Entry Best(int game, int mode = -1) const { const int m = ModeOf(game, mode); Entry e = m_top[Clamp(game)][m][0]; e.wave = m_bestWave[Clamp(game)][m]; return e; }
     Entry ActiveBest() const { return Best(m_active); }
-    const Entry& Top(int game, int rank) const { return m_top[Clamp(game)][(rank >= 0 && rank < kTopCount) ? rank : 0]; }
+    const Entry& Top(int game, int rank, int mode = -1) const { return m_top[Clamp(game)][ModeOf(game, mode)][(rank >= 0 && rank < kTopCount) ? rank : 0]; }
     int  LastRank() const { return m_lastRank; }            // 0-based rank the most recent finished run took in the top 5, or -1
-    bool IsNewBest(int score) const { return score > 0 && score >= Best(m_active).score; }
-    bool Qualifies(int score) const { return score > 0 && score > m_top[Clamp(m_active)][kTopCount - 1].score; }
+    bool IsNewBest(int score) const { const Entry b = Best(m_active); return score > 0 && (ActiveTimeRanked() ? m_runSeconds >= b.seconds : score >= b.score); }
+    // Would a run with this score and duration make the active table?
+    bool Qualifies(int score, double seconds) const
+    {
+        const int m = ModeOf(m_active, -1);
+        return score > 0 && Beats(score, seconds, m_top[Clamp(m_active)][m][kTopCount - 1], TimeRanked(m_active, m));
+    }
 
 private:
     static int Clamp(int game) { return (game >= 0 && game < kMaxGames) ? game : 0; }
+    // Does a run place above the entry `e`?  An empty slot is beaten by any run; equal results keep their seniority.
+    static bool Beats(int score, double seconds, const Entry& e, bool timed) { return timed ? (e.score <= 0 || seconds > e.seconds) : score > e.score; }
+    int ModeOf(int game, int mode) const { const int m = (mode < 0) ? m_mode[Clamp(game)] : mode; return (m >= 0 && m < kMaxModes) ? m : 0; }
     int Insert(int game, int score, int wave, const char* name, bool demo = false,
-        double seconds = 0.0, uint64_t replay = 0, double raceSeconds = 0.0, int raceContext = -1);
+        double seconds = 0.0, uint64_t replay = 0, double raceSeconds = 0.0, int raceContext = -1, int mode = 0, int startWave = 0);
     void CommitRun();
     void Load();
+    static bool HiddenContext(int game, int context) { return game == 32 && context >= 0 && context < 20000000; }      // Racing times from before each mode had its own range
+    void SortOutLegacyRacing();
     bool QualifiesTime(int game, int context, double seconds) const;
     bool RunQualifiesTime() const;
     void InsertTime(int game, int context, const Entry& entry);
     void CommitTimes(const char* name, bool autonomous, double seconds, uint64_t replay);
 
     std::filesystem::path m_file;
-    Entry m_top[kMaxGames][kTopCount];
-    Entry m_demoBest[kMaxGames];
-    int   m_bestWave[kMaxGames] = {};
+    Entry m_top[kMaxGames][kMaxModes][kTopCount];                 // (a static object: about 200 KB, nothing allocated)
+    Entry m_demoBest[kMaxGames][kMaxModes];
+    int   m_bestWave[kMaxGames][kMaxModes] = {};
+    int   m_mode[kMaxGames] = {};                                 // each game's current mode
+    int   m_pendingMode = 0, m_lastMode = 0;
     char  m_lastName[kNameLen + 1] = { 'P', 'L', 'A', 'Y', 'E', 'R', 0 };
     int   m_active   = -1;
     int   m_runWave  = 1;
+    int   m_runStartWave = 0, m_pendingStartWave = 0;             // see ReportStartWave
     int   m_lastScore = 0;
     int   m_lastRank = -1;
     int   m_pendingScore = 0, m_pendingWave = 1;

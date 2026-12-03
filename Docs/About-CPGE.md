@@ -1,9 +1,15 @@
 # About CPGE — Cross Platform Gaming Engine
 
 **Author:** Daniel J. Hobson — Melbourne, Australia  
-**Current Build:** v0.1.1897  
+**Current Build:** v1.0.2273<br>
 **Language:** C++17  
 **License:** Free-to-Use (Attribution Required) — See [Licensing](#39-licensing)
+
+Street Thug source follow-up: wanted patrol radar contacts, three marked
+safehouses, cached building floors, garage task fixes, combat supplies, elevated
+freeway ramps and visual polish are described in [the game guide](StreetThug-Example-Usage.md).
+Soldier On/Street Thug performance changes remain uncompiled; 60 FPS needs a new
+manual gameplay measurement.
 
 ---
 
@@ -223,7 +229,7 @@ The engine supports three display modes, selected via `config.myConfig.displayMo
 
 | Value | Mode | Description |
 | --- | --- | --- |
-| `0` | **Windowed** | Standard decorated window at the configured resolution. Resize border and maximise button are suppressed — window dimensions are fixed at the configured client resolution. |
+| `0` | **Windowed** | Fixed bordered window. The configured client resolution is fitted proportionally into the selected monitor's work area when necessary; render targets use the confirmed client pixels. |
 | `1` | **Borderless Fullscreen** | The window's decorations are stripped (`WS_POPUP`), then `SetWindowPos` expands it to cover the entire monitor. The DXGI swap chain remains in windowed mode internally. This is Microsoft's recommended default for Windows 10 and 11. |
 | `2` | **Exclusive Fullscreen** | DXGI takes direct, exclusive ownership of the display output via `SetFullscreenState(TRUE)`. The display hardware is reprogrammed to the exact resolution and refresh rate specified in the config. No other application can render to the screen while exclusive ownership is held. |
 
@@ -320,7 +326,39 @@ renderer->StartRendererThreads();          // 3. Start render/loader threads
 
 **Why `SetDisplayMode` before `StartRendererThreads`:** The renderer threads (`THREAD_RENDERER` and `THREAD_LOADER`) begin calling `RenderFrame()` the moment they start. For exclusive fullscreen, the display mode transition acquires the render mutex, releases all swap-chain-dependent resources (render target views, depth-stencil views, D2D render targets), re-creates them at the new resolution, and re-establishes the viewport. If the renderer thread is alive and calling `RenderFrame()` concurrently with this tear-down-and-rebuild sequence, it will attempt to use resources that have been `Reset()` mid-frame, causing a null-pointer dereference or a D3D device-removed error. The mode is therefore applied while the renderer is still fully single-threaded.
 
-**Why `StartRendererThreads` before `SetWindowPos` for borderless:** For borderless fullscreen, `SetWindowPos` with new dimensions fires `WM_SIZE` synchronously. `WM_SIZE` triggers `Resize()` on the renderer, which calls `Clean2DTextures()` and resets the D2D render target. If the loader thread has not started yet, it cannot reload the D2D textures after the resize. Starting threads first ensures that the resize path completes correctly — by the time `SetWindowPos` fires `WM_SIZE`, the loader thread is alive and can service the texture reload.
+**Geometry ownership:** `SetDisplayMode` places the window before renderer threads
+start. Its transition flag suppresses reentrant `WM_SIZE` work; each backend then
+sizes its resources explicitly. Startup must not apply another `SetWindowPos`
+afterward: doing so can undo DPI/work-area fitting or change the selected monitor.
+
+**Bordered-window follow-up (2026-11-15, uncompiled):** DX11, DX12, OpenGL and
+Vulkan share `PlaceBorderedGameWindow` in `WinSystem.h`. It restores fixed window
+decorations, removes topmost placement, calculates the non-client frame at the
+window's DPI, fits oversized resolutions and centres within the nearest monitor's
+work area. Viewport, camera, GUI and render dimensions use the resulting client
+size. `WM_GETMINMAXINFO` locks that actual outer size after the transition.
+
+The source review covered resolution/aspect, DPI, monitor coordinates, GUI/input
+dimensions and the existing resource-recreation paths for MSAA and VSync/tearing.
+The fullscreen-entry follow-up checks the return value at startup and attempts a
+bordered-window recovery on failure, enabling global cursor suppression only after
+exclusive entry succeeds. OpenGL guards messages before the display change and
+refreshes its camera projection for every mode; OpenGL and Vulkan forward the
+explicit refresh-rate argument. Vulkan targets the selected monitor and tests mode
+support before destroying its swapchain. Leaving exclusive for borderless first
+releases exclusive mode on all four backends. DXGI fullscreen metrics retain the
+output's desktop origin, and DX11 refreshes GUI layout after entry. Vulkan releases
+the old surface before restoring desktop resolution on exit.
+
+It does not establish that every setting combination works on hardware. Manual
+verification is required for each of DX11/DX12/OpenGL/Vulkan in Windowed,
+Borderless and Full Screen, with AA off/on and supported sample counts, VSync
+off/on, low/native/oversized resolutions, 100/150/200% scaling, a secondary monitor,
+and minimise/restore plus Alt-Tab. Check the full image, pointer alignment, GUI
+edges, aspect ratio, taskbar/title bar and retained graphics settings. Windowed
+and borderless use desktop refresh; exclusive refresh support depends on the
+backend and available hardware modes. Static geometry models are in
+`Scripts/validate-street-navigation-display.py`; no build or runtime check was run.
 
 ---
 

@@ -1,5 +1,7 @@
 #include "Includes.h"
+#include "MyRandomizer.h"
 #include "Lights.h"
+#include "Configuration.h"
 #include <cfloat>
 #include <cstring>
 #include <cwctype>
@@ -57,8 +59,15 @@ void LightsManager::RemoveLight(const std::wstring& name) {
 std::vector<LightStruct> LightsManager::GetAllLights() {
     std::lock_guard<std::mutex> lock(mtx);
     std::vector<LightStruct> result;
+    // Emission Intensity is a live master control for every emitted source,
+    // including authored 3D lights.  Keep authored/animated values in the
+    // light map and apply the setting only to this frame's GPU snapshot.
+    const float emissionScale = config.myConfig.EmissionScale();
     for (const auto& [_, light] : lightMap) {
-        result.push_back(light);
+        LightStruct frameLight = light;
+        frameLight.intensity *= emissionScale;
+        frameLight.baseIntensity *= emissionScale;
+        result.push_back(frameLight);
     }
     return result;
 }
@@ -95,7 +104,7 @@ void LightsManager::AnimateLights(float deltaTime)
         }
         case int(LightAnimMode::Flicker):
         {
-            float jitter = static_cast<float>(rand()) / RAND_MAX; // [0,1]
+            float jitter = static_cast<float>(MyRandomizer::ThreadRand()) / MyRandomizer::kThreadRandMax; // [0,1]
             light.intensity = light.baseIntensity + (jitter - 0.5f) * light.animAmplitude;
             break;
         }
@@ -989,7 +998,11 @@ void ReflectionCaptureFaceCamera(int face, const float origin[3], float nearZ, f
 bool LightsManager::AddVectorLight(const VectorLight& l)
 {
     if (static_cast<int>(vecLights.size()) >= kMaxVectorLights) return false;
-    vecLights.push_back(l);
+    VectorLight frameLight = l;
+    // Vector lights are rebuilt each frame, so applying the live scale at
+    // registration keeps pools, halos, and vector-model lighting consistent.
+    frameLight.intensity *= config.myConfig.EmissionScale();
+    vecLights.push_back(frameLight);
     return true;
 }
 
@@ -1016,7 +1029,8 @@ LightStruct LightsManager::MakePointLightStruct(const VectorLight& l) const
     s.position = XMFLOAT3(l.pos.x, l.pos.y, l.pos.z);
     s.color = XMFLOAT3(l.color.r / 255.0f, l.color.g / 255.0f, l.color.b / 255.0f);
     s.specularColor = s.color;
-    s.intensity = s.baseIntensity = l.intensity;
+    const float emissionScale = config.myConfig.EmissionScale();
+    s.intensity = s.baseIntensity = l.intensity * emissionScale;
     s.range = l.radius;
     s.type = static_cast<int>(LightType::POINT);
     s.active = 1;
@@ -1034,7 +1048,8 @@ LightStruct LightsManager::MakeSunLightStruct(const MyVector& rayDirWorld) const
     s.color = XMFLOAT3(1.0f, 1.0f, 1.0f);
     s.specularColor = s.color;
     s.ambient = XMFLOAT3(vecAmbient, vecAmbient, vecAmbient);
-    s.intensity = s.baseIntensity = vecDiffuse + vecAmbient;
+    const float emissionScale = config.myConfig.EmissionScale();
+    s.intensity = s.baseIntensity = (vecDiffuse + vecAmbient) * emissionScale;
     s.type = static_cast<int>(LightType::DIRECTIONAL);
     s.active = 1;
     return s;

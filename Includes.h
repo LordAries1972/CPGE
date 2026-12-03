@@ -95,6 +95,9 @@ NOTE:   Becareful to not alter the order of the includes or directive conditiona
 // Enable only for audited, typed CPGE-AI-LISTENER external commands.
 // The hyphenated name DEFINE_EXT-CMD-SEQUENCE is not a valid C++ identifier.
 //#define DEFINE_EXT_CMD_SEQUENCE
+// Development aid: run the strategic AI (SIALS) self test once at start-up - every scenario plus the crowd / learning benchmark, results in the log
+// (GamingAI::RunStrategySelfTest). Leave commented out for release builds.
+//#define DEFINE_SIALS_SELFTEST
 #define __USE_GAMINGAI__                                                                // Uncomment this line if you want to use Gaming AI with this engine.
 //#define __USE_SCRIPT_MANAGER__                                                          // Uncomment this line to use the interal Script Manager System.
 
@@ -839,7 +842,7 @@ constexpr float LOADER_TEXT_Y_RATIO = 0.65f;
 // -----------------------------------
 // Player Joystick Controls
 const int PLAYER_1 = 0;
-//const int PLAYER_2 = 1;
+const int PLAYER_2 = 1;
 //const int PLAYER_3 = 2;
 //const int PLAYER_4 = 3;
 

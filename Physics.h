@@ -305,6 +305,19 @@ public:
     // Bounded longitudinal ground motion. Steering/collision remain with the
     // caller; this helper supplies gradual acceleration and stronger braking.
     static float GroundVehicleSpeedStep(float speed, float target, float maximum, bool tracked, float dt);
+    // ROAD VEHICLES (bicycle model with a tyre friction limit), shared by every game with wheeled cars.
+    // VehicleYawRate: the turn rate (rad/s) of a car at `forwardSpeed` with the front wheels at `steerRad` and the given wheelbase, v / wheelbase * tan(steer), limited so the sideways
+    //   acceleration (yaw rate x speed) never exceeds what the tyres can hold (`maxLateralAccel`, m/s^2): past that the car UNDERSTEERS instead of turning tighter than the grip allows.
+    // FrictionCircleLateral: the tyres' total grip is one circle: the more of it braking or accelerating uses (`longitudinalAccel`, m/s^2), the less is left for cornering.  Returns the lateral
+    //   acceleration still available from `gripAccel` (never below half of it, so a braking car still steers).
+    // CornerSpeed: the speed at which a bend of `radius` metres needs `usage` (0..1) of the lateral grip: sqrt(usage * grip * 9.81 * radius).
+    // PursuitCornerSpeed: the same for the arc a pure-pursuit driver follows to a point `lateral` metres to the side and `forward` metres ahead (curvature = 2 lateral / distance^2).
+    // StopSpeed: the highest speed from which `decel` (m/s^2) stops the car within `distance` metres: sqrt(2 decel distance).
+    static float VehicleYawRate(float forwardSpeed, float steerRad, float wheelbase, float maxLateralAccel);
+    static float FrictionCircleLateral(float gripAccel, float longitudinalAccel);
+    static float CornerSpeed(float radius, float grip, float usage = 0.7f);
+    static float PursuitCornerSpeed(float lateral, float forward, float grip, float usage = 0.7f);
+    static float StopSpeed(float decel, float distance);
     // Clip a projectile step to its remaining path-length budget; zero means
     // the endpoint is the last valid point, regardless of frame duration.
     static bool LimitProjectileStep(float& dx, float& dy, float& dz, float& remaining);

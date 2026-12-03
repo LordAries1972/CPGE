@@ -17,7 +17,6 @@ The GamingAI system is a comprehensive artificial intelligence framework designe
 9. [Proper Shutdown Sequence](#proper-shutdown-sequence)
 10. [Game Loop Integration](#game-loop-integration)
 11. [Complete Usage Example](#complete-usage-example)
-12. [AI Thread Shutdown (24 November 2026)](#ai-thread-shutdown-24-november-2026)
 
 ---
 
@@ -1373,7 +1372,253 @@ void ShutdownGameAI() {
 This comprehensive guide provides production-ready implementation patterns for integrating the GamingAI system into your gaming engine while maintaining optimal performance, thread safety, and code quality standards as specified in your enforced policies.
 ## Vector game session and board integration
 
+Street Thug also uses `GamingAI::ObserveMissionProgress` and `PlanMissionMove`
+for mission progress and adaptive local navigation. The adapter supplies legal
+swept moves and threat facts; the core owns repeat avoidance, movement outcome
+learning and mission/danger scoring. Fixed arrays bound the work and storage.
+See [Street Thug navigation](StreetThug-Example-Usage.md) for the limits and the
+static-only validation status; these new navigation values remain process-local.
+
 See [GamingAI history, listener and strategy exchange](GamingAI-History-Example-Usage.md) for the current bounded recording API, 21-day retention limit, optional 72-hour recall, separate human/demo profiles, typed external commands and acknowledged board suggestions. Vector games submit through this API automatically; legacy `StartMonitoring` remains a separate opt-in interface for its existing scene.
+
+## Space dogfight policy (System Explorer)
+`GamingAI::StepDogfighter(AIDogfightMemory&, const AIDogfightFacts&) -> AIDogfightOrders` is a value-only pilot state machine modelled on Freelancer's
+pilot blocks (`MISSIONS/pilots_population.ini`): Buzz (head toward, sliding) -> PassBy (break away) -> Trail (lock cone) -> Strafe (attack, run away),
+Dodge (slide for skill 0-1, corkscrew for 2-3), Break (after heavy damage), EngineKill, Flee (nearly dead); guns fire in bursts inside a skill-based
+accuracy cone, missiles and mines on their own intervals. The adapter measures the target in the pilot's local frame (x right, y up, z forward) and
+executes the returned stick values (`yaw`, `pitch`, `roll`, `throttle`, `slideX/Y`, `fire`, `missile`, `mine`, `boost`, `countermeasure`, `disableEngine`).
+`GamingAI::FlyToward(lx, ly, lz, dist, arriveDist, cruiseThrottle)` steers to a waypoint and eases off on arrival. Used for every enemy pilot, patrol,
+trader, the autopilot (K) and the attract-mode pilot of System Explorer. Scene id: `system-explorer` (scene 38).
+`GamingAI::QuoteMarket(AIMarketFacts) -> AIMarketQuote` (+ `MarketTrade`, `MarketRecover`) is the market policy: supply = baseline + player delta + wobble, price = base x exp(-0.85 supply) clamped to 0.42 - 2.35 (plenty = cheap, demand = dear). `GamingAI::AvoidObstacles` is the steer-round-bodies policy.
+`GamingAI::StepLanding(AILandingMemory&, const AILandingFacts&) -> AILandingOrders` is the landing policy (planet entry portals, station bays): Approach -> Align -> Descend
+-> `requestLand`. The adapter supplies the approach point and landing point in the pilot's local frame, `along` / `lateral` offsets from the landing axis, speed, the portal radius,
+the standoff distance and the speed limit; the orders are `yaw`, `pitch`, `throttle`, `cruiseToggle` and `requestLand`. Used by the autopilot, the attract-mode pilot and traders.
+
+## Vehicle intelligence (Racing rivals, Street Race traffic, Street Thug traffic) - uncompiled
+
+Navigation says where a vehicle must go; **intelligence** decides how it gets there through traffic.  `GamingAI::PlanVehicle(memory, facts, profile)` is a pure function (fixed memory, no allocation, no globals except the debug switch): the game reports facts in a road-aligned frame and executes the returned order through its own steering / throttle / brake / physics.  The brain never moves a vehicle.
+
+* **Frame.** `lat` is to the RIGHT of the vehicle's travel direction; a neighbour's `along` is centre-to-centre distance ahead (negative behind); `speed` is along the vehicle's direction (negative = oncoming).  Corridors: `minLat..maxLat` physical, `legalMinLat..legalMaxLat` the vehicle's own side (beyond it is the opposing side, used only when `allowOpposing`).
+* **Cycle.** Observe (up to 16 neighbours, `AIVehicleNeighbour`) -> predict at 0, 0.25, 0.5, 1, 2, 3, 5 s (`kVHorizon`, limited by the driver's awareness) -> candidate lateral positions (navigation's wish, stay, an even grid, exact pass lines beside neighbours) -> eliminate (collision, physics/grip, boundary, oncoming conflict incl. the time to return, reserved by a higher-priority vehicle) -> utility score (progress, clearance, risk/TTC, route deviation, execution time, stability, opposing side, disruption, failed-manoeuvre memory, recent success) -> commitment/hysteresis -> smoothed order.  The maximum controlled stop is always available.
+* **Emergency layer.** `ttcNow < emergTTC` (from awareness, experience, reaction) forces an immediate reassessment, bypasses commitment and smoothing, and brakes at full available deceleration.
+* **Overtake phases** (`AIOvertakePhase`): opportunity, preparation, commitment, execution, return, complete; a plan that stops being safe with the leader still ahead is aborted and remembered.  An opposing-side overtake must finish (out, past, back) before any oncoming vehicle arrives (`Oncoming` rejection).
+* **Stuck detection and eight stages** (times scale with patience / recovery): 1 reassess, 2 small nudge, 3 wider search, 4 lane change / opposing side, 5 cooperate (deadlock yield, `AIVehicleNeighbour::priority`), 6 reverse (needs `rearClear > 2`), 7 `replan`, 8 `resetAllowed` (only after a reverse, or when none is possible).  Teleport / fade-out is the adapters' last resort.
+* **Reservations.** Every vehicle publishes the lateral target its brain is heading for (`claimed` / `claimLat`); equal-or-higher priority claims block the same gap.  `ResolveVehicleDeadlock` ranks waiting vehicles deterministically (waited, escape space, right of way, urgency, can-reverse, lowest id).
+* **Drivers.** `VehicleDriverProfile(AIDriverType, difficulty)`: defensive / experienced / inexperienced civilian, aggressive / professional / opportunistic / defensive / reckless racer.  Difficulty changes reaction, awareness, experience, decision rate and recovery - never speed.
+* **Performance.** Idle fast path (no neighbours, not stuck): zero cost.  Full evaluation only when due: `decisionRate` per second (lowered by `lod`), at once on an emergency, every 0.05 s while in danger.  Everything is per-vehicle memory plus an immutable neighbour snapshot, so it can run on worker threads; the games currently call it inline on the simulation thread (a decision is at most ~3000 float operations).
+* **Debug.** `GamingAI::SetVehicleDebug(true)` logs every manoeuvre / stage change via `debug.logLevelMessage`; `AIVehicleMemory::dbg` carries candidates, viable count, rejection counts per reason, TTC, score, confidence, evaluation / emergency / recovery counters.  `GamingAI::RunVehicleScenarios(results, capacity, log)` runs five repeatable scenarios (slow vehicle, overtake with oncoming traffic, head-on, boxed in, mutual deadlock) and reports collisions, min gap, evaluations, failed manoeuvres.  On-screen visualisation is not drawn yet.
+
+Adapters: Racing `RcBrainDrive` (rivals; Street Race and the demo car), `RcTrafficBrain` (oncoming traffic, the player is excluded on purpose), Street Thug `StBrainDrive` (straight lane following only; the reverse reuses `StUnstick`).
+
+
+## Strategic Intelligence layer (SIALS) - Phase 1: `AIStrategyManager`
+
+A reusable strategic layer **above** the existing planners (`PlanStreet*`, `PlanMissionMove`, `PlanSpaceMission` ...). Those keep executing individual actions; the manager decides *which objective* the agent is pursuing, validates instructions, suspends / resumes / retries work and explains why. Declared in `GamingAI.h`, implemented at the end of `GamingAI.cpp`. One manager per agent; no allocation in `Update()`.
+
+**Flow**
+
+1. Game builds an instruction plus up to 8 task specs (`StratTaskSpec`, `kind` is game defined) and calls `SubmitInstruction` -> `StratVerdict` (`Accepted`, `Deferred`, or `Rejected` with a `StratReject` reason: no steps, too many steps, duplicate, unknown / failed dependency, unauthorised task kind, invalid values, capacity full).
+2. Each tick the game calls `Update(StratContext, dt)` (flags, threat, health, resources). Evaluation runs every `evalInterval` (0.2 s) and immediately on a flag change or `RequestReplan()`.
+3. The game executes the returned `StratDecision` (`taskKind`, target, `progress`) with its existing movement / combat code and reports back with `ReportProgress` and `ReportTaskResult(id, success)`. Compare `revision` to detect a new order cheaply.
+
+**Task states:** Pending, Ready, Evaluating, Executing, Blocked, Interrupted, Suspended, Completed, Failed, Cancelled, Replanning. A suspended objective keeps its step, progress and executed time. Before it resumes it is re-validated (expiry, conditions, dependencies).
+
+**Selection rules:** utility score (importance, urgency, success, reward, survival minus cost, risk, time; weights in `StratConfig`) plus a priority band (`Background` .. `Critical`), instruction authority and aging (anti-starvation). A challenger must beat the active objective by `hysteresis`, after `minExecute` seconds and `switchCooldown`. A non-interruptible objective yields only to strictly higher Critical work. Failed tasks replan after `retryCooldown` (alternatives run meanwhile) and fail after `retryLimit`. Conditions (`StratCondition`: `set`, `clear`, `any` bit masks over `StratFlag` + game bits) gate start, completion and failure; completion / failure only count once the work has started. `blockTimeout = 0` makes a trigger objective (e.g. "escape pursuit") wait forever.
+
+**Example (Street Thug job interrupted by a pursuit)**
+
+```cpp
+AIStrategyManager brain(StratGame::StreetThug);              // presets: DefaultConfig(game); tune with Configure()
+StratInstruction job; job.priority = StratPriority::High; job.objectiveKind = 10; job.source = StratSource::JobManager;
+StratTaskSpec steps[3]; steps[0].kind = 1; steps[1].kind = 2; steps[2].kind = 3;      // travel, interact, return
+uint32_t jobId = brain.SubmitInstruction(job, steps, 3).id;
+
+StratInstruction flee; flee.priority = StratPriority::Critical; flee.objectiveKind = 20; flee.source = StratSource::Environment;
+flee.pre.set = StratFlag::InPursuit; flee.done.clear = StratFlag::InPursuit; flee.blockTimeout = 0;
+StratTaskSpec fleeStep; fleeStep.kind = 4; fleeStep.survivalBenefit = 1.0f; fleeStep.exposure = 0.1f;
+brain.SubmitInstruction(flee, &fleeStep, 1);
+
+StratContext ctx; ctx.flags = wanted ? StratFlag::InPursuit : 0; ctx.threat = threat01; ctx.health = hp01;
+StratDecision d = brain.Update(ctx, dt);                     // job runs; on InPursuit it is Interrupted, flee runs; afterwards the job resumes
+if (d.changed) { /* switch the adapter to d.taskKind / d.x,d.z */ }
+```
+
+**Diagnostics:** `[MasterAI][Strategy|Task|Recovery]` lines through `debug.logLevelMessage` (LOG_DEBUG, state changes only; `SetLogging(false)` to silence). `Explain()` returns the reason, hold-back cause and alternatives; `GetStats()` has switches, preemptions, resumes, retries, evaluation timing.
+
+**Tests:** `GamingAI::RunStrategyScenarios(results, capacity, log)` runs 34 repeatable scenarios (Phase 1: job suspended by pursuit then resumed, conflicting instructions, dependencies, expiry while suspended, retry limit and replanning, no thrashing, aging; Phase 2: target is not the nearest, target commitment, threat response, no-movement recovery, collision escalation, invalid target, state loop, personality bias; Phase 3: short-term memory, learning improves choices, learning persistence; Phase 4: Street Thug job and pursuit, needs, pursuit states, personalities; Phase 5: Soldier On mission, needs, retreat, orders and classes; Phase 6: prediction, team coordination, Space Explorer profile, Neon Arena profile; Phase 7: planning and replanning, behaviour tree, optimisation, observations / policies / config / external validation, multithreaded stress, population benchmark). Run them all with `GamingAI::RunStrategySelfTest(true)` or define `DEFINE_SIALS_SELFTEST` in Includes.h (start-up run, results in the log).
+
+**Threading:** every public method takes one internal mutex; critical sections are bounded by the fixed capacities (8 objectives x 8 steps), so other threads may submit instructions while the owner updates.
+
+### Phase 2: threat assessment, personality, failure recovery
+
+**Threat assessment** (`StratThreatAssessment`, or `brain.AssessThreats(entities, count, alliesNearby)` which also feeds `Update()`). The game fills one `StratThreatEntity` per entity the agent *perceives* (class Hostile / Neutral / Friendly, `hostility` 0-4, `engaged`, `eligible`, `elite`, `difficulty`, `recentDamage`, `missionImportance`, `vulnerability`, `confidence`, a minor `distance`). Friendly and neutral entities are protected: never a threat, never a target.
+
+- Level 0-5 per entity and overall: hostility sets the floor, the weighted score can raise it, an engaged elite is always level 4, level 5 = survival emergency (health below `emergencyHealth` with an active threat, or a crowd of critical threats against a weakened agent).
+- The target is chosen by score, not distance, and is kept: a challenger must lead by `switchMargin` after `targetMinHold` seconds; an invalid / ineligible / unseen target is dropped at once.
+- `StratThreatReport::response`: Monitor, Defend, Engage, RequestAssistance, ChangeTarget, Disengage, Relocate, Retreat, SuspendObjective. Engage needs a positive advantage (health, resources, personality vs danger); a calm target is not engaged while an important objective runs. Responses are held `responseHold` seconds unless the threat escalates. `suspendObjective` is advisory: the game submits a Critical flee / defend objective and the manager preempts the job as in Phase 1.
+- A rising level re-evaluates the strategy immediately (`[MasterAI][Threat]` log). The report raises `ctx.threat` and sets `StratFlag::InCombat` for `staleTime` (2 s), so keep calling `AssessThreats` while hostiles are around.
+
+**Personality** (`StratPersonality`, 13 traits clamped to 0.05-0.95; `Preset(StratArchetype)`, `Varied(archetype, seed)`): `brain.SetPersonality(p)`. Traits shift risk tolerance, survival / cost / reward weights, commitment (minimum run time and hysteresis) and the retry allowance, and bias the engage decision. Effects are bounded, so no profile can disable core intelligence.
+
+**Failure analysis.** `StratContext` carries `hasPosition`, `expectMoving`, `x`, `z`; the game calls `brain.ReportEvent(StratEventKind, param)` for navigation requests, collisions, action failed / succeeded, invalid target, unreachable, resource unavailable and state transitions. Categories: NoMovement, RepeatedNavigation, RepeatedCollision, RepeatedAction, ObjectiveTimeout, InvalidTarget, UnavailableResources, ConflictingInstructions, Unreachable, ExcessiveInterruption, StateLoop (thresholds in `StratConfig`; evidence fades over `failureWindow`). On detection the manager records the context (`GetFailureHistory`), applies a temporary score penalty to the failed (objective kind, task kind) pair, retries after a cooldown while alternatives run, and escalates (`StratEnd::Unrecoverable`) when the same category repeats `escalationLimit` times or the failure is unrecoverable (InvalidTarget, Unreachable). Soft categories (ExcessiveInterruption, ConflictingInstructions) only produce a hint and, for interruptions, double commitment for 10 s.
+
+The decision carries `failure`, `recovery` (Repath, Unstick, BackOff, AlternativeAction, Replan, ChooseNewTarget, Replenish, HoldCommitment, BreakLoop), `escalated` and the threat picture (`threatLevel`, `response`, `threatTarget`); `d.changed` is set when a new failure appears. The adapter maps `recovery` onto its existing stall solvers (`SolveMovementStall`, `PlanStreetEdgeRecovery`, `UnstickChoose` ...).
+
+```cpp
+brain.SetPersonality(StratPersonality::Varied(StratArchetype::Cautious, npcId));
+StratThreatEntity seen[2];                       // filled from what this NPC can see / has been told
+brain.AssessThreats(seen, 2, /*alliesNearby*/ false);
+brain.ReportEvent(StratEventKind::Collision);    // from the physics callback of the active task
+StratDecision d = brain.Update(ctx, dt);         // ctx.hasPosition / expectMoving / x / z enable the no-movement check
+if (d.recovery == StratRecovery::Unstick) { /* run the game's unstick manoeuvre */ }
+```
+
+### Phase 3: short-term memory, learning and long-term persistence
+
+**Short-term memory** (`StratShortTermMemory`, inside every manager). Entries (`StratMemoryEntry`: kind, id, position, value, confidence, relevance, time) fade: strength = confidence x relevance x exp(-age / lifetime of the kind); weak entries (< 0.05) are dropped about once a second, and a full memory (64) only forgets something weaker than the newcomer. Remembering the same kind + id refreshes the entry. Kinds and lifetimes: Observation 8 s, Damage 12 s, Target 15 s, Pursuit 30 s, Encounter 40 s, FailedAction 45 s, Instruction 60 s, BlockedRoute 90 s, Visited 120 s. The manager fills it itself (instructions, failed actions, blocked routes from failures, encounters / damage / target changes from `AssessThreats`, pursuit changes, visited places every 5 s); the game may add its own with `Remember(...)`. Query with `RecallMemory(kind, out, cap)` (strongest first), `MemoryCount`, `IsRouteBlocked(x, z, radius)` and `WasVisited(x, z, radius)`.
+
+**Learning store** (`StratLearningStore`, long-term memory and model of ONE scope: game + AI profile + map + difficulty + model version). Each manager owns one; attach a shared one with `brain.AttachLearning(&store)` so every NPC of a profile learns together (the store must outlive the managers; all store methods are thread safe). `brain.SetLearningScope(profile, map, difficulty)` starts a fresh isolated scope.
+
+- *What is learned:* a tabular Q-value per (abstract state, objective kind), Q(s,a) += alpha (R + gamma max Q(s',a') - Q(s,a)). States: 4 threat x 3 health x 3 resources x 4 combat/pursuit flags = 144 (`StratLearningStore::StateIndex`). Up to 16 objective kinds; a full table recycles the least used. The manager reinforces a strategy when a step finishes / fails and when the objective ends (completed, expired, condition failed, retry limit, unrecoverable, incapacitated); cancellation, a missing dependency or a never-satisfied precondition are not the strategy's fault and teach nothing.
+- *Rewards* are per game (`StratRewardConfig`: objective / step complete, time bonus, resource penalty, survival bonus, failure, expired, retry limit, unrecoverable, incapacitated); presets differ for Street Thug and Soldier On. `Configure(StratLearningConfig)` clamps everything.
+- *How it influences decisions:* a bounded score bias, capped at `maxInfluence` (0.15, always below one priority band of 0.25) and scaled by trust (visits / (visits + 5)), so learning reorders similar objectives but never overrides priorities, mandatory rules or Critical survival work. Exploration is a small deterministic bonus (`exploreBonus` / sqrt(1 + visits)) for rarely tried objectives; it is never applied to Critical objectives or when threat >= 0.6.
+- *Statistics:* per objective kind attempts / successes / failures / time / resources / failures by category (`GetActionStats`), recovery success rates (`GetRecoveryStats`), a history of the last 32 experiences with plan vs outcome (`GetHistory`), `Summary()` and `Describe()` for inspection. A `StratExperience` is the learning event: state, action, expected success / time, actual outcome, time, resources, failure category, recovery used, reward, profile.
+- *Controls:* `SetEnabled(false)` disables learning, bias and recording (data is kept); `Reset()` forgets the scope's data; `ExportJson()` / `ImportJson()` for transfer.
+
+**Persistence** (versioned, scoped, checksummed JSON). `Save(path)` writes atomically (temporary file + rename); `Load(path)` returns `StratLoadResult` (Ok, FileMissing, ParseError, BadMagic, VersionMismatch, ScopeMismatch, ChecksumMismatch, Invalid). The whole file is validated (ranges, ids, array sizes, FNV checksum) before anything is replaced, so a corrupted, truncated or foreign file changes nothing. A file of another game / profile / map / difficulty / model version is refused (`ScopeMismatch`): learned behaviour is never transferred between scopes. `SaveAsync(path)` snapshots on the calling thread and writes on a worker; `AutosaveIfDue(path, now, interval)` does that periodically when something changed. `DefaultFilename()` gives `SIALS_g<game>_p<profile>_m<map>_d<difficulty>_v<version>.json`; the game picks the folder (for example the existing config directory).
+
+```cpp
+StratScope scope; scope.game = StratGame::StreetThug; scope.profile = npcProfileId; scope.map = mapId; scope.difficulty = level;
+static StratLearningStore thugLearning(scope);                 // shared by every thug of this profile
+thugLearning.Load(dir + thugLearning.DefaultFilename());        // ScopeMismatch / corrupt file: starts empty, nothing is overwritten
+brain.AttachLearning(&thugLearning);
+// each frame, from a worker or the game loop: periodic asynchronous save
+thugLearning.AutosaveIfDue(dir + thugLearning.DefaultFilename(), gameSeconds, 30.0f);
+```
+
+Learning should only be kept when it demonstrably helps: scenario "Learning improves choices" compares identical agents with learning on and off (one repeated failure versus ten).
+
+### Phase 4: the Street Thug profile (`AIStreetThugBrain`)
+
+A game-independent profile in GamingAI that turns Street Thug facts into strategic objectives, runs them through an `AIStrategyManager` and answers with a goal. The game (`BotStreetThug` in StreetThugBot.inl) only fills `StreetThugFacts` and executes the answer with its existing walking, driving, tactics and combat code; every decision lives in GamingAI.
+
+- **Facts** (`StreetThugFacts`): position, health / ammo fractions, cash, wanted level, time since police saw him, bust progress, `hunted` (the game's own serious-pursuit definition), vehicle / building flags, interacting / fighting, the current job (key, reward, time limit, actionable, done / failed, phase 0 travel / 1 work / 2 leave, running completed count), needs (heal, shop, safehouse distance) and the perceived hostile entities (`StratThreatEntity`, at most 16).
+- **Objectives** (one live objective per kind, resubmitted after a short pause): Job (High; steps travel -> work -> leave, driven by the job phase; reward sets importance, a time limit sets urgency and expiry; waits, never fails, while it has nowhere to go), Pursuit (Critical, cannot be interrupted, waits for `InPursuit`, done when it clears), MildPursuit (VeryHigh, police about but no serious pursuit: an important, urgent job or a bold personality can outweigh it), Heal (VeryHigh, only when near death, the original "hp < 30 %, cash >= 200, safehouse < 120 m, not hunted" rule), Safehouse (Medium), Shopping (Low), Wander (Background, open ended). A survival emergency (threat level 5) outdoors counts as a pursuit.
+- **Goal mapping:** travel / work / leave -> `AIStreetGoal::Objective`, escape -> Evade, safehouse -> Safehouse, shop -> Shopping, otherwise Wander. The game takes the strategic goal only when its goal code can carry it out this frame (an objective needs somewhere to go, shopping needs a shop); otherwise the original `PlanStreetPriority` decides, and it remains the fallback.
+- **Job suspension:** a pursuit preempts the job (state Interrupted, progress, step and executed time kept) and the job resumes at the same task when the pursuit objective completes. A job that expires, fails or is dropped by the game is cancelled (not learned from); a job that vanishes because the completed count went up completes and is learned from; a job that fails strategically (retry limit, timeout) is resubmitted after 20 s.
+- **Pursuit states** (`StreetPursuitState`): Normal, Alert, PursuitDetected, EscapeObjectiveActive, SearchState, Recovery, ResumeJob, Surrendered (bust progress >= 50 %), Captured. Logged as `[MasterAI][Pursuit]`; returned in `StreetThugOrder::pursuit`.
+- **Personality:** thug class -> archetype (Brawler Aggressive, Wheelman Opportunistic, Safecracker Disciplined, Ghost Cautious) with a small deterministic variation per class and difficulty (`PersonalityFor`).
+- **Learning:** scoped by thug class (profile), game mode (map) and difficulty; saved as `Assets/AIHistory/Strategy/SIALS_g1_p<class+1>_m<mode>_d<difficulty>_v1.json` (asynchronously every 30 s when something changed, synchronously on a scope change and at exit). A rejected file (corrupt, wrong version) is renamed to `.rejected` and the thug starts fresh.
+- **Failure recovery:** a recognised failure (for example no movement for 8 s while travelling) sets `StreetThugOrder::replan`, which the game maps onto its existing route-forgetting hook (`g_stBotReplan`). The strategic no-movement check is deliberately patient because the game's own stall solvers act first.
+- **Telemetry:** `brain.Strategy().ReportEvent(...)` is available for collisions, failed actions and the like; the Street Thug adapter does not send any yet.
+
+```cpp
+static AIStreetThugBrain brain;
+brain.SetStorageFolder("Assets/AIHistory/Strategy");             // empty folder = no persistence
+brain.Configure(g.cls, g.diff, g.mode);                           // cheap when nothing changed
+StreetThugFacts f; /* fill from the game */  f.hostiles = seen; f.hostileCount = n;
+StreetThugOrder o = brain.Step(f, dt);                            // o.goal, o.pursuit, o.jobSuspended, o.replan
+if (o.replan) forgetRoute();
+```
+
+### Phase 5: the Soldier On profile (`AISoldierBrain`)
+
+A game-independent profile in GamingAI for the demo soldier. The game (`BotSoldierOn` in SoldierOnUI.inl) reports `SoldierFacts` and applies the returned **focus** to the goal candidates it built itself; walking, shooting, healing and routing stay with its existing code (`PlanDemoGoal`, `DecideDemoCombat`, `PlanNavigationStep`).
+
+- **The wave is the mission.** Objective Mission (High): steps Assault -> Advance. When the game reports the way out is the task (`extracting`: wave clear or tower stair wait) the step advances; a higher wave number means the previous mission was finished, so it completes and is learned from; a lost life fails the running mission once (Incapacitated, with the incapacitated reward) and it restarts.
+- **Survival needs** (each a prioritised objective with its own precondition and done condition): HealCritical (VeryHigh, hp < 42 % and a healing goal exists), ResupplyDry (VeryHigh, every weapon dry and an ammunition goal exists), Heal (Medium, hp < 70 %), Resupply (Medium, ammunition < 35 %), Collect (Low, a useful pick-up exists), Explore (Background, open ended). Moderate needs do not outrank the mission; critical ones do.
+- **Retreat** (Critical, cannot be interrupted): a survival emergency from the threat engine (level 5, e.g. low health under fire) preempts everything, and the mission resumes at the same step afterwards.
+- **Focus** (`SoldierFocus`): Free (the planner is unrestricted: assault, advance, defend, explore), Heal, Resupply, Collect, Retreat. The adapter tags each candidate goal (enemy, healing - a station or a medkit pick-up, ammunition, other pick-up, exploration) and, for a focus other than Free, disables the other kinds, but only when at least one candidate of the allowed kind exists. Retreat disables enemy goals. The focus never invents a goal and never overrides the planner's own survival scoring.
+- **Combat state** (`SoldierCombatState`): Calm, Engaged, Defending, Retreating, Extracting, for HUD and diagnostics.
+- **Mission orders** (`IssueOrder(SoldierMissionOrder)`, `CompleteOrder`, `CancelOrder`): Assault, Collect, Extract or Defend orders from a script, a squad commander, the player or another agent are validated and arbitrated like every objective (priority, authority, duplicates rejected, expiry). Soldier On has no allies, so the adapter issues none and reports `alliesNearby = false`; the API is there for squad games and is covered by a scenario.
+- **Personality:** soldier class -> archetype (Rifleman Disciplined, Assault Aggressive, Heavy Defensive, Recon Cautious, Medic Adaptive, Demolition Reckless), with a small deterministic variation.
+- **Learning:** scoped by class (profile), game mode (map) and wave band (difficulty = (wave - 1) / 25, at most 3); saved as `Assets/AIHistory/Strategy/SIALS_g2_p<class+1>_m<mode>_d<band>_v1.json` like the Street Thug files. Rejected files are renamed `.rejected`.
+- **Failure recovery:** a recognised failure (for example no movement for 10 s while travelling) sets `SoldierOrder::replan`; the adapter then rejects the current planner goal and forgets the route. The strategic no-movement check is patient because the game's own stall watchdog and loiter watch act first.
+
+```cpp
+static AISoldierBrain brain;
+brain.SetStorageFolder("Assets/AIHistory/Strategy");               // empty folder = no persistence
+brain.Configure(g.cls, g.mode, waveBand);                           // cheap when nothing changed
+SoldierFacts f; /* fill from the game */  f.hostiles = seen; f.hostileCount = n;
+SoldierOrder o = brain.Step(f, dt);                                  // o.focus, o.combat, o.replan
+// restrict the game's own goal candidates according to o.focus, then let the planner choose
+```
+
+### Phase 6: prediction, team coordination, and the Space Explorer and Neon Arena profiles
+
+**Predictive intelligence** (`AIStrategyManager::Predict`, public `PredictObjective(id, StratPrediction&)` and `PredictAll`). A bounded look-ahead for the current task of every live objective: fixed arithmetic, no recursion or simulation, at most 8 objectives per evaluation. `StratPrediction` holds the success probability, expected reward, expected resources, time left in the task and in the whole objective, interruption probability, navigation feasibility, expected damage, impact on other waiting objectives, the fraction that fits in the planning horizon and a net value.
+
+- *Success* = the plan's own figure (adjusted for threat and risk tolerance) blended with the learned track record of that objective kind (attempts and wins from the learning store, trusted as attempts / (attempts + 5) x `predictionBlend`) and multiplied by route feasibility (a remembered blocked route within 8 units of the target halves it; each retry costs 15 %, down to 30 %). With no learned data and no route memory it equals the plan's figure, so prediction only changes a decision when it has something to add.
+- *Scoring:* the success estimate replaces the plan's in the utility score. `wImpact` and `wInterrupt` (default 0) can additionally penalise harm to other objectives and the chance of interruption. `predictionHorizon` (30 s) bounds the look-ahead; a 300 s task only counts a tenth.
+- `Explain()` and the diagnostics stay the same; use the prediction for game logic or debug overlays.
+
+**Team coordination** (`AITeamCoordinator`, thread safe, shared by cooperating agents; the managers join with `AttachTeam(&team, memberId)`; the team must outlive them).
+- *Shared knowledge* (`TeamMessage`: kind, source, timestamp, confidence, position, value): observations, threats, assistance requests, navigation difficulties, completions, resources, objectives. Confidence fades with age by kind (observations 8 s, navigation 60 s). `Poll` returns what other members shared since the last poll; `KnownObservations` is the merged picture of hostiles (best entry per entity).
+- *What the manager shares automatically:* hostiles it sees (so team mates can use them), blocked routes found by a failure, a request for assistance when the threat response says so, completions, and a low-resources notice. Once a second it reads the others' messages into its own short-term memory (blocked routes, encounters, assistance requests), trusted by `teamTrust` (0.7) times the faded confidence, and the team's sightings join its threat assessment as suspicious, less trusted entries. Own perception always comes first.
+- *Duplicate prevention:* an instruction with `teamKey != 0` is refused (`Duplicate`) while another member holds an unexpired claim on that key; the claim is released when the objective ends.
+- *Assignment:* `Assign(TeamTask)` gives the work to the best placed member (near, healthy, below 95 % load) and claims it for them; the member turns it into an ordinary Squad instruction with `ApplyTeamAssignments()`, so it still competes on priority and the agent keeps reacting to what is in front of it.
+
+**Space Explorer profile** (`AISpaceBrain`, adapter in `SxMaiPlan`, SysExpMaster.inl). Objectives: Job (High, travel then work, advanced by `jobWorkHere`; a vanished job whose completed count went up completes and is learned from), SeekWork (Medium), Explore (Low), Repair (VeryHigh, hull under 40 % with a haven), Retreat (Critical, a survival emergency from the threat engine), Patrol (Background). The result is a `SpaceOrder` with a focus and four scales (job, work, explore, haven) that the adapter applies to the goal values it hands to `PlanSpaceMission` (a job focus raises the job's goal values by half and mutes exploring to a fifth; repair and retreat raise every station and planet to at least 0.9). The pilot's own policy still chooses the goal, the fight and the evasion. Learning is scoped by ship profile, the system's faction and a band; personalities by ship profile.
+
+**Neon Arena profile** (`AIArenaBrain`, adapter in `BotNeon`, main.cpp). The wave's objective class (hunt, collect geoms, survive) is a High objective that completes when the wave number rises and fails once when a life is lost; near geoms (Medium), pressure (VeryHigh: three or more foes close, one within 3.5 units, a sniper charging) and a survival emergency (Critical) break away. The `ArenaOrder` focus (Hunt, Collect, Survive, Evade) replaces the bot's objective checks in its attraction step (evade pulls nothing, collect always pulls geoms, survive never chases), and the profile also decides **when to bomb**: crowd at or above a limit set by personality (5 by default), or an emergency with a foe within 6 units, then a 1.5 s cooldown. Steering, aiming and avoidance stay with the bot.
+
+All profiles save learning under `Assets/AIHistory/Strategy/` (Soldier On and Street Thug as before; Space Explorer `SIALS_g3_...`, Neon Arena `SIALS_g4_...`), asynchronously and only when something changed, and rename files that fail validation to `.rejected`.
+
+```cpp
+AITeamCoordinator team;                                   // shared by the squad
+a.AttachTeam(&team, 1); b.AttachTeam(&team, 2);
+team.Assign(task, now);                                   // best placed member gets it + the claim
+b.ApplyTeamAssignments();                                 // becomes a Squad instruction on that member
+StratPrediction p; if (brain.Strategy().PredictObjective(id, p)) { /* p.successProb, p.completionTime, p.impactOnOthers ... */ }
+```
+
+### Phase 7: hybrid planning, optimisation and the finishing gaps
+
+The complete architecture, class map, tuning guide and test list are in **Docs/MasterAI-SIALS.md**. This section covers what Phase 7 added.
+
+**GOAP + HTN planner** (`AIStrategicPlanner`). A game registers a library of `StratAction`s (task kind, preconditions and effects over the `StratFlag` bits, cost, task figures) and optionally `StratMethod`s (ordered alternative decompositions of compound tasks). `PlanGoap(flags, goal, banned, depth, nodeBudget)` is a bounded uniform-cost search over the 32-bit world state; `Decompose(compound, flags, banned, depth)` expands an HTN task through its methods in preference order with backtracking. Fixed arrays, no allocation, depth and node limits (`planDepth`, `planNodeBudget`). `AIStrategyManager::SetPlanner` + `SubmitGoal(instruction, goal, compound)` plans and submits the steps; when such an objective's task keeps failing (retry limit, or an unrecoverable failure) the manager excludes the failed action and takes an **alternative plan** (up to `maxReplans`, `[MasterAI][Planner]` log lines) before the objective fails.
+
+**Behaviour trees and state machines.** `StratBehaviourTree` is a small reactive tree (Sequence, Selector, Inverter, Condition over the flags, Action callbacks) re-evaluated from the root every tick. `SetBehaviourTree(tree, callback, user)` makes it monitor the executing objective: Failure is a failed attempt (category RepeatedAction) and goes through the normal recovery. The strategy's own state machines are the task lifecycle (11 states), the pursuit states (Street Thug) and the combat states (Soldier On).
+
+**Optimisation.**
+- *Level of detail* (`StratLod`: Full, Reduced, Minimal, Dormant): `manager.SetLod(lod)` stretches the evaluation interval x1 / x2 / x4 / x8 and lets a distant agent reuse its last threat assessment; the four profile brains have `SetLod` too (their `Step` runs less often and returns the last order in between; the skipped time is passed on, capped at 0.45 s per step, so far agents' strategic clocks run a little slower). `StratLodForDistance(distance)` maps a distance to a level. Events (flag changes, instructions, failures) always evaluate at once.
+- *Frame budget* (`StratEvalBudget`): call `BeginFrame(microseconds)` once per frame, attach with `manager.SetBudget(&budget)`; scheduled evaluations that do not fit are deferred to a later frame (`stats.deferred`), event-driven ones are always allowed. Lock free.
+- *Adaptive throttle*: an evaluation slower than `evalBudgetMicros` (2000 us) stretches the interval up to `throttleMax` (x4) and relaxes again when evaluations are fast (`stats.throttle`).
+- *Worker thread* (`AIStrategyWorker`): `Submit(manager, contextSnapshot, dt)` copies an immutable snapshot, one pending job per manager (a newer snapshot replaces an older one, time steps add up), bounded queue (64), `Flush()`, a deterministic mode that runs inline for repeatable tests. The managers are thread safe on their own (one mutex, microsecond critical sections), so the worker is an opt-in scheduling choice; the shipped adapters call the manager inline because a frame's work is a few microseconds. Flush before destroying managers.
+- *Memory:* everything is fixed size. `MemoryBytes()` reports the size of a manager (it includes its own learning store); give a crowd one shared store per profile (`AttachLearning`) rather than one each.
+- *Profiling:* `GetStats()` (evaluations, deferred, replans, last / average / max evaluation microseconds, throttle) and `DebugReport()`.
+
+**Diagnostics** (`DebugReport()` / `LogReport()`): current objective and task, decision confidence and reason, every live objective with priority, state, score, retries and plan, threat level / response / target, personality, resource state, learning summary, previous failures, evaluation timing and memory use.
+
+**Environmental intelligence.** `Observe(StratObservation)` stores what is known about an entity or event (id, position, time, confidence, visible, classification, associated event bits) in short-term memory; memory kinds Sound (5 s) and Hazard (restricted areas, weather modifiers; 60 s) were added.
+
+**Target selection policies.** `StratThreatConfig::targetPolicy`: 0 balanced (highest threat), 1 weakest first, 2 strongest first, 3 closest first, 4 mission first. The policy adds a bounded preference to the selection score only; threat levels and responses are unchanged, and target commitment (hold time, switch margin) still applies.
+
+**Configuration as JSON.** `ExportConfigJson()` / `ImportConfigJson()` write and read the whole profile (schema `cpge-sials-config/1`); every value is clamped through `Configure`, keys that are absent keep their value.
+
+**External (for example language model) instructions.** `AIStrategyManager::ValidateExternalInstruction(json, registry, ...)` is a pure check: schema `cpge-sials-instruction/1`, unknown keys refused, numbers range checked, objective and task kinds must be in the `StratActionRegistry`, the priority is capped (never Critical), and the source is always `Dialogue` (the lowest authority), whatever the sender claims. `SubmitExternalInstruction` dispatches a validated instruction, but only when `DEFINE_EXT_CMD_SEQUENCE` is defined in Includes.h (otherwise it returns `Disabled`), and it writes an audit record and a log line before dispatching (`GetAudit`). Nothing in the engine requires an external service: it is a development / authoring path only.
+
+**Benchmarks and self test.** `GamingAI::RunStrategyBenchmark` runs a crowd (default 128 agents) at full detail and with level of detail, measures the cost of an `Update`, bytes per agent, and compares learning on against learning off in the same hidden environment. `GamingAI::RunStrategySelfTest(log)` runs every scenario and the benchmark and returns the number of failures (0 = healthy).
+
+```cpp
+AIStrategicPlanner planner; planner.SetActions(lib, n); planner.SetMethods(methods, m);   // once, shared
+brain.SetPlanner(&planner);
+StratCondition goal; goal.set = kLooted;
+brain.SubmitGoal(instruction, goal);                    // GOAP; or SubmitGoal(instruction, {}, kRobCompound) for HTN
+
+StratEvalBudget budget;                                  // once per frame: budget.BeginFrame(1500.0f);
+for (auto& npc : npcs) { npc.brain.SetBudget(&budget); npc.brain.SetLod(StratLodForDistance(npc.distanceToPlayer)); }
+```
+
+All planned phases of the directive are now implemented.
+
+## Hearts policy (Ctrl+Alt+F7)
+`GamingAI::ChooseHeartsCard(const AIHeartsFacts&)` returns the index of the card a computer player plays and `GamingAI::ChooseHeartsPass(const AIHeartsPassFacts&, int out[3])` the three hand indices it passes
+(both static, integer maths, no allocation; GamingAI.h / .cpp beside `ScoreGoMove`). The game (`HeartsCore.inl`, `HtAiPickCard` / `HtAiPickPass`) only reports facts: the cards held, the legal-play bit mask,
+the trick so far, penalty points on the table, the scores, a mask of the cards already played, hearts broken, first trick, the difficulty (0 EASY .. 3 EXPERT) and one random number from the caller. Cards are
+ids `suit * 13 + rank` (clubs, diamonds, spades, hearts); `kHeartsQueenSpades` (36) is Rickety Kate. The policy follows suit as low as the trick allows, dumps Kate and the high hearts / spades when void,
+empties short suits, leads low cards of a safe suit and never leads spades while holding Kate; HARD / EXPERT count the unplayed higher cards and the score pressure grows with the player's own total.
+See `Docs/Hearts-Example-Usage.md`.
 
 ## Space-flight policies: dogfight, landing, avoidance, space command, steady aim, warp (merged 2026-11-19, uncompiled)
 
@@ -1447,3 +1692,23 @@ gamingAI.Cleanup();
 See also `Docs/ThreadManager-Example-Usage.md`, 24 November 2026 section,
 for the full Linux/Android shutdown order and the exit conditions of every
 worker thread.
+
+## Boss firing order and Time Agent policy (2026-12-03, uncompiled)
+* `int GamingAI::ChooseBossPattern(int seed, int turn, int slots)`: which of a boss's `slots` firing patterns turn `turn` uses. Every pattern appears exactly once in each cycle of `slots` turns (an odd stride with no common factor), the start and stride come from the seed, and each cycle begins one slot further on. Squadron Fighter calls it with `level * 16 + kind` and 5 slots; Time Agent with `level * 8 + kind + 3 * boss` and 5 slots.
+* `AICrestaPace` gained `bossFire` (EASY 1.3 .. INSANE 0.6, x 0.85 by area 2000: multiplies the fortress's pause between attacks, the gaps inside bursts and its laser warning) and `bossShot` (0.85 .. 1.36: fortress bullet speed).
+* `AITimePace GamingAI::PlanTimePace(int level, int difficulty)`: Time Agent's pressure over 2000 levels (p = climb / (climb + 150)): enemy speed and turn rate, fire interval, shot speed and aim lead, the sky's cap and arrival gap, the kill quota, extra armour, ace / heavy / formation / missile shares, and the boss's armour, fire, shot speed and flying speed.
+* `AITimeOrder GamingAI::PilotTimeAgent(const AITimeFacts& f)`: the attract-mode plane. Sixteen headings are flown ahead for one second (turning at the plane's turn rate first); the heading whose closest approach to every reported danger stays widest wins, preferring to point at a parachutist, the boss or the nearest enemy. It drops a time bomb when boxed in.
+
+## Time Agent afterburner (2026-12-03, uncompiled)
+`AITimeFacts::boostGauge` reports the afterburner gauge and `AITimeOrder::boost` asks for it: `PilotTimeAgent` lights it when a danger behind the plane is closing within six units, or when even the best heading passes close. `PlanTimePace` caps `foeSpeed` at 8.5 so ordinary fighters never out-run the plane's 9.5 cruise.
+
+## High Rise Agent 2027 (Alt+F3, scene 48 = `kRiseScene`; 2026-12-04, uncompiled)
+The game owns the building, elevators, bullets and drawing; GamingAI owns three pure policies (no state, no allocation). History id `high-rise-agent-2027`; `kAiLastArcadeScene` is now 48.
+* `AIRisePace GamingAI::PlanRisePace(int level, int difficulty)`: building 1 .. 2000 at difficulty 0 .. 3. Pressure p = climb / (climb + 100) rises with every building, so enemy walk speed (capped below the agent's 4.2), fire gap, aim time, bullet speed, crouch-fire share, dodge chance, enemies inside, spawn gap and alarm time all get harder each building; extra hit points start late; enemy kinds unlock at buildings 3, 6, 10, 15 and 25.
+* `AIRiseFoeOrder GamingAI::ChooseRiseFoe(const AIRiseFoeFacts& f, const AIRisePace& pace)`: one security agent. On another floor he takes the stairs (`climb` -1 / +1 at the stair) or a lift (`car` to board it, `rideTo` while riding, `exitCar` at the agent's floor), whichever costs fewer seconds (walk + wait + ride + flights left; each enemy has a hashed liking for lifts so a squad splits); on the agent's floor he faces him, keeps his kind's range, aims (slower in the dark, and blind beyond 4 units when the light is under 0.3), aims only while he is on screen (`onScreen`) and fires once the aim time is met (a LOW shot only after squatting for `pace.squatTime`, reported as `crouchedFor`) - LOW from a crouch at a ducking agent (and by `duckShare`), HIGH at a jumping one - and ducks / jumps the agent's bullets he sees coming with `pace.dodge`. Choices are held for half a second by a hashed roll per enemy id.
+* `AIRiseOrder GamingAI::PilotRise(const AIRiseFacts& f)`: the attract-mode agent. 1 dodge (duck a head-height bullet, jump a knee-height one within 0.45 s); 2 fight the nearest enemy within 13 (turn, crouch and fire; jump-fire to drop a lamp on an enemy standing under it; never crouch on a stair head); 3 objective - the adapter's goal (nearest secret door, then the getaway car), reached by stairs or an elevator, whichever costs fewer seconds (walk + wait + ride + remaining flights), riding a car until it nears the goal floor.
+
+```cpp
+AIRiseFoeFacts F; /* floor, x, kind, face, player floor / x / ducking / airborne / hidden, light, stairs, gun timers, incoming bullets */
+const AIRiseFoeOrder o = gamingAI.ChooseRiseFoe(F, gamingAI.PlanRisePace(level, difficulty));
+```

@@ -19,6 +19,7 @@
    DO NOT INCLUDE THIS FILE!!! THE PROJECT ITSELF SCOPES THIS FILE!
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
+#include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
 #include "VectorAA.h"
@@ -208,6 +209,13 @@ void DX11Renderer::RenderFrame()
                 }
             }
 
+            // RENDER ANGLE, EVERY FRAME (inside the render loop - RenderFrame is entered once and loops while the thread runs):
+            //   a live change from the Video tab (preview / Close restores) rebuilds the frame targets in place, then the canvas sync keeps
+            //   depth / viewport / iOrig on the canvas after any resize or mode switch.  Both are two compares when nothing changed.
+            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();
+            SyncRenderAngleTargets();
+            RenderAngle::SetShown(m_angle);                             // the angle on screen now: the pointer mapping follows it
+
             // STEP 1: Calculate viewport dimensions from the renderer's actual back-buffer size.
             // iOrigWidth/iOrigHeight are set by Resize() and always match the swap-chain back buffer,
             // whether we are in windowed or fullscreen exclusive mode.
@@ -299,8 +307,12 @@ void DX11Renderer::RenderFrame()
             // smoothed delta to the lock-free gate state once per frame.  The
             // gate maintains the start/stop sustain timers from it; the
             // CaptureFrame site below consumes a latched stop request.
+            // Only the MANUAL recorder (screenRecorder: HOME / Game Menu) is
+            // gated in this project: gameplayRecorder is the automatic
+            // high-score archive (ArcadeReplay.inl), which must cover the whole
+            // run however heavy the game is, so it never trips the stop rule.
             RecordingGate::Update(deltaTime, config.myConfig.vectorTargetFps,
-                                  screenRecorder.IsRecording() || gameplayRecorder.IsRecording());
+                                  screenRecorder.IsRecording());
 
             #ifdef __USE_SCRIPT_MANAGER__
                 scriptManager.Update(deltaTime);
@@ -462,6 +474,8 @@ void DX11Renderer::RenderFrame()
                     try {
                         // Start Direct2D rendering session
                         m_d2dRenderTarget->BeginDraw();                  
+                        m_gpu2d = false;                                                    // never carry a GPU 2D bracket over from an interrupted frame
+                        m_g2ClipRects.clear();                                              // (a new Direct2D session starts with no clips)
                         VectorApplyD2DAA(m_d2dRenderTarget.Get());                          // Video settings: Anti-Aliasing for every 2D shape and the text (VectorAA.h)
                     }
                     catch (const std::exception& e) {
@@ -540,49 +554,22 @@ void DX11Renderer::RenderFrame()
                        }
                    }
 
-                   // Optional app-supplied 2D overlay (e.g. a game drawing its vector graphics with MyVectorRender, see VectorRender.h); no-op when unset.
+                   // Optional app-supplied 2D overlay (e.g. the 3D vector demo in main.cpp); no-op when unset.
                    if (gameplayPlaybackActive) RenderIntroMovie();
                    if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
                    // Render FPS display and debug information (if enabled)
+                   // Shared frame counter (SystemInfo.h): ticked every frame so the console /about stays current.
+                   fps = SysDebugFrame(iOrigWidth, iOrigHeight);
+
+                   // F2 debug overlay: version, platform, render system and live values (shared text builder).
                    if (USE_FPS_DISPLAY && config.myConfig.showDebugInfo)
                    {
-                       // Calculate FPS using frame timing
-                       static auto lastFrameTime = std::chrono::steady_clock::now();                            // Last frame timestamp
-                       static auto lastFPSTime = lastFrameTime;                                                 // Last FPS calculation time
-                       static int frameCounter = 0;                                                             // Frame counter for FPS calculation
-
-                       auto currentTime = std::chrono::steady_clock::now();   // Current frame timestamp
-                       float deltaTime = std::chrono::duration<float>(currentTime - lastFrameTime).count();     // Frame delta time
-                       float elapsedForFPS = std::chrono::duration<float>(currentTime - lastFPSTime).count();   // Elapsed time for FPS
-
-                       lastFrameTime = currentTime;                                                             // Update last frame time
-                       frameCounter++;                                                                          // Increment frame counter
-
-                       // Update FPS every second
-                       if (elapsedForFPS >= 1.0f)
-                       {
-                           fps = static_cast<float>(frameCounter) / elapsedForFPS;                              // Calculate FPS
-                           frameCounter = 0;                                                                    // Reset frame counter
-                           lastFPSTime = currentTime;                                                           // Reset FPS timer
-                       }
-
-                       // Build comprehensive debug information string
-                       XMFLOAT3 Coords = myCamera.GetPosition();                                                
-
-                       // Display Relative Information.
-                       std::wstring fpsText = L"FPS: " + std::to_wstring(fps) +                                 
-                           L"\nMOUSE: x" + std::to_wstring(myMouseCoords.x) + L", y" + std::to_wstring(myMouseCoords.y) +
-                           L"\nClient Width: " + std::to_wstring(iOrigWidth) + L", Client Height:" + std::to_wstring(iOrigHeight) +
-                           L"\nCamera X: " + std::to_wstring(Coords.x) + L", Y: " + std::to_wstring(Coords.y) + L", Z: " + std::to_wstring(Coords.z) +
-                           L", Yaw: " + std::to_wstring(myCamera.m_yaw) + L", Pitch: " + std::to_wstring(myCamera.m_pitch) + L"\n" +
-                           L"Global Light Count: " + std::to_wstring(lightsManager.GetLightCount()) + L"\n";    
-
-                       // Font size scaled to resolution — matches console window sizing formula.
-                       const float dbgFontSize = std::clamp(height / 108.0f, 8.0f, 12.0f);
-
-                       // Render debug text in top-left corner
-                       DrawMyText(fpsText, Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), dbgFontSize);
+                       const XMFLOAT3 coords = myCamera.GetPosition();
+                       DrawMyText(SysDebugInfoTextW(myMouseCoords.x, myMouseCoords.y,
+                           coords.x, coords.y, coords.z,
+                           myCamera.m_yaw, myCamera.m_pitch, lightsManager.GetLightCount()),
+                           Vector2(5.0f, 5.0f), MyColor(255, 255, 255, 255), std::clamp(height / 108.0f, 8.0f, 12.0f));
                    }
 
                    // ── Renderer info overlay ─────────────────────────────────────────────
@@ -605,26 +592,7 @@ void DX11Renderer::RenderFrame()
                            const float riFontSize = std::clamp(
                                static_cast<float>(iOrigHeight) / 72.0f, 10.0f, 16.0f);
 
-                           // e.g. "Debug CPGE v0.0.1723 15-06-2026"
-                           static const std::wstring buildDate = []() -> std::wstring {
-                               const char* d = __DATE__; // "Mmm DD YYYY", e.g. "Jun 15 2026"
-                               const char* m = "JanFebMarAprMayJunJulAugSepOctNovDec";
-                               int mon = 1;
-                               for (int i = 0; i < 12; i++) {
-                                   if (d[0]==m[i*3] && d[1]==m[i*3+1] && d[2]==m[i*3+2]) { mon=i+1; break; }
-                               }
-                               int day  = (d[4]==' ') ? (d[5]-'0') : ((d[4]-'0')*10+(d[5]-'0'));
-                               int year = (d[7]-'0')*1000+(d[8]-'0')*100+(d[9]-'0')*10+(d[10]-'0');
-                               wchar_t buf[12];
-                               swprintf_s(buf, 12, L"%02d-%02d-%04d", day, mon, year);
-                               return std::wstring(buf);
-                           }();
-                           const std::wstring riText =
-                               std::wstring(BUILD_TYPE_W L" " RENDERER_NAME_W L" " GAME_NAME_W L" v") +
-                               std::to_wstring(CURRENT_BUILD_VERSION)    + L"." +
-                               std::to_wstring(CURRENT_BUILD_SUBVERSION) + L"." +
-                               std::to_wstring(CURRENT_BUILD)            + L" " +
-                               buildDate;
+                           const std::wstring& riText = SysVersionTagW();
 
                            // Measure actual text dimensions via DirectWrite layout so X and Y
                            // are exactly: X = right edge - textWidth, Y = bottom edge - textHeight.
@@ -798,24 +766,23 @@ void DX11Renderer::RenderFrame()
                    debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[RENDERFRAME] Presenting frame to display");
                #endif
                
-               // 60 fps recording gate (METAL_DESIGN.md §8): if the render
-               // thread's sustained frame time tripped the stop rule, finalise
-               // the file now instead of capturing another frame — recording
-               // yields, the game never drops a frame for the encoder.  One
-               // StopRecording() per recorder, one-shot log; the menu label
-               // flips back via the main loop's ConsumeStateChanged() poll.
-               if (RecordingGate::ConsumeStopRequest())
+               // 60 fps recording gate (METAL_DESIGN.md §8): if the render thread's sustained
+               // frame time tripped the stop rule, finalise the MANUAL recording now (a valid
+               // file, one-shot log; the menu label flips back via the main loop's
+               // ConsumeStateChanged() poll).  The high-score archive (gameplayRecorder) is
+               // deliberately left running - see RecordingGate::Update above.
+               if (RecordingGate::ConsumeStopRequest() && screenRecorder.IsRecording())
                {
-                   if (screenRecorder.IsRecording()) screenRecorder.StopRecording();
-                   if (gameplayRecorder.IsRecording()) gameplayRecorder.StopRecording();
+                   screenRecorder.StopRecording();
                    debug.logLevelMessage(LogLevel::LOG_WARNING, L"[REC] Frame budget exceeded while recording — recording stopped, file finalised.");
                }
-               else
-               {
-                   // Capture back-buffer BEFORE Present so the fully-composed frame is recorded
-                   screenRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
-                    if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
-               }
+               // Render Angle: rotate the finished canvas into the real back buffer first, so both the screen and the
+               // recordings get the rotated picture (no-op at 0 deg).
+               PresentRenderAngle();
+
+               // Capture back-buffer BEFORE Present so the fully-composed frame is recorded
+               screenRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
+                if (gameplayRecorder.IsRecording()) gameplayRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.Get());
 
                // Present frame with VSync setting from configuration
                if (m_swapChain) {

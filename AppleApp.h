@@ -65,6 +65,19 @@ std::filesystem::path GetBundleResourcePath();
 // read-only game data comes from the bundle instead.
 std::string GetWritableDataPath();
 
+// Copies the bundle's Assets/ tree (GetBundleResourcePath()/Assets, staged by
+// Metal/CMakeLists.txt) into GetWritableDataPath()/Assets - the Apple twin of
+// AndroidApp::InstallAssets.  The vector games open and WRITE files by path
+// under the working directory (high scores, replays, AI history, saved games),
+// which a signed, read-only app bundle cannot hold, so the engine runs from the
+// writable copy.  Incremental: a "<size> <relative path>" manifest of the last
+// complete install is kept in .cpge_assets; a file is copied again only when
+// the bundle's copy changed or the installed one is missing, so files the
+// player's runs have rewritten survive every launch.  Called on the engine
+// thread by AppleApp_RunEngine (main.cpp) before anything opens an asset.
+// Returns false if any file could not be copied (the next launch retries).
+bool InstallAssets();
+
 // Content scale factor of the display the window is on (macOS:
 // backingScaleFactor, 1.0 or 2.0 on Retina; iOS: UIScreen.scale, 2.0 or
 // 3.0). 1.0 before Run() or when the window has no screen yet. Points x

@@ -33,6 +33,8 @@
 #endif
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -117,6 +119,9 @@ public:
     // Call this AFTER vkWaitForFences (GPU render done) and BEFORE vkQueuePresentKHR.
     // srcLayout  — image layout after the render pass (typically VK_IMAGE_LAYOUT_PRESENT_SRC_KHR).
     // queueMutex — renderer's queue mutex to serialise one-shot CB submissions.
+    // presentSemaphore / queueFamily — Linux / Android only (asynchronous capture): the semaphore the present will wait
+    // on (the capture submission waits on it and signals it again) and the family of `queue`.  There the caller does
+    // NOT wait for the render fence.  The Windows path ignores both and still needs the render fence wait.
     // (Windows MF path and Linux FFmpeg path share this overload.)
     void CaptureFrame(VkDevice         device,
                       VkPhysicalDevice physDevice,
@@ -127,7 +132,9 @@ public:
                       VkFormat         format,
                       uint32_t         width,
                       uint32_t         height,
-                      std::mutex*      queueMutex = nullptr);
+                      std::mutex*      queueMutex = nullptr,
+                      VkSemaphore      presentSemaphore = VK_NULL_HANDLE,
+                      uint32_t         queueFamily = UINT32_MAX);
 #endif
 
     bool      IsRecording()  const { return m_isRecording.load(); }
@@ -145,7 +152,7 @@ public:
 
 private:
 #if defined(PLATFORM_WINDOWS)
-    void WriteVideoFrame(const BYTE* pData, UINT rowPitch, LONGLONG ts);
+    void WriteVideoFrame(const BYTE* pData, UINT rowPitch, LONGLONG ts, bool swapRedBlue = false);   // swapRedBlue: the source is RGBA
 
     bool InitAudioCapture();
     void AudioCaptureThread();   // handles loopback + inline mic poll (Mixed mode)
@@ -169,15 +176,48 @@ private:
 
     // ---- Renderer-specific capture resources ----
 #if defined(__USE_DIRECTX_12__)
-    // DX12 readback buffer — CPU-readable buffer used to stage the back-buffer pixels.
-    // Lazily created the first time CaptureFrame is called and reused thereafter.
-    ComPtr<ID3D12Resource>  m_dx12ReadbackBuffer;
-    UINT64                  m_dx12ReadbackRowPitch = 0;   // 256-byte-aligned row pitch
-    UINT                    m_dx12ReadbackWidth    = 0;   // Back-buffer width at creation
-    UINT                    m_dx12ReadbackHeight   = 0;   // Back-buffer height at creation
+    // DX12 capture: a small ring of readback buffers.  CaptureFrame only submits the GPU copy and returns; a later
+    // call encodes the slot once the GPU has passed its fence value, so the render thread never waits for the GPU.
+    // Buffers, allocators and lists are created on first use and kept until the recording stops.
+    static constexpr UINT kDx12CaptureSlots = 3;
+    struct Dx12CaptureSlot
+    {
+        ComPtr<ID3D12Resource>            readback;           // CPU-readable copy of the back buffer
+        ComPtr<ID3D12CommandAllocator>    allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        UINT64   fenceValue = 0;                              // the copy is finished when the fence reaches this
+        LONGLONG timestamp = 0;                               // video time of the frame (100 ns units)
+        LONGLONG pausedTicks = 0;                             // pause time already elapsed when it was captured
+        bool     swapRedBlue = false;                         // RGBA back buffer: the encoder wants BGRA
+    };
+    Dx12CaptureSlot      m_dx12Capture[kDx12CaptureSlots];
+    UINT                 m_dx12CaptureNext = 0;               // slot the next capture goes into
+    UINT                 m_dx12CapturePending = 0;            // slots submitted but not yet encoded
+    ComPtr<ID3D12Fence>  m_dx12CaptureFence;
+    HANDLE               m_dx12CaptureEvent = nullptr;
+    UINT64               m_dx12CaptureFenceValue = 0;
+    UINT64               m_dx12ReadbackRowPitch = 0;          // 256-byte-aligned row pitch
+    UINT                 m_dx12ReadbackWidth    = 0;          // frame size the buffers were made for
+    UINT                 m_dx12ReadbackHeight   = 0;
+    void DrainDX12Capture(bool wait);                         // encode finished slots, oldest first (caller holds m_mutex)
     void CleanupDX12Capture();
 #elif defined(__USE_DIRECTX_11__)
-    ComPtr<ID3D11Texture2D> m_stagingTexture;
+    // DX11 capture: a small ring of staging textures.  CaptureFrame only queues the copy; a later call encodes a slot
+    // once it can be mapped without waiting, so the render thread never stalls on the graphics card.
+    static constexpr UINT kDx11CaptureSlots = 3;
+    struct Dx11CaptureSlot
+    {
+        ComPtr<ID3D11Texture2D> staging;                      // made on first use, kept until the recording stops
+        LONGLONG timestamp = 0;                               // video time of the frame (100 ns units)
+        LONGLONG pausedTicks = 0;                             // pause time already elapsed when it was captured
+    };
+    Dx11CaptureSlot             m_dx11Capture[kDx11CaptureSlots];
+    UINT                        m_dx11CaptureNext = 0;        // slot the next capture goes into
+    UINT                        m_dx11CapturePending = 0;     // slots copied but not yet encoded
+    ComPtr<ID3D11DeviceContext> m_dx11CaptureContext;         // the immediate context the copies went to
+    DWORD                       m_dx11CaptureThread = 0;      // and the only thread that may use it
+    void DrainDX11Capture(bool wait);                         // encode finished slots, oldest first (caller holds m_mutex)
+    void CleanupDX11Capture();
 #elif defined(__USE_OPENGL__) && defined(PLATFORM_WINDOWS)
     // glReadPixels pixel buffer — resized lazily inside CaptureFrame
     std::vector<BYTE> m_glPixelBuffer;
@@ -294,21 +334,70 @@ private:
     void* m_mediacodec = nullptr;
 
     // Renderer capture resources (Linux/Android, per renderer).
+    // Both renderers read frames back asynchronously: CaptureFrame only asks the graphics card for a copy, and a
+    // later call hands the finished pixels to the encoder thread.
 #if defined(__USE_OPENGL__)
-    // glReadPixels pixel buffer -- resized lazily inside CaptureFrame
-    std::vector<BYTE> m_glPixelBuffer;
-    UINT              m_glCaptureWidth  = 0;
-    UINT              m_glCaptureHeight = 0;
+    // Pixel pack buffers + fences (GL objects: created, used and deleted only inside CaptureFrame, on the GL thread).
+    static constexpr uint32_t kGlCaptureSlots = 3;
+    struct GlCaptureSlot
+    {
+        uint32_t buffer = 0;                                  // GL buffer name
+        void*    fence = nullptr;                             // GLsync of the pending read-back
+        uint32_t width = 0, height = 0;                       // size the buffer was made for
+        LONGLONG timestamp = 0;                               // video time of the frame (100 ns units)
+    };
+    GlCaptureSlot     m_glCapture[kGlCaptureSlots];
+    uint32_t          m_glCaptureNext = 0;
+    uint32_t          m_glCapturePending = 0;
+    std::atomic<bool> m_glCaptureReset{ true };               // set when a recording ends: stale slots are dropped by the next CaptureFrame
+    void DrainGLCapture();
+    void ResetGLCapture();
 #endif
 #if defined(__USE_VULKAN__)
-    VkBuffer        m_vkStagingBuffer  = VK_NULL_HANDLE;
-    VkDeviceMemory  m_vkStagingMemory  = VK_NULL_HANDLE;
-    void*           m_vkStagingMapped  = nullptr;
-    uint32_t        m_vkStagingWidth   = 0;
-    uint32_t        m_vkStagingHeight  = 0;
+    static constexpr uint32_t kVkCaptureSlots = 3;
+    struct VkCaptureSlot
+    {
+        VkBuffer        buffer = VK_NULL_HANDLE;
+        VkDeviceMemory  memory = VK_NULL_HANDLE;
+        void*           mapped = nullptr;                     // mapped for the buffer's whole life
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence         fence = VK_NULL_HANDLE;               // signals when the copy is finished
+        LONGLONG        timestamp = 0;
+        bool            swapRedBlue = false;                  // RGBA swap chain: the encoders want BGRA
+    };
+    VkCaptureSlot   m_vkCapture[kVkCaptureSlots];
+    uint32_t        m_vkCaptureNext = 0;
+    uint32_t        m_vkCapturePending = 0;
+    VkCommandPool   m_vkCapturePool = VK_NULL_HANDLE;         // the recorder's own pool (freed with the slots)
+    uint32_t        m_vkCaptureWidth  = 0;
+    uint32_t        m_vkCaptureHeight = 0;
     VkDevice        m_vkDevice         = VK_NULL_HANDLE;
+    void DrainVulkanCapture(bool wait);                       // hand finished copies to the encoder (caller holds m_mutex)
     void CleanupVulkanCapture();
 #endif
+
+    // Encoder thread: colour conversion, scaling and encoding happen here, never on the render thread.  A bounded ring
+    // of reused pixel buffers; when it is full the new frame is dropped (the video keeps its timing).
+    static constexpr int kRecEncodeSlots = 4;
+    struct RecEncodeFrame
+    {
+        std::vector<uint8_t> pixels;                          // tightly packed, top row first
+        uint32_t width = 0, height = 0;
+        LONGLONG timestamp = 0;
+        bool swapRedBlue = false;
+    };
+    RecEncodeFrame          m_recFrame[kRecEncodeSlots];
+    int                     m_recHead = 0;                    // oldest queued frame
+    int                     m_recCount = 0;                   // queued frames (including the one being encoded)
+    bool                    m_recQuit = false;
+    std::mutex              m_recMutex;                       // guards head / count / quit only
+    std::condition_variable m_recSignal;
+    std::thread             m_recThread;
+    // Caller holds m_mutex.  `wait` blocks for a free buffer instead of dropping (used while stopping).
+    void QueueVideoFrame(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t rowPitch,
+                         LONGLONG ts100ns, bool swapRedBlue, bool bottomRowFirst, bool wait);
+    void RecEncodeLoop();
+    void StopEncodeThread();                                  // encodes what is queued, then joins
 
     // Wall-clock recording clock (std::chrono replaces the Windows QPC
     // members, which do not exist on Linux). m_lastVideoTime throttles
@@ -323,8 +412,9 @@ private:
     struct AudioTapQueue { std::mutex mutex; std::vector<int16_t> pcm; };
     std::shared_ptr<AudioTapQueue> m_audioTapQueue;
 
-    // FFmpeg helpers (ScreenRecorder.cpp, Linux/Android only). The caller
-    // must hold m_mutex. ts100ns is a timestamp in MF 100-ns units
+    // FFmpeg helpers (ScreenRecorder.cpp, Linux/Android only). While frames
+    // are queued only the encoder thread calls them; otherwise the caller
+    // holds m_mutex after StopEncodeThread(). ts100ns is a timestamp in MF 100-ns units
     // relative to the recording start, matching the Windows path.
     void WriteVideoFrameFFmpeg(const uint8_t* bgra, uint32_t width, uint32_t height, uint32_t rowPitch, LONGLONG ts100ns);
     void WriteAudioFramesFFmpeg(bool flush = false);

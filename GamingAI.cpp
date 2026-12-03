@@ -4,6 +4,7 @@
 // -------------------------------------------------------------------------------------------------------------
 
 #include "Includes.h"
+#include "MyRandomizer.h"             // the engine's random streams
 #include "GamingAI.h"
 #include "ThreadLockHelper.h"
 #include "MathPrecalculation.h"
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 // External references required by the GamingAI system
 extern Debug debug;
@@ -96,6 +98,7 @@ public:
     size_t commandHead = 0, commandSize = 0, awaitingAudit = 0;
     std::atomic<bool> healthy{ true }, ready{ false }, adapt{ true };
     std::atomic<uint64_t> dropped{ 0 }, nextSequence{ 1 }, nextEvent{ 1 };
+    std::atomic<uint64_t> discarded{ 0 };                 // id of a session abandoned as INCOMPLETE (shutdown / game switch): the worker builds no session summary and no checkpoint for it
     const int64_t bootUtc = Now();
     const uint64_t writer = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     uint64_t unverifiedRecordings = 0;
@@ -112,6 +115,9 @@ public:
     Session working;
     std::vector<Session> sessions;
     std::unordered_map<uint64_t, AIGameStrategy> strategies, demoStrategies;
+    // Low-cost live profiles are updated from value-only frames and consumed
+    // by strategy lookup without file IO or model traversal on the game path.
+    std::array<AIGameStrategy, 64> liveHumanStrategies{}, liveDemoStrategies{};
     // One outstanding recovery job bounds both work and memory. The render
     // thread uses try-locks; it keeps its safe local planner while waiting.
     std::mutex recoveryMutex;
@@ -158,7 +164,7 @@ public:
         std::lock_guard<std::mutex> lock(recoveryMutex);
         if (recoveryBusy && recoveryJob.plan.request==plan.request) { recoveryReply=plan; recoveryReady=true; }
     }
-    std::array<AIBoardStatus,3> boardStatus;
+    std::array<AIBoardStatus,4> boardStatus;           // Chess, 3D Chess, Xiangqi, Go (see GamingAI::BoardSlot)
     // 2048 fixed slots exceed the 800 boss encounters possible in a 1000-wave run.
     // Open addressing avoids a heap allocation on every boss death.
     std::array<uint64_t,2048> defeated{};
@@ -187,9 +193,13 @@ public:
         static constexpr const char* ids[] = {"asteroids","guardian","scoptiliptic","scramble","chomper","planet-assault",
             "neon-arena","trench-run","voxel-guard","chomper-3d","marble-madness","jumpman","gyrospace","dungeon",
             "spiral-tunnel","morpheous","dominion","project-x","space-spartans","incoming","stix","tempest","battle-zone",
-            "tutankham","decention","burger-master","dungeon-crawl","racing","chess","chess-3d","xiangqi","soldier-on"};
-        return scene >= 5 && scene <= 36 ? ids[scene-5] : "engine";
+            "tutankham","decention","burger-master","dungeon-crawl","racing","chess","chess-3d","xiangqi","soldier-on","street-thug","system-explorer",
+            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027"};
+        static_assert(sizeof(ids)/sizeof(ids[0]) == kAiLastArcadeScene-4, "every arcade scene needs a history id");
+        return scene >= 5 && scene <= kAiLastArcadeScene ? ids[scene-5] : "engine";
     }
+    // Scenes added after System Explorer (39 onward) were once recorded under the placeholder id "engine": those files must stay readable.
+    static bool KnownGameId(const nlohmann::json& id, int scene) { return id == GameId(scene) || (scene > 38 && scene <= kAiLastArcadeScene && id == "engine"); }
     static nlohmann::json FrameLayout() {
         return {"dt","score","lives","wave","mode","x","y","moveX","moveY","aimX","aimY","buttons","playing",
             "hasPosition","over","complete","floor","area","height","health","armour","weapon","ammo","hostiles","cursorX","cursorY","actions","playback",
@@ -211,7 +221,7 @@ public:
         try {
             const int scene = value.at("scene").get<int>(), player = value.at("player").get<int>();
             if (value.at("schema") != 2 || value.at("format") != "CPGE.GamingAI" || value.at("systemId") != "CPGE2026-Vectors"
-                || (expectedScene >= 0 && scene != expectedScene) || value.at("gameId") != GameId(scene)
+                || (expectedScene >= 0 && scene != expectedScene) || !KnownGameId(value.at("gameId"), scene)
                 || value.at("source") != (value.at("demo").get<bool>() ? "demo" : "human")
                 || !value.at("build").is_array() || value.at("build").size() != 3) return false;
             const std::string type = value.at("recordType").get<std::string>();
@@ -221,7 +231,7 @@ public:
             if ((type == "session" || type == "journal-header") && value.at("frameLayout") != FrameLayout()) return false;
             if (type == "session") {
                 const double seconds = value.at("seconds").get<double>();
-                if (scene < 5 || scene > 36 || !value.at("id").get<uint64_t>() || value.at("endUtcMs").get<int64_t>() < value.at("startUtcMs").get<int64_t>()
+                if (scene < 5 || scene > kAiLastArcadeScene ||!value.at("id").get<uint64_t>() || value.at("endUtcMs").get<int64_t>() < value.at("startUtcMs").get<int64_t>()
                     || !std::isfinite(seconds) || seconds < 0) return false;
             } else if (type == "event") {
                 if (!value.at("eventOrder").get<uint64_t>()) return false;
@@ -274,6 +284,16 @@ public:
         const auto& table = demo ? demoStrategies : strategies;
         const auto it = table.find(Key(s,p));
         if (it != table.end()) result = it->second;
+        if (s >= 0 && s < 64) {
+            const AIGameStrategy& live = (demo ? liveDemoStrategies : liveHumanStrategies)[s];
+            if (live.ready) {
+                result.aggression = (std::clamp)(result.aggression * 0.65f + live.aggression * 0.35f, 0.0f, 1.0f);
+                result.avoidance = (std::clamp)(result.avoidance * 0.65f + live.avoidance * 0.35f, 0.0f, 1.0f);
+                result.predictionSeconds = (std::max)(result.predictionSeconds, live.predictionSeconds);
+                result.preferredRange = (std::clamp)(result.preferredRange * 0.65f + live.preferredRange * 0.35f, 4.0f, 40.0f);
+                result.ready = true;
+            }
+        }
         // Autonomous demos always consume core advice. The adaptation setting
         // controls human challenge adjustment, not the selected demo controller.
         if (!demo && !adapt.load()) {
@@ -325,6 +345,20 @@ public:
     }
     void Observe(AIGameFrame frame) {
         last = frame;
+        if (frame.scene >= 0 && frame.scene < 64) {
+            std::lock_guard<std::mutex> lock(cacheMutex);
+            AIGameStrategy& live = (frame.demo ? liveDemoStrategies : liveHumanStrategies)[frame.scene];
+            const float dt = (std::clamp)(frame.dt, 0.0f, 0.25f);
+            const float movement = (std::clamp)(std::sqrt(frame.moveX * frame.moveX + frame.moveY * frame.moveY), 0.0f, 1.0f);
+            const float firing = (frame.buttons & 1u) ? 1.0f : 0.0f;
+            const float danger = (std::clamp)(frame.danger, 0.0f, 1.0f);
+            const float weight = (std::clamp)(0.02f + dt * 0.08f, 0.02f, 0.08f);
+            if (!live.ready) { live = AIGameStrategy(); live.ready = true; }
+            live.aggression += (0.30f + movement * 0.20f + firing * 0.35f - live.aggression) * weight;
+            live.avoidance += (0.35f + danger * 0.55f + (1.0f - movement) * 0.10f - live.avoidance) * weight;
+            live.predictionSeconds += ((std::clamp)(0.08f + movement * 0.18f, 0.0f, 0.30f) - live.predictionSeconds) * weight;
+            if (frame.hostiles > 0) live.preferredRange += (14.0f + danger * 8.0f - live.preferredRange) * weight;
+        }
         if (frame.replay.valid && frame.scene>=0 && frame.scene<64) live[frame.scene][frame.demo?1:0]=frame.replay;
         if (record && session && active) { Event e = Make(Update); Push(e); }
         if (frame.complete) Finish(AIGameEnd::Complete);
@@ -387,9 +421,22 @@ public:
         // Write a sibling first; preserve the previous snapshot until it is complete.
         auto temp = path; temp += ".tmp";
         { std::ofstream out(temp,std::ios::binary|std::ios::trunc); out << value.dump(2); out.flush(); if (!out) throw std::runtime_error("AI history write failed"); }
+        // Replacing the snapshot can fail for a moment on Windows when something else has the file open (a virus scanner, a script reading the history).  That used to THROW out of the worker and
+        // the whole game closed with "History IO failed".  Now every filesystem step uses error codes, the replacement is retried a few times, a half-done swap is put back, and if the file
+        // stays locked the previous snapshot is simply kept (the temp file is replaced by the next write): a locked history file is never a reason to stop the game.
         std::error_code ec; auto old=path; old += ".previous";
-        if (std::filesystem::exists(path)) { std::filesystem::remove(old,ec); std::filesystem::rename(path,old); }
-        std::filesystem::rename(temp,path); std::filesystem::remove(old,ec);
+        for (int attempt=0; attempt<4; ++attempt)
+        {
+            ec.clear();
+            if (std::filesystem::exists(path,ec)) {
+                std::filesystem::remove(old,ec); ec.clear(); std::filesystem::rename(path,old,ec);
+                if (ec) { std::this_thread::sleep_for(std::chrono::milliseconds(15)); continue; }
+            }
+            ec.clear(); std::filesystem::rename(temp,path,ec);
+            if (!ec) { std::filesystem::remove(old,ec); return; }
+            std::error_code back; if (!std::filesystem::exists(path,back) && std::filesystem::exists(old,back)) std::filesystem::rename(old,path,back);       // put the previous snapshot back
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
     }
     void Rebuild() {
         const int64_t now=Now();
@@ -426,7 +473,7 @@ public:
                        {"result","RecordGameCommandResult(sequence,applied)"},{"reset","NotifyGameReset()"},{"boardStrategy","RequestBoardStrategy"},{"boardOrder","OrderBoardMoves"},
                        {"boardSuggestion","AcknowledgeBoardSuggestion"},{"boardCommit","RecordBoardMove"},{"boardStatus","GetBoardStatus"},
                        {"planning","PlanNavigationStep"},{"demoGoal","PlanDemoGoal"},{"demoSeparation","PlanDemoSeparation"},{"demoView","DemoViewMode"},{"demoPerformance","ObserveDemoPerformance"},{"demoTimeLimit","DemoTimeLimit"},{"boundary","NavigationStepAllowed"},{"encounter","RecordEncounterDefeat"},{"threatBudget","SelectThreatBudget"}}},
-            {"commands",{"pause","resume","restart","aggression"}},{"capabilities",{"session-history","startup-recall","restart-countdown","movement-planning","demo-contact-separation","demo-goal-outcome-feedback","demo-camera-choice","bounded-prediction","blast-falloff","boss-area-no-respawn","1000-floor-campaigns","jumpman-threat-budget","slow-tracked-tanks","supply-map-markers","outdoor-border-keepaway","lava-shore-avoidance","input-and-pointer-telemetry","chess-strategy-exchange","board-suggestion-acknowledgement","legal-move-commit-trace"}},
+            {"commands",{"pause","resume","restart","aggression"}},{"capabilities",{"session-history","startup-recall","restart-countdown","movement-planning","demo-contact-separation","demo-goal-outcome-feedback","demo-camera-choice","bounded-prediction","blast-falloff","boss-area-no-respawn","1000-floor-campaigns","jumpman-threat-budget","slow-tracked-tanks","supply-map-markers","outdoor-border-keepaway","lava-shore-avoidance","input-and-pointer-telemetry","chess-strategy-exchange","board-suggestion-acknowledgement","legal-move-commit-trace","dominion-defense-aware-commander"}},
             {"recordingSchema",2},{"requiredHumanAndDemoRecording",true},{"skippedUnverifiedRecordings",unverifiedRecordings},{"profiles",nlohmann::json::array()},{"demoProfiles",nlohmann::json::array()}};
         for (const auto& entry:result) { const auto& r=entry.second; lookup["profiles"].push_back({{"scene",static_cast<uint32_t>(entry.first)},{"player",entry.first>>32},{"games",r.sessions},{"last72hGames",r.recentSessions},
             {"bestRecentScore",r.recentScore},{"aggression",r.aggression},{"leadSeconds",r.predictionSeconds},{"preferredRange",r.preferredRange},{"avoidance",r.avoidance},{"boardCaptureRate",r.boardCaptureRate},{"boardCentreRate",r.boardCentreRate}}); }
@@ -574,6 +621,7 @@ public:
         // A failed batch flush is rewritten with the same event identity. Apply
         // counters and command side effects once, even if its journal row repeats.
         if (e.order<=lastAppliedEvent) return;
+        if (e.session && e.session==discarded.load()) { lastAppliedEvent=e.order; return; }      // an abandoned run: its events stay in the audit journal only; nothing is built from them
         if (e.kind==InventoryDirective) WriteJson(directory/"action-directive.json",row);
         if (e.kind==InventoryResult) WriteJson(directory/"action-result.json",row);
         if (e.kind==RecoveryRequest || e.kind==RecoveryResult) WriteJson(directory/"recovery-state.json",row);
@@ -678,6 +726,7 @@ public:
         }
         retryCount=retryOffset=0;
         ProcessRecovery();
+        if (working.id && working.id==discarded.load()) { working=Session(); std::error_code ec; std::filesystem::remove(directory/"active.json",ec); }       // abandoned: drop the half-built session and its checkpoint
         if (working.id && Now()-lastCheckpoint>=1000) { working.traceComplete=working.traceComplete && dropped.load()==working.startDrops; WriteJson(directory/"active.json",Summary(working,false,0)); lastCheckpoint=Now(); }
         if (Now()-lastPrune>=60000) Prune();
         #if defined(DEFINE_EXT_CMD_SEQUENCE)
@@ -827,41 +876,111 @@ bool GamingAI::GetReplayContext(int scene, bool demo, AIReplayContext& out) cons
 // The core's answer to "the demo has not progressed". Escalation is time based and bounded; the adapter only executes it (cache refresh, a short held input pulse). The probe directions
 // walk round a 16-point circle with a stride that is coprime to 16, so successive pulses go to different headings instead of repeating one blocked move.
 AIDemoUnstick GamingAI::ObserveDemoStall(AIDemoWatchdog& w, float dt, bool playing, bool hasPosition, float x, float y,
-    int score, int lives, int wave, float& dirX, float& dirY) {
+    int score, int lives, int wave, float preferredX, float preferredY, float& dirX, float& dirY) {
     dirX=dirY=0.0f;
     if (!playing || !hasPosition || !(dt>0.0f) || !std::isfinite(x) || !std::isfinite(y)) { w.idle=0.0f; w.hold=0.0f; return AIDemoUnstick::None; }
     dt=(std::min)(dt,0.25f);
     const bool scored=score!=w.score || lives!=w.lives || wave!=w.wave;
     const float moved=std::hypot(x-w.anchorX,y-w.anchorY);
-    if (!w.anchored || scored || moved>0.75f) {             // real progress: a new anchor and a clean slate
+    // Real progress is a score / lives / wave change or TRAVEL: more than two units from the anchor.  (It used to be 0.75, which a bot rocking back and forth against a wall or an
+    // enemy cleared every second, so the watchdog never fired and the player sat there.)
+    if (!w.anchored || scored || moved>2.0f) {             // real progress: a new anchor and a clean slate
         w.anchored=true; w.score=score; w.lives=lives; w.wave=wave; w.anchorX=x; w.anchorY=y; w.idle=0.0f; w.hold=0.0f; w.strikes=0;
         return AIDemoUnstick::None;
     }
     if (w.hold>0.0f) { w.hold-=dt; dirX=w.dirX; dirY=w.dirY; return AIDemoUnstick::Probe; }
     w.idle+=dt;
-    if (w.strikes==0 && w.idle>=4.0f) { w.strikes=1; return AIDemoUnstick::Refresh; }
-    if (w.strikes>=1 && w.idle>=(w.strikes==1 ? 8.0f : 6.0f)) {
-        const int index=static_cast<int>((w.strikes*5u+3u)%16u); const float angle=static_cast<float>(index)*0.39269908f;       // 2*pi/16
-        w.dirX=std::sin(angle); w.dirY=std::cos(angle); w.hold=0.8f; w.idle=0.0f; ++w.strikes; dirX=w.dirX; dirY=w.dirY;
-        return AIDemoUnstick::Probe;
+    if (w.strikes==0 && w.idle>=1.5f) { w.strikes=1; return AIDemoUnstick::Refresh; }
+    if (w.strikes>=1 && w.idle>=(w.strikes==1 ? 3.0f : 2.0f)) {
+        // The first probe reuses the successful movement trend recalled from old
+        // demo sessions. Further probes scan a 16-heading ring around that base;
+        // stride five visits every heading without repeating a blocked choice.
+        const float preferredLength=std::hypot(preferredX,preferredY);
+        const float base=preferredLength>0.05f ? std::atan2(preferredX,preferredY) : 0.0f;
+        const uint32_t scan=w.strikes-1u;
+        const int index=static_cast<int>((scan*5u)%16u); const float angle=base+static_cast<float>(index)*0.39269908f;       // 2*pi/16
+        w.dirX=std::sin(angle); w.dirY=std::cos(angle); w.hold=0.65f; w.idle=0.0f;
+        dirX=w.dirX; dirY=w.dirY;
+        // After the stick pulses (strikes 1 = refresh, 2 and 3 = probes) a bot that is STILL stuck has nothing left to try by steering, so the verdict becomes Reposition: the adapter puts the
+        // actor on a fresh free spot (a game without that move uses the returned heading as one more probe).  It repeats every 2 s for as long as the stall lasts: there is always a next step.
+        const AIDemoUnstick verdict = (w.strikes>=3) ? AIDemoUnstick::Reposition : AIDemoUnstick::Probe;
+        ++w.strikes;
+        return verdict;
     }
     return AIDemoUnstick::None;
 }
+int GamingAI::ObserveDemoLoiter(AIDemoLoiter& s, float dt, bool playing, float x, float y, int score, int lives, int wave, float radius, float window) {
+    if (!playing || !(dt > 0.0f) || !std::isfinite(x) || !std::isfinite(y)) { s.time = 0.0f; return 0; }
+    dt = (std::min)(dt, 0.25f);
+    const bool scored = score != s.score || lives != s.lives || wave != s.wave;
+    // Real progress (score / lives / wave) or leaving the area re-anchors and forgives earlier directives; otherwise the clock runs.
+    if (!s.anchored || scored || std::hypot(x - s.anchorX, y - s.anchorY) > radius) {
+        s.anchored = true; s.score = score; s.lives = lives; s.wave = wave; s.anchorX = x; s.anchorY = y; s.time = 0.0f; if (scored) s.directives = 0;
+        return 0;
+    }
+    s.time += dt;
+    if (s.time < window) return 0;
+    s.time = 0.0f;                                  // the next check is a full window away: the directive gets time to work
+    return (++s.directives >= 2) ? 2 : 1;           // first a fresh directive, then (still loitering) a forced reposition, repeating
+}
+bool GamingAI::ChooseOpenHeading(const AINavigationCandidate* candidates, int count, float x, float y, uint32_t& cursor, float& dirX, float& dirY) {
+    dirX=dirY=0.0f;
+    if (!candidates || count<=0) return false;
+    int best=-1; float bestDanger=0.0f;
+    for (int k=0;k<count;++k) {
+        const int i=static_cast<int>((cursor+static_cast<uint32_t>(k))%static_cast<uint32_t>(count));
+        const AINavigationCandidate& c=candidates[i];
+        if (!c.clear || !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.danger)) continue;
+        const float dx=c.x-x, dy=c.y-y; if (dx*dx+dy*dy<1.0e-6f) continue;               // the "stand still" candidate is not a way out
+        if (best<0 || c.danger<bestDanger-0.0001f) { best=i; bestDanger=c.danger; }       // strict: ties keep the first in rotation order
+    }
+    if (best<0) return false;
+    const float dx=candidates[best].x-x, dy=candidates[best].y-y, l=std::hypot(dx,dy);
+    dirX=dx/l; dirY=dy/l;
+    cursor=static_cast<uint32_t>((best+5)%count);                                         // the next call starts elsewhere: a different way out if this one fails
+    return true;
+}
 float GamingAI::BoardSearchDeadline(int timeLimitSeconds, bool demo, float unlimitedSeconds) {
-    // Configured searches keep their limit plus slack. The attract demo must never sit visibly undecided: unlimited searches end after at most 8 s and the adapter plays a legal fallback.
+    // Configured searches keep their limit plus slack. The attract demo must never sit visibly undecided: unlimited searches end after at most 4 s and the adapter plays a legal fallback.
     const float configured=timeLimitSeconds>0 ? static_cast<float>(timeLimitSeconds)+3.0f : unlimitedSeconds;
-    return (demo && timeLimitSeconds<=0) ? (std::min)(configured,8.0f) : configured;
+    return (demo && timeLimitSeconds<=0) ? (std::min)(configured,4.0f) : configured;
 }
 void GamingAI::RecordGameUpdate(const AIGameFrame& frame) { if (!m_isInitialized.load() || m_shouldShutdown.load()) return; std::lock_guard<std::mutex> lock(m_gameHistory->lifecycleMutex); m_gameHistory->Observe(frame); }
 void GamingAI::NotifyGameReset() { auto& h=*m_gameHistory; std::lock_guard<std::mutex> lock(h.lifecycleMutex); if (h.scene>=0) { if (!h.resetExpected) h.Start(h.scene,h.player,h.currentDemo); h.resetExpected=false; h.ClearDefeats(); h.Push(h.Make(GameHistory::Reset)); } }
+// An INCOMPLETE run (the program is closing, or the player switched games mid-run) is not kept: no End event is written, so no session summary is saved, and the worker discards the half-built
+// session and its checkpoint (it would otherwise be recovered at the next start as an aborted run and learned from).  Runs that finished normally are unaffected.
+void GamingAI::DiscardGameSession() { std::lock_guard<std::mutex> lock(m_gameHistory->lifecycleMutex); auto& h=*m_gameHistory; if (!h.active) return; h.discarded.store(h.session); h.active=false; }
 void GamingAI::EndGameSession(AIGameEnd reason) { std::lock_guard<std::mutex> lock(m_gameHistory->lifecycleMutex); m_gameHistory->Finish(reason); }
 AIListenerReply GamingAI::RequestGameStrategy(int scene,int player,bool demo) {
     AIListenerReply reply; if (!m_isInitialized.load() || m_shouldShutdown.load()) return reply; reply.strategy=m_gameHistory->Strategy(scene,player,demo);
+    // Blend the persisted profile with the newest bounded worker advice. The
+    // game thread receives a value snapshot and never reads model/history IO.
+    const AITacticalAdvice live = GetTacticalAdvice();
+    if (live.ready) {
+        reply.strategy.aggression = (std::clamp)(reply.strategy.aggression * 0.70f + live.aggression * 0.30f, 0.0f, 1.0f);
+        reply.strategy.avoidance = (std::clamp)(reply.strategy.avoidance * 0.70f + live.avoidance * 0.30f, 0.0f, 1.0f);
+        reply.strategy.predictionSeconds = (std::max)(reply.strategy.predictionSeconds, live.predictionSeconds);
+        reply.strategy.preferredRange = (std::clamp)(reply.strategy.preferredRange * 0.70f + live.preferredRange * 0.30f, 4.0f, 40.0f);
+        reply.strategy.ready = true;
+    }
     GameHistory::Event e; e.kind=GameHistory::Request; e.frame.scene=scene; e.frame.player=player; e.frame.demo=demo;
     reply.sequence=m_gameHistory->nextSequence.fetch_add(1); e.sequence=reply.sequence; e.accepted=true; e.direct=reply.strategy.sessions==0;
     e.policy={reply.strategy.aggression,reply.strategy.avoidance,reply.strategy.predictionSeconds,reply.strategy.preferredRange}; e.learnedSessions=reply.strategy.sessions;
     reply.acknowledged=m_gameHistory->Push(e); reply.direct=reply.strategy.sessions==0;
     return reply;
+}
+AITacticalAdvice GamingAI::GetTacticalAdvice() const {
+    AITacticalAdvice advice;
+    std::lock_guard<std::mutex> lock(m_strategyMutex);
+    advice.version = m_strategyVersion.load(std::memory_order_acquire);
+    advice.aggression = (std::clamp)(m_currentStrategy.aggressionLevel, 0.0f, 1.0f);
+    advice.avoidance = (std::clamp)(1.0f - m_currentStrategy.aggressionLevel * 0.45f
+        + (1.0f - m_currentStrategy.tacticalIntelligence) * 0.25f, 0.0f, 1.0f);
+    advice.predictionSeconds = (std::clamp)(m_currentStrategy.predictionAccuracy * 0.20f, 0.0f, 0.35f);
+    advice.preferredRange = (std::clamp)(m_currentStrategy.engagementRange, 4.0f, 40.0f);
+    advice.confidence = (std::clamp)(m_currentStrategy.predictionAccuracy, 0.0f, 1.0f);
+    advice.ready = m_analysisReady.load(std::memory_order_acquire);
+    return advice;
 }
 bool GamingAI::SubmitExternalGameCommand(int scene,AIGameCommand command,float value,uint64_t sequence,int player) { return m_gameHistory->Submit(scene,command,value,sequence,player); }
 uint64_t GamingAI::RequestGameRecovery(int scene,uint64_t revision,float x,float y,float goalX,float goalY,const AINavigationCandidate* candidates,int count) {
@@ -994,13 +1113,11 @@ void GamingAI::ObserveDemoPerformance(AIDemoPerformance& state, int score, int w
     state.score = score; state.wave = wave; state.lives = lives;
 }
 
-float GamingAI::DemoTimeLimit(const AIDemoPerformance& state, float elapsed, float normalLimit)
+float GamingAI::DemoTimeLimit(int configuredMinutes)
 {
-    // Recent progress and survival justify a longer demonstration. A stalled
-    // run reverts to the existing limit; no demo can extend beyond five minutes.
-    const bool performing = (state.score > 0 || state.wave > 1)
-        && elapsed - state.lastProgress <= 30.0f && elapsed - state.lastLoss >= 12.0f;
-    return performing ? 300.0f : (std::min)(normalLimit, 300.0f);
+    // The player's Demo Play Length decides how long a run lasts; a run still ends early when its game is over.
+    // Stuck demo players are handled separately (ObserveDemoStall).  Bounded to the offered 3 - 60 minutes.
+    return static_cast<float>((std::clamp)(configuredMinutes, 3, 60)) * 60.0f;
 }
 
 int GamingAI::DemoViewMode(float elapsed, const AIGameStrategy& strategy)
@@ -1071,6 +1188,28 @@ void GamingAI::BuildReachability(int width, int height, int start, AITerrainRead
         }
     }
 }
+float GamingAI::ScoreDemoEnemy(const AIDemoEnemyFact& fact) {
+    // A bounded, deterministic priority: immediate damage and attack
+    // readiness dominate, then proximity/closing speed, boss/objective
+    // importance, and finally the fact that the target is actually shootable.
+    // Health is a small tie-breaker so a nearly dead high-risk enemy is not
+    // ignored, while distance can never outweigh an imminent lethal threat.
+    const float d = (std::max)(0.0f, fact.distance);
+    const float range = (std::max)(1.0f, fact.weaponRange);
+    const float proximity = (std::clamp)(1.0f - d / (range * 1.35f), 0.0f, 1.0f);
+    const float closing = (std::clamp)(fact.closingSpeed / 18.0f, 0.0f, 1.0f);
+    const float ready = (std::clamp)(1.0f - fact.attackCooldown / 2.5f, 0.0f, 1.0f);
+    const float damage = (std::clamp)(fact.damage / 100.0f, 0.0f, 2.0f);
+    const float health = (std::clamp)(1.0f - fact.healthFraction, 0.0f, 1.0f);
+    float score = damage * 180.0f + proximity * 120.0f + closing * 90.0f + ready * 110.0f + health * 25.0f;
+    if (fact.boss) score += 260.0f;
+    if (fact.objective) score += 180.0f;
+    if (fact.visible) score += 90.0f;
+    else score -= 65.0f;
+    if (!fact.sameArea) score -= 80.0f;
+    return score;
+}
+
 int GamingAI::PlanDemoGoal(AIDemoPlan& plan, const AIDemoGoal* goals, int count,
     float x, float y, float health, bool needsAmmo, float dt, const AIGameStrategy& strategy) {
     dt = (std::max)(0.0f, (std::min)(dt, 0.25f)); plan.time += dt;
@@ -1097,10 +1236,22 @@ int GamingAI::PlanDemoGoal(AIDemoPlan& plan, const AIDemoGoal* goals, int count,
         const float distance = std::hypot(g.x - x, g.y - y);
         float score = -distance * 0.6f;
         switch (g.kind) {
-        case AIDemoGoalKind::Enemy: score += g.visible && g.sameArea ? 130.0f : 25.0f; break;
-        case AIDemoGoalKind::Supply: score += needsAmmo ? 180.0f : 35.0f; break;
-        case AIDemoGoalKind::Heal: score += health < 0.42f ? 220.0f + plan.damagePressure * 50.0f : -250.0f; break;
-        case AIDemoGoalKind::Collect: score += needsAmmo ? -200.0f : 40.0f; break;
+        case AIDemoGoalKind::Enemy:
+            // Enemy value is an adapter-supplied urgency (for example, a
+            // flamethrower).  It is deliberately ignored while dry: survival
+            // must select ammunition or a retreat, never a melee approach.
+            if (needsAmmo) score -= 320.0f;
+            else score += (g.visible && g.sameArea ? 130.0f : 25.0f) + g.value * (g.visible && g.sameArea ? 180.0f : 90.0f) + g.danger;
+            break;
+        // SURVIVAL PICK-UPS.  A pick-up is weighed by how much the actor needs it (g.value, 0..1: a medkit when hurt, ammunition when low, armour when unarmoured, grenades when few).  A needed
+        // one beats a visible enemy (130): value 1 is worth 40 + 160 = 200 before distance, and when health is low (below one half) the want grows - and below 42 % a really needed one (value over
+        // 0.5) gets another 80 - so a hurt soldier goes for the medkit or the armour instead of trading shots to the end.  A dry weapon still puts ammunition first.
+        case AIDemoGoalKind::Supply: score += needsAmmo ? 180.0f : 35.0f + 110.0f * g.value; break;
+        case AIDemoGoalKind::Heal: score += health < 0.42f ? 220.0f + plan.damagePressure * 50.0f : -250.0f + 300.0f * g.value; break;
+        case AIDemoGoalKind::Collect:
+            if (needsAmmo) score += -200.0f + 220.0f * g.value;
+            else { score += 40.0f + 160.0f * g.value; if (health < 0.5f) score += (0.5f - health) * 240.0f * g.value; if (health < 0.42f && g.value > 0.5f) score += 80.0f; }
+            break;
         case AIDemoGoalKind::Explore: score -= 100.0f; if (distance < 3.0f) score -= 1000.0f; break;
         }
         if (!g.sameArea) score -= 15.0f;
@@ -1113,6 +1264,22 @@ int GamingAI::PlanDemoGoal(AIDemoPlan& plan, const AIDemoGoal* goals, int count,
     }
     return selected;
 }
+
+AIDemoCombatDecision GamingAI::DecideDemoCombat(float healthFraction, bool enemyVisible,
+    bool objectiveCritical, float danger, bool hasUsableItem, bool lowAmmo) {
+    AIDemoCombatDecision out;
+    const float hp = (std::clamp)(healthFraction, 0.0f, 1.0f);
+    out.threat = (std::max)(0.0f, danger);
+    // Survival actions are deliberately decided in the core so Soldier On and
+    // Street Thug cannot drift into different demo-mode priorities.
+    out.useItem = hasUsableItem && (hp < 0.45f || (hp < 0.62f && out.threat > 0.55f));
+    out.evade = out.threat > 0.45f || (hp < 0.32f && enemyVisible);
+    // A critical kill/target objective may still be fought while evading; the
+    // adapter decides the legal movement and weapon execution.
+    out.engage = enemyVisible && !lowAmmo && (objectiveCritical || hp > 0.30f) && !out.useItem;
+    return out;
+}
+
 void GamingAI::PlanGroundVehicle(AIGroundVehicleMemory& memory, const AIGroundVehicleState& state,
     const AINavigationCandidate* candidates, int count, const AICombatThreat* threats, int threatCount) {
     memory.replan = 0.2f; memory.speed = GroundVehicleSpeed(state.baseSpeed, state.level);
@@ -1234,6 +1401,7 @@ GamingAI::GamingAI() :
     m_lastAnalysisTime(std::chrono::steady_clock::now()),               // Set current time as last analysis
     m_currentModelSize(0),                                              // No model data initially
     m_totalAnalysisCount(0),                                            // No analysis operations performed
+    m_strategyVersion(0),                                               // No worker advice published yet
     m_performanceStartTime(std::chrono::steady_clock::now()),           // Set performance monitoring start time
     m_sessionStartTime(std::chrono::steady_clock::now()),               // Set session start time
     m_currentSessionID(1),                                              // Start with session ID 1
@@ -1328,7 +1496,7 @@ bool GamingAI::Initialize(const AIModelConfiguration& config) {
 
         // Initialize AI model data structures
         m_currentAnalysisResult = AIAnalysisResult();                   // Reset analysis results
-        m_currentStrategy = EnemyAIStrategy();                          // Reset strategy
+        { std::lock_guard<std::mutex> lock(m_strategyMutex); m_currentStrategy = EnemyAIStrategy(); m_strategyVersion.fetch_add(1, std::memory_order_release); } // Reset strategy
         m_currentModelSize.store(0);                                    // Reset model size
 
         // Attempt to load existing AI model from disk
@@ -2212,8 +2380,12 @@ AIAnalysisResult GamingAI::ReturnAIAnalysis() {
             debug.logDiagLevelMessage(LogLevel::LOG_WARNING, L"No valid player data - using default difficulty");
         }
 
-        // Copy current enemy strategy recommendations
-        analysisResult.recommendedStrategy = m_currentStrategy;
+        // Copy current enemy strategy recommendations as one synchronized
+        // snapshot; the worker may publish a new strategy concurrently.
+        {
+            std::lock_guard<std::mutex> lock(m_strategyMutex);
+            analysisResult.recommendedStrategy = m_currentStrategy;
+        }
 
         // Generate comprehensive analysis notes
         std::ostringstream notesStream;
@@ -3243,7 +3415,7 @@ void GamingAI::ResetAIModel() {
 
         // Reset current analysis results
         m_currentAnalysisResult = AIAnalysisResult();                   // Reset to default state
-        m_currentStrategy = EnemyAIStrategy();                         // Reset strategy to defaults
+        { std::lock_guard<std::mutex> lock(m_strategyMutex); m_currentStrategy = EnemyAIStrategy(); m_strategyVersion.fetch_add(1, std::memory_order_release); } // Reset strategy to defaults
 
         // Clear AI model data
         m_aiModelData.clear();                                          // Clear model data vector
@@ -3566,7 +3738,7 @@ void GamingAI::AIThreadTasking() {
                 bool processedCommands = false;
                 try { m_gameHistory->Pump(); }
                 catch (...) {
-                    if (m_gameHistory->healthy.exchange(false)) debug.logLevelMessage(LogLevel::LOG_ERROR, L"[CPGE-AI-LISTENER] History IO failed; batch retained for retry.");
+                    if (m_gameHistory->healthy.exchange(false)) debug.logLevelMessage(LogLevel::LOG_WARNING, L"[CPGE-AI-LISTENER] History IO failed; batch retained for retry.");       // (a warning, not an error: the game carries on - an ERROR here popped a dialog and closed it)
                     // Replay the whole unflushed batch; event IDs suppress repeated side effects.
                     m_gameHistory->retryOffset=0;
                     m_gameHistory->journal.close(); m_gameHistory->journalHour=-1;
@@ -4270,7 +4442,11 @@ void GamingAI::GenerateEnemyStrategy() {
         newStrategy.predictionAccuracy = std::clamp(newStrategy.predictionAccuracy, 0.3f, 0.95f);
 
         // Store the new strategy
-        m_currentStrategy = newStrategy;
+        {
+            std::lock_guard<std::mutex> lock(m_strategyMutex);
+            m_currentStrategy = newStrategy;
+            m_strategyVersion.fetch_add(1, std::memory_order_release);
+        }
 
         #if defined(_DEBUG_GAMINGAI_) && defined(_DEBUG)
             debug.logDebugMessage(LogLevel::LOG_INFO,
@@ -5202,7 +5378,7 @@ uint64_t GamingAI::SelectThreatBudget(int count, float pressure, uint32_t seed)
     uint64_t selected = 0;
     for (int i = 0; i < budget; ++i)
     {
-        seed = seed * 1664525u + 1013904223u;
+        MyRandomizer::LcgStep(seed);
         const int j = i + static_cast<int>(seed % static_cast<uint32_t>(count - i));
         std::swap(order[i], order[j]); selected |= uint64_t(1) << order[i];
     }
@@ -5222,12 +5398,465 @@ bool GamingAI::NavigationStepAllowed(float fromX, float fromY, float toX, float 
 // GamingAI supplies strategic move ordering and acknowledges both the proposed
 // move and the move actually committed against the current position hash.
 bool GamingAI::FullBoardStrength(int iq) { return iq >= 160; }
+int GamingAI::BoardSlot(int scene) { return (scene>=33 && scene<=35) ? scene-33 : (scene==kBoardSceneGo ? 3 : -1); }
+// ---- GO policy.  Everything that decides HOW a Go move is valued lives here; the game only measures facts (see AIGoMoveFacts) and searches.
+// The value is built from three layers: (1) tactics that are always true (capture, rescue a group in atari, never fill an own eye, avoid self-atari), (2) the strategic GOAL chosen by
+// RequestBoardStrategy (Develop = opening: corners, sides and star points far from other stones; Initiative = middle game: contact and influence; KingSafety = defend: connect and
+// keep liberties; Endgame = yose: boundary moves where both colours meet) and (3) the opponent's own character (aggression / positional / tactics / endgame / risk) plus what the
+// history has LEARNED about the human (a capture-happy human makes us defend, a centre-hungry one makes us take the edges and corners).  Integer maths only: it runs for hundreds of
+// candidates per search node on the worker thread.
+int GamingAI::ScoreGoMove(const AIBoardPlan& plan, const AIGoMoveFacts& f, const AIGoStyle& st)
+{
+    if (f.isPass) return plan.goal==AIBoardGoal::Endgame ? -20 : -400;           // passing is only worth looking at when the board is settled
+    if (f.fillsOwnEye) return -600;                                              // filling an own eye kills the group's life
+    const int tact=st.tact, aggr=st.aggr, posi=st.posi, endg=st.endg, risk=st.risk;
+    const bool defend=plan.humanCaptureRate>0.30f, edgeHuman=plan.humanCentreRate<0.45f;
+    int v=0;
+    v+=f.captured*(60+tact*40/100);                                              // capturing is always attractive
+    v+=f.ownSaved*((45+tact*30/100)*(defend?13:10)/10);                          // rescuing a group from atari (more so against a human who captures a lot)
+    v+=f.enemyAtari*(20+aggr*25/100+tact*10/100);                                // putting an enemy group in atari
+    if (f.selfAtari && f.captured==0) v-=140-risk*60/100;                        // handing the enemy a capture (the bold ones accept it more often)
+    else if (f.libertiesAfter<=2 && f.captured==0) v-=20;
+    v+=f.connects*(6+(defend?6:0));                                              // joining groups makes them harder to attack
+    if (f.koTake) v-=15;                                                         // retaking a ko right away is rarely best
+    const int line=f.lineFromEdge;
+    switch (plan.goal)
+    {
+    case AIBoardGoal::Develop:                                                   // opening: third / fourth line, star points, empty surroundings
+        v+=(line==3||line==4)?(posi/4+22):(line==2?4:(line==1?-30:6));
+        if (f.starPoint) v+=24;
+        v+=f.emptyAround*(edgeHuman?1:2);
+        if (edgeHuman) v+=static_cast<int>(f.centre*10.0f); else v+=(line<=4?8:0);
+        v-=f.nearEnemy>0&&f.nearOwn==0&&f.emptyAround<10?10:0;
+        break;
+    case AIBoardGoal::Initiative:                                                // middle game: touch the enemy while staying connected to something
+        v+=f.nearEnemy*(3+aggr*4/100)+f.nearOwn*2+static_cast<int>(f.centre*(10.0f+aggr*0.12f));
+        if (line==1) v-=24; else if (line==2) v-=6;
+        break;
+    case AIBoardGoal::KingSafety:                                                // defend: liberties and company
+        v+=f.libertiesAfter*3+f.nearOwn*4+(f.nearEnemy>0?4:0);
+        if (line==1) v-=14;
+        break;
+    default:                                                                     // endgame: boundary moves where the colours meet
+        v+=(f.nearOwn>0&&f.nearEnemy>0)?(18+endg*14/100):(f.nearEnemy>0||f.nearOwn>0?4:-8);
+        if (f.emptyAround>=14) v-=6;
+        break;
+    }
+    return v;
+}
+// Should the AI pass?  When the opponent has just passed, the game ends if our own estimated win rate says we are ahead (otherwise we play on and try to win the count); in the
+// endgame we pass when nothing on the board has a positive priority; the hard cap on the length of a game ends it for good.
+bool GamingAI::ShouldPassGo(const AIBoardPlan& plan, bool opponentPassed, float winRate, int bestPrior, int moveNumber, int boardSize)
+{
+    if (moveNumber>=boardSize*boardSize*2) return true;                          // a game never runs on forever
+    if (opponentPassed) return winRate>=0.55f;
+    return plan.goal==AIBoardGoal::Endgame && bestPrior<=0 && winRate>=0.5f;
+}
+// ---- HEARTS policy.  The game (Hearts*.inl) only reports facts - the legal plays, the trick so far, the scores, which cards are gone - and executes the answer; every decision on HOW
+// a card is valued lives here.  The aim is to take no points: follow suit as low as the trick allows, shed the dangerous cards (queen of spades "Rickety Kate", the high spades, the high
+// hearts) onto other players whenever the rules let us discard, and create voids so that later discards are possible.  Difficulty scales the noise added to every value (EASY plays
+// a random legal card now and then); HARD and EXPERT also count the cards already played to judge whether a card can still be overtaken.  Integer maths only; no allocation.
+namespace
+{
+    inline int HtSuit(int c) { return c / 13; }
+    inline int HtRank(int c) { return c % 13; }
+    inline int HtPts(int c) { return (c == kHeartsJackHearts) ? 5 : ((c / 13 == 3) ? 1 : (c == kHeartsQueenSpades ? 13 : 0)); }      // must match HtPointsOf in HeartsCore.inl
+    // A pseudo-random value in [-amp, +amp] for candidate i, derived from the caller's single random number (golden-ratio stepping spreads the candidates).
+    inline int HtNoise(float base, int i, int amp)
+    {
+        if (amp <= 0) return 0;
+        float n = base + 0.6180339f * static_cast<float>(i + 1); n -= std::floor(n);
+        return static_cast<int>((n - 0.5f) * 2.0f * static_cast<float>(amp));
+    }
+}
+int GamingAI::ChooseHeartsCard(const AIHeartsFacts& f)
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    int suitCount[4] = { 0, 0, 0, 0 }; bool haveQS = false, haveHighSpade = false;
+    for (int i = 0; i < f.handN; ++i)
+    {
+        const int c = f.hand[i]; ++suitCount[HtSuit(c)];
+        if (c == kHeartsQueenSpades) haveQS = true;
+        if (HtSuit(c) == 2 && HtRank(c) >= 11) haveHighSpade = true;
+    }
+    const bool qsGone = ((f.playedMask >> kHeartsQueenSpades) & 1ull) != 0;
+    int curHigh = -1;                                                              // the rank currently winning the trick (led suit only)
+    for (int k = 0; k < f.trickN; ++k) if (HtSuit(f.trick[k]) == f.ledSuit && HtRank(f.trick[k]) > curHigh) curHigh = HtRank(f.trick[k]);
+    const int careful = 10 + f.myScore / 10;                                       // the closer to 101, the more a point costs
+    const int noiseAmp = (level == 0) ? 70 : (level == 1 ? 28 : (level == 2 ? 10 : 0));
+    // EASY blunders: a quarter of its plays are a random legal card.
+    if (level == 0 && f.noise > 0.75f)
+    {
+        int legal[18], ln = 0; for (int i = 0; i < f.handN; ++i) if ((f.legalMask >> i) & 1u) legal[ln++] = i;
+        if (ln > 0) { float n = f.noise * 97.0f; n -= std::floor(n); return legal[static_cast<int>(n * static_cast<float>(ln)) % ln]; }
+    }
+    int best = -1, bestVal = -1000000;
+    for (int i = 0; i < f.handN; ++i)
+    {
+        if (!((f.legalMask >> i) & 1u)) continue;
+        const int c = f.hand[i], s = HtSuit(c), r = HtRank(c), pts = HtPts(c);
+        // how many cards of this suit that are higher than c are still out there (not played, not mine, not in the trick): 0 = nothing can overtake c
+        int higher = 0;
+        if (level >= 2) for (int rr = r + 1; rr < 13; ++rr)
+        {
+            const int id = s * 13 + rr; bool mine = false;
+            for (int j = 0; j < f.handN; ++j) if (f.hand[j] == id) { mine = true; break; }
+            for (int k = 0; k < f.trickN && !mine; ++k) if (f.trick[k] == id) mine = true;
+            if (!mine && !((f.playedMask >> id) & 1ull)) ++higher;
+        }
+        int v = 0;
+        if (f.ledSuit < 0)                                                         // LEADING: low cards of a safe suit; hearts only when forced; spades only if Kate is not a danger to us
+        {
+            if (s == 3) v = 15 - r * 2;
+            else if (s == 2)
+            {
+                v = 55 - r * 3;
+                if (haveQS && !qsGone) v -= 45; else if (haveHighSpade && !qsGone) v -= 15; else if (!qsGone) v += 8;   // a low spade lead can flush Kate out of someone else's hand
+                if (c == kHeartsQueenSpades) v -= 300;
+            }
+            else v = 70 - r * 4 + (suitCount[s] <= 2 ? 6 : 0);
+        }
+        else if (s == f.ledSuit)                                                   // FOLLOWING SUIT
+        {
+            if (r < curHigh)                                                       // cannot win the trick: the highest card that is still safe goes (shed the big ones)
+            {
+                v = 100 + r;
+                if (c == kHeartsQueenSpades) v += 120;                              // Kate under a higher spade: the best moment to be rid of her
+            }
+            else if (f.playersLeft == 0)                                           // last to act and winning: the trick (and its points) is ours for certain
+            {
+                const int take = f.pointsOnTable + pts;
+                v = 60 - take * careful + (take == 0 ? r : 0);
+                if (c == kHeartsQueenSpades) v -= 400;
+            }
+            else                                                                   // winning for now but others may still overtake: dislike points on the table
+            {
+                v = 45 - f.pointsOnTable * 14 - r * 2 - pts * 14;
+                if (c == kHeartsQueenSpades) v -= 400;
+                if (level >= 2) { if (higher == 0) v -= f.pointsOnTable * 10 + 10; else v += (higher > 4 ? 4 : higher) * 3; }
+                if (s == 2 && r >= 11 && !qsGone && !haveQS) v -= 18;              // the ace or king of spades before Kate is out invites her onto us
+            }
+        }
+        else                                                                       // VOID IN THE LED SUIT: discard - Kate first, then the highest hearts, then dangerous or lone cards
+        {
+            if (c == kHeartsQueenSpades) v = 400;
+            else if (s == 3) v = 150 + r * 4 + (c == kHeartsJackHearts ? 60 : 0);       // the 5-point Jack of Hearts is the next thing to dump after Kate
+            else
+            {
+                v = 40 + r * 2;
+                if (level >= 1 && suitCount[s] <= 2) v += 12 - suitCount[s] * 4;   // empty a short suit: more discards later
+                if (s == 2 && r >= 11 && !qsGone) v += 30;                          // the high spades are a liability while Kate is out
+            }
+        }
+        v += HtNoise(f.noise, i, noiseAmp);
+        if (v > bestVal) { bestVal = v; best = i; }
+    }
+    if (best < 0) for (int i = 0; i < f.handN; ++i) if ((f.legalMask >> i) & 1u) { best = i; break; }      // (a policy must always answer)
+    return best < 0 ? 0 : best;
+}
+void GamingAI::ChooseHeartsPass(const AIHeartsPassFacts& f, int out[3])
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    const int noiseAmp = (level == 0) ? 60 : (level == 1 ? 24 : (level == 2 ? 8 : 0));
+    int suitCount[4] = { 0, 0, 0, 0 }; bool haveQS = false;
+    for (int i = 0; i < f.handN; ++i) { ++suitCount[HtSuit(f.hand[i])]; if (f.hand[i] == kHeartsQueenSpades) haveQS = true; }
+    int val[18];
+    for (int i = 0; i < f.handN && i < 18; ++i)
+    {
+        const int c = f.hand[i], s = HtSuit(c), r = HtRank(c); int v;
+        if (c == kHeartsQueenSpades) v = (suitCount[2] >= 5) ? 20 : 200;           // Kate goes unless she is guarded by many low spades
+        else if (s == 2) { v = (r >= 11) ? 80 : (r >= 8 ? 20 : 0); if (suitCount[2] >= 5 && !haveQS) v -= 40; }
+        else if (s == 3) v = (r >= 9) ? 60 + r * 3 + (c == kHeartsJackHearts ? 40 : 0) : (r >= 6 ? 25 : 5);      // high hearts (the Jack of Hearts worst of all) are liabilities, low ones are harmless
+        else v = r * 3 + (suitCount[s] <= 2 ? 35 : 0);                            // high cards, and the cards of a short suit (so the suit can be emptied)
+        val[i] = v + HtNoise(f.noise[i], i, noiseAmp);
+    }
+    bool used[18] = {};
+    for (int k = 0; k < 3; ++k)
+    {
+        int bi = -1;
+        for (int i = 0; i < f.handN && i < 18; ++i) if (!used[i] && (bi < 0 || val[i] > val[bi])) bi = i;
+        out[k] = bi < 0 ? k : bi; if (bi >= 0) used[bi] = true;
+    }
+}
+// ---- DOMINION (RTS) master AI strategy (see AIRtsFacts in GamingAI.h).  Pure and allocation-free: a few small arrays and loops, called about once a second.
+AIRtsPlan GamingAI::PlanRtsStrategy(const AIRtsFacts& f)
+{
+    AIRtsPlan p;
+    const int lv = (std::max)(1, f.level), style = (std::min)((std::max)(f.style, 0), 2), diff = (std::min)((std::max)(f.difficulty, 0), 3);
+    auto cnt = [&](int k) { return f.have[k] + f.building[k]; };
+    // ---- how many of each kind the commander wants at this level (the CITY, the ARSENAL and the DEFENCES) ----
+    int want[kAiRtsBCount] = {};
+    want[kAiRtsExtractor] = (std::min)((std::min)(3 + lv / 2 + (style == 0 ? 1 : 0), 8), cnt(kAiRtsExtractor) + f.freeMines);   // never more than the free mining spots allow
+    want[kAiRtsRefinery]  = (lv >= 2) ? (std::min)(1 + lv / 3, 4) : 0;
+    const bool crowded = f.unitsTotal + 8 >= f.unitCap;                                                       // near the unit limit: supply depots first
+    want[kAiRtsDepot]     = (std::max)((std::min)(lv / 3, 3), crowded ? (std::min)(cnt(kAiRtsDepot) + 1, 6) : 0);
+    want[kAiRtsCityHall]  = (lv >= 3) ? (std::min)(1 + lv / 5, 3) : 0;
+    want[kAiRtsBarracks]  = (std::min)(1 + lv / 2 + (style == 2 ? 1 : 0), 4);
+    want[kAiRtsFactory]   = (std::min)(1 + lv / 3 + (style == 2 ? 1 : 0), 3);
+    want[kAiRtsAirfield]  = (lv >= 2) ? (std::min)(1 + lv / 6, 2) : 0;
+    want[kAiRtsAcademy]   = (lv >= 4) ? 1 : 0;
+    want[kAiRtsHelipad]   = (lv >= 4) ? 1 : 0;
+    // THE NUCLEAR PROGRAMME: from level 2, or late in a first level.  Easy commanders wait until level 4.  A silo needs the tech center, so wanting one pulls the tech center forward.
+    const bool nukeWanted = (diff == 0) ? (lv >= 4) : (lv >= 2 || f.time > RtsNukeHoldSeconds(lv, diff));
+    want[kAiRtsTech]      = (lv >= 4 || nukeWanted) ? 1 : 0;
+    want[kAiRtsSilo]      = nukeWanted ? 1 : 0;
+    // the fourth wave of buildings: heavier defences, three new arsenals and three income buildings
+    want[kAiRtsPillbox]   = (lv >= 2) ? (std::min)(lv / 2 + 1, 4) : 0;
+    want[kAiRtsHowitzer]  = (lv >= 4) ? (std::min)(lv / 4, 2) : 0;
+    want[kAiRtsSam]       = (lv >= 4) ? (std::min)(lv / 5 + (f.enemyAirShare > 0.3f ? 1 : 0), 3) : 0;
+    want[kAiRtsTesla]     = (lv >= 5) ? (std::min)(lv / 5, 3) : 0;
+    want[kAiRtsLaser]     = (lv >= 6) ? (std::min)(lv / 6, 2) : 0;
+    want[kAiRtsSpecOps]   = (lv >= 5) ? 1 : 0;
+    want[kAiRtsMechBay]   = (lv >= 5) ? 1 : 0;
+    want[kAiRtsAirbase]   = (lv >= 7) ? 1 : 0;
+    want[kAiRtsTrade]     = (lv >= 4) ? 1 : 0;
+    want[kAiRtsFoundry]   = (lv >= 4) ? 1 : 0;
+    want[kAiRtsFusion]    = (lv >= 6) ? 1 : 0;
+    want[kAiRtsArmory]    = (lv >= 4) ? (std::min)(1 + lv / 8, 3) : 0;
+    want[kAiRtsHangar]    = (lv >= 6) ? (std::min)(1 + lv / 10, 2) : 0;
+    want[kAiRtsPower]     = (lv >= 3) ? (std::min)(1 + lv / 7, 2) : 0;
+    want[kAiRtsDroneHub]  = (lv >= 5) ? 1 : 0;
+    want[kAiRtsShield]    = (lv >= 5) ? (std::min)(1 + lv / 9 + (f.underThreat ? 1 : 0), 3) : 0;
+    want[kAiRtsSiegeWorks]= (lv >= 6) ? (std::min)(1 + lv / 10, 2) : 0;
+    const int threatBoost = f.underThreat ? 2 : 0, airBoost = (f.enemyAirShare > 0.3f) ? 2 : 0;
+    want[kAiRtsTurret]    = (std::min)(1 + lv + (style == 0 ? 1 : 0) + threatBoost, 8);
+    want[kAiRtsWatch]     = (lv >= 2) ? (std::min)(lv + threatBoost, 6) : 0;
+    want[kAiRtsAABattery] = (std::min)(lv / 2 + airBoost, 5);
+    want[kAiRtsBunker]    = (lv >= 2) ? (std::min)(lv / 2 + threatBoost / 2, 4) : 0;
+    want[kAiRtsMissile]   = (lv >= 5) ? (std::min)(lv / 3, 3) : 0;
+    want[kAiRtsRepair]    = 1;
+    want[kAiRtsHospital]  = (lv >= 3) ? 1 : 0;
+    want[kAiRtsSensor]    = (lv >= 3) ? 1 : 0;
+    // ---- the three investment classes, each an ordered priority list (the first entry with a deficit that can be built is chosen) ----
+    static const int kCity[] = { kAiRtsExtractor, kAiRtsDepot, kAiRtsRefinery, kAiRtsCityHall, kAiRtsPower, kAiRtsTrade, kAiRtsFoundry, kAiRtsFusion };
+    static const int kArs[]  = { kAiRtsBarracks, kAiRtsFactory, kAiRtsAirfield, kAiRtsAcademy, kAiRtsTech, kAiRtsArmory, kAiRtsHelipad, kAiRtsDroneHub, kAiRtsHangar, kAiRtsSiegeWorks, kAiRtsMissile, kAiRtsSpecOps, kAiRtsMechBay, kAiRtsAirbase };
+    static const int kDef[]  = { kAiRtsTurret, kAiRtsBunker, kAiRtsAABattery, kAiRtsWatch, kAiRtsShield, kAiRtsRepair, kAiRtsHospital, kAiRtsSensor,
+                                 kAiRtsPillbox, kAiRtsHowitzer, kAiRtsSam, kAiRtsTesla, kAiRtsLaser };
+    auto deficit = [&](int k) { return (std::max)(0, want[k] - cnt(k)); };
+    float def[3] = { 0, 0, 0 };
+    for (int k : kCity) def[0] += static_cast<float>(deficit(k));
+    for (int k : kArs)  def[1] += static_cast<float>(deficit(k));
+    for (int k : kDef)  def[2] += static_cast<float>(deficit(k));
+    // style weights: the builder invests in the city and the walls, the rusher in the arsenal; a threat at the gates pushes defences up; a full stockpile means "spend it on the army"
+    static const float kW[3][3] = { { 1.5f, 0.8f, 1.1f }, { 1.0f, 1.0f, 1.0f }, { 0.8f, 1.5f, 0.7f } };
+    float score[3];
+    for (int c = 0; c < 3; ++c) score[c] = def[c] * kW[style][c];
+    if (f.underThreat) score[2] *= 3.0f;
+    if (f.gold > 600.0f) score[1] *= 1.4f; else if (f.gold < 90.0f) score[0] *= 1.5f;                          // rich: arm; poor: dig
+    // the opening is fixed: two extractors, then a barracks, whatever the weights say
+    int order[3] = { 0, 1, 2 };
+    if (cnt(kAiRtsExtractor) < 2 && deficit(kAiRtsExtractor) > 0) { order[0] = 0; order[1] = 1; order[2] = 2; }
+    else if (cnt(kAiRtsBarracks) < 1) { order[0] = 1; order[1] = 0; order[2] = 2; }
+    else { for (int a = 0; a < 2; ++a) for (int b = a + 1; b < 3; ++b) if (score[order[b]] > score[order[a]]) std::swap(order[a], order[b]); }
+    const int* lists[3] = { kCity, kArs, kDef };
+    const int  sizes[3] = { static_cast<int>(sizeof(kCity) / sizeof(int)), static_cast<int>(sizeof(kArs) / sizeof(int)), static_cast<int>(sizeof(kDef) / sizeof(int)) };
+    // The silo is dear and would starve in the ordinary priority lists, so it is decided first: build it the moment it can be paid for, otherwise (with the base quiet and an army
+    // standing) put money aside for it.  The same reserve is held while a finished silo waits for its warhead.
+    if (nukeWanted && deficit(kAiRtsSilo) > 0 && f.unlocked[kAiRtsSilo] && !f.blocked[kAiRtsSilo])
+    {
+        if (f.affordable[kAiRtsSilo]) { p.build = kAiRtsSilo; p.focus = 1; }
+        else if (!f.underThreat && f.armyUnits >= 6 && cnt(kAiRtsExtractor) >= 2) { p.reserve = true; p.saving = true; p.focus = 1; }
+    }
+    if (f.siloNeedsWarhead && !f.underThreat && f.armyUnits >= 4) p.reserve = true;
+    for (int oi = 0; oi < 3 && p.build < 0 && !p.saving; ++oi)
+    {
+        const int c = order[oi];
+        for (int i = 0; i < sizes[c]; ++i)
+        {
+            const int k = lists[c][i];
+            if (deficit(k) <= 0 || !f.unlocked[k] || f.blocked[k]) continue;
+            p.focus = c;
+            if (f.affordable[k]) p.build = k; else p.saving = true;                                         // can't pay yet: keep the money rather than spend it on something less important
+            break;
+        }
+    }
+    // ---- when to attack: the army must outweigh what the player is believed to field by a margin that depends on the style and difficulty, and the last wave must be a while ago ----
+    static const float kDiffPow[4] = { 1.25f, 1.0f, 0.85f, 0.7f }, kDiffGap[4] = { 1.3f, 1.0f, 0.85f, 0.7f }, kStyleRatio[3] = { 1.6f, 1.25f, 0.95f };
+    const float floorPower = (30.0f + 22.0f * static_cast<float>(lv)) * kDiffPow[diff];
+    const float required = (std::max)(floorPower, f.enemyPower * kStyleRatio[style] * kDiffPow[diff] + f.enemyDefensePower * 0.85f);
+    const float gap = (std::max)(14.0f, 30.0f - 2.0f * static_cast<float>(lv)) * kDiffGap[diff] * (style == 2 ? 0.8f : (style == 0 ? 1.2f : 1.0f));
+    // STRIKE AT THE EARLIEST MOMENT: nothing marches until the player has been located; the FIRST wave then leaves as soon as a raiding force stands (no waiting period), and later
+    // waves follow after a short regroup.  A weak or crumbling opponent is hit at once with whatever is already enough to hurt.
+    const bool first = f.wavesSent == 0;
+    const bool ready = f.armyUnits >= 3 && f.armyPower >= required * (first ? 0.6f : 1.0f) && (first || f.sinceAttack >= gap);
+    const bool weakFoe = f.armyUnits >= 3 && f.armyPower >= floorPower * 0.5f && f.armyPower >= (f.enemyPower + f.enemyDefensePower * 0.85f) * 1.35f && f.sinceAttack >= gap * 0.5f;
+    const bool opportunity = weakFoe || (f.enemyFortHp < 0.5f && f.armyPower >= required * 0.5f && f.sinceAttack >= gap * 0.4f);
+    p.recall = f.underThreat;
+    p.wantScouts = f.playerFound ? 1 : (lv >= 3 || diff >= 2 ? 3 : 2);
+    p.press = f.playerFound && f.wavesSent > 0;
+    if (f.playerFound && (ready || opportunity) && !(f.underThreat && f.armyPower < required * 1.3f))     // a threat at home delays the wave unless the army is clearly strong enough for both
+    {
+        p.attack = true;
+        p.attackFraction = (f.armyPower >= required * 1.6f || opportunity || style == 2 || f.enemyDefensePower >= required * 0.45f) ? 1.0f : 0.75f; // concentrate the wave to break a known fortified position
+    }
+    p.antiAir = (std::min)(0.6f, 0.1f + f.enemyAirShare * 0.9f);
+    return p;
+}
+
+int GamingAI::PickRtsScoutSector(const AIRtsScoutFacts& f)
+{
+    const float cell = (std::max)(1.0f, f.mapSize) / 8.0f;
+    int best = -1; float bestScore = -1.0e9f;
+    for (int k = 0; k < 64; ++k)
+    {
+        const uint64_t bit = uint64_t(1) << k;
+        if (f.searched & bit) continue;
+        const float x = (static_cast<float>(k % 8) + 0.5f) * cell, z = (static_cast<float>(k / 8) + 0.5f) * cell;
+        const float fromHome = std::hypot(x - f.homeX, z - f.homeZ), fromUnit = std::hypot(x - f.unitX, z - f.unitZ);
+        // Opponents start far from each other, so ground about two thirds of a map away is the most promising; a short trip is preferred; two scouts do not share a sector.
+        float score = -std::fabs(fromHome - 0.68f * f.mapSize) - 0.55f * fromUnit;
+        if (f.claimed & bit) score -= f.mapSize;
+        if (score > bestScore) { bestScore = score; best = k; }
+    }
+    return best;
+}
+
+float GamingAI::RtsIntelSeconds(int level, int difficulty)
+{
+    static const float kIntel[4] = { 420.0f, 270.0f, 200.0f, 140.0f };
+    const int d = (std::min)((std::max)(difficulty, 0), 3);
+    return (std::max)(90.0f, kIntel[d] - 10.0f * static_cast<float>((std::max)(level, 1) - 1));
+}
+
+float GamingAI::RtsNukeHoldSeconds(int level, int difficulty)
+{
+    // Higher levels and harder settings shorten the grace period, never below two minutes.
+    static const float kHold[4] = { 480.0f, 330.0f, 260.0f, 200.0f };
+    const int d = (std::min)((std::max)(difficulty, 0), 3);
+    return (std::max)(120.0f, kHold[d] - 12.0f * static_cast<float>((std::max)(level, 1) - 1));
+}
+
+AIRtsNukePlan GamingAI::PlanRtsNuke(const AIRtsNukeFacts& f)
+{
+    AIRtsNukePlan p;
+    const int n = (std::min)((std::max)(f.count, 0), kAiRtsNukeMax);
+    const float r2 = (std::max)(1.0f, f.radius * f.radius);
+    // Every positive mark is tried as the epicentre.  O(n * n) over at most 160 marks, and only while a warhead is ready (once a second).
+    for (int i = 0; i < n; ++i)
+    {
+        if (f.mark[i].value <= 0.0f) continue;
+        float score = 0.0f;
+        for (int k = 0; k < n; ++k)
+        {
+            const float dx = f.mark[k].x - f.mark[i].x, dz = f.mark[k].z - f.mark[i].z, d2 = dx * dx + dz * dz;
+            if (d2 > r2) continue;
+            // value falls off toward the rim; the commander's own assets weigh half as much again, so it avoids hitting itself
+            const float w = 1.0f - 0.5f * (d2 / r2);
+            score += f.mark[k].value * w * (f.mark[k].value < 0.0f ? 1.5f : 1.0f);
+        }
+        if (score > p.score) { p.score = score; p.x = f.mark[i].x; p.z = f.mark[i].z; }
+    }
+    p.launch = p.score >= 25.0f && f.time >= RtsNukeHoldSeconds(f.level, f.difficulty);
+    return p;
+}
+
+// Unit ids mirror Dominion's RtUnitT enum.  Keeping the mix here means the game adapter only supplies current facts, pays the cost and queues the returned type.
+int GamingAI::PlanRtsProduction(const AIRtsProductionFacts& f)
+{
+    switch (f.producer)
+    {
+    case kAiRtsBarracks:   return (f.rollB < f.antiAir) ? 31 : ((f.rollA < 0.18f) ? 1 : ((f.rollA < 0.43f) ? 8 : 0));   // rocket trooper against aircraft, medic, grenadier, rifleman
+    case kAiRtsSpecOps:    return (f.rollA < 0.40f) ? 32 : ((f.rollA < 0.74f) ? 33 : 34);                              // mortar team, juggernaut, ghost operative
+    case kAiRtsMechBay:    return (f.scouts < 1 || f.rollA < 0.28f) ? 35 : ((f.rollA < 0.74f || !f.hasPower) ? 36 : 37);  // strider, assault walker, titan
+    case kAiRtsAirbase:    return (f.rollA < f.antiAir) ? 43 : ((f.rollB < 0.5f) ? 42 : 44);                           // strike jet, stealth bomber, tank buster
+    case kAiRtsFactory:
+        if (f.scouts < f.wantScouts) return 2;
+        if (f.rollB < f.antiAir * 0.7f) return 12;
+        if (f.enemyDefensePower >= 35.0f && f.rollA < 0.34f) return 4;                                             // artillery outranges most perimeter guns
+        return (f.rollA < 0.30f) ? 3 : ((f.rollA < 0.46f) ? 4 : ((f.rollA < 0.62f) ? 13 : ((f.rollA < 0.78f) ? 27 : (f.hasTech ? 14 : 3))));
+    case kAiRtsAirfield:   return (f.rollA < f.antiAir) ? 5 : ((f.rollB < 0.5f) ? 5 : 6);
+    case kAiRtsAcademy:    return (f.rollA < 0.38f) ? 9 : ((f.rollA < 0.72f) ? 11 : (f.hasPower ? 26 : 9));
+    case kAiRtsHelipad:    return (f.rollA < 0.60f) ? 15 : 21;
+    case kAiRtsHangar:     return (f.rollA < f.antiAir) ? 18 : ((f.rollB < 0.40f) ? 17 : ((f.rollB < 0.70f && f.hasTech) ? 20 : 19));
+    case kAiRtsArmory:     // flame trooper, railgun, machine gunner, tesla tank (needs power), flame tank, laser tank (needs the tech center)
+        if (f.rollB < 0.45f) return (f.hasTech && f.rollA < 0.35f) ? 40 : ((f.hasPower && f.rollA < 0.65f) ? 38 : 39);
+        return (f.hasTech && f.rollA < 0.35f) ? 23 : ((f.rollA < 0.68f) ? 22 : 25);
+    case kAiRtsCityHall:   return (f.workers < 3) ? 7 : ((f.armyUnits < 6) ? 24 : -1);
+    case kAiRtsDroneHub:   return 30;
+    case kAiRtsSiegeWorks: return (f.rollA < 0.40f) ? 28 : ((f.rollA < 0.70f) ? 29 : 41);                              // siege tank, missile crawler, heavy howitzer
+    default:               return -1;
+    }
+}
+
+// ---- BACKGAMMON policy (see AIBackgammonFacts in GamingAI.h).  The game lists the positions every legal turn can end in; this scores them.  Values are scaled by 10 (one pip of race lead = 10).
+// The terms are the classic ones: the pip count (the race), checkers on the bar, exposed blots (weighted by how many opposing checkers could hit them), made points (home board, blocking
+// the opponent's entry, anchors) and primes (an unbroken row of made points).  Weaker levels add noise and count blots less; no allocation, every table is a small stack array. ----
+int GamingAI::EvaluateBackgammon(const AIBgPosition& p, int side, int difficulty)
+{
+    const int level = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    // The position seen from `side`: mine[q] / opp[q] with q = 1..24 numbered so that my checkers move 24 -> 1 and the opponent's move 1 -> 24 (White's own numbering; Black is mirrored).
+    int mine[26] = {}, opp[26] = {};
+    for (int a = 1; a <= 24; ++a)
+    {
+        const int q = (side == 0) ? a : 25 - a, v = (side == 0) ? p.pt[a] : -p.pt[a];
+        if (v > 0) mine[q] = v; else if (v < 0) opp[q] = -v;
+    }
+    const int myBar = p.bar[side], opBar = p.bar[1 - side], myOff = p.off[side], opOff = p.off[1 - side];
+    int myPips = myBar * 25, opPips = opBar * 25, maxMine = myBar > 0 ? 25 : 0, minOpp = opBar > 0 ? 0 : 99;
+    for (int q = 1; q <= 24; ++q)
+    {
+        myPips += mine[q] * q; opPips += opp[q] * (25 - q);
+        if (mine[q] > 0 && q > maxMine) maxMine = q;
+        if (opp[q] > 0 && q < minOpp) minOpp = q;
+    }
+    // Contact: some opposing checker is still behind one of mine (the bar counts as position 0 / 25).  Without contact nothing can be hit, so only the race matters (and it matters twice as much).
+    const bool contact = (minOpp < maxMine);
+    int v = (opPips - myPips) * (contact ? 10 : 20) + (myOff - opOff) * 5;
+    if (!contact) return v;
+    v += opBar * 90 - myBar * 110;                                                  // an opponent on the bar loses time; mine must enter first
+    static const int kBlotCost[4] = { 0, 6, 10, 12 };                              // how much of an exposed blot's risk each level counts (tenths)
+    int run = 0;                                                                    // length of the current row of made points (a prime)
+    for (int q = 1; q <= 24; ++q)
+    {
+        if (mine[q] == 1 && kBlotCost[level] > 0)
+        {
+            int shot = 0;                                                           // a rough chance (%) that some opposing checker hits this blot: direct shots 1-6 away, combination shots 7-12
+            for (int r = 0; r < q; ++r)
+            {
+                const int n = (r == 0) ? opBar : opp[r];                            // (an opposing checker on the bar enters at the start of the board, position 0)
+                if (n <= 0) continue;
+                const int d = q - r;
+                shot += (d <= 6) ? 30 : (d <= 11 ? 11 : (d == 12 ? 3 : 0));
+            }
+            if (shot > 75) shot = 75;
+            const int loss = (25 - q) + 8 + (q <= 6 ? 12 : 0);                      // pips lost when sent back, a tempo, and a hit in the home board is worse
+            v -= shot * loss * kBlotCost[level] / 100;
+        }
+        if (mine[q] >= 2)
+        {
+            int b;
+            if (q <= 6) b = 50 + (opBar > 0 ? 20 : 0);                              // a home-board point (also blocks the entry of a checker on the bar)
+            else if (q <= 12) b = 25; else if (q <= 18) b = 15; else b = 35;        // bar-side points, mid points, an anchor in the opponent's home board
+            v += b;
+            if (mine[q] > 4) v -= (mine[q] - 4) * 15;                               // too many checkers on one point are wasted
+            if (++run >= 3) v += 30;                                                // each point beyond the second in an unbroken row builds a prime
+        }
+        else run = 0;
+    }
+    return v;
+}
+int GamingAI::ChooseBackgammonTurn(const AIBackgammonFacts& f)
+{
+    if (!f.cand || f.candN <= 0) return 0;
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    const int noiseAmp = (level == 0) ? 160 : (level == 1 ? 45 : (level == 2 ? 12 : 0));
+    // EASY blunders: a fifth of its turns are a random legal play.
+    if (level == 0 && f.noise > 0.8f) { float n = f.noise * 97.0f; n -= std::floor(n); return static_cast<int>(n * static_cast<float>(f.candN)) % f.candN; }
+    int best = 0, bestVal = -2000000000;
+    for (int i = 0; i < f.candN; ++i)
+    {
+        const int v = EvaluateBackgammon(f.cand[i], f.side, level) + HtNoise(f.noise, i, noiseAmp);
+        if (v > bestVal) { bestVal = v; best = i; }
+    }
+    return best;
+}
 AIBoardPlan GamingAI::RequestBoardStrategy(int scene, uint64_t position, int iq, int moveNumber, int pieces, int purpose, bool demo)
 {
     AIBoardPlan plan; plan.scene=scene; plan.position=position; plan.iq=iq;
     plan.moveNumber=moveNumber; plan.purpose=purpose; plan.demo=demo;
-    if (scene<33 || scene>35 || !m_isInitialized.load()) return plan;
+    if (BoardSlot(scene)<0 || !m_isInitialized.load()) return plan;
     const AIGameStrategy profile=m_gameHistory->Strategy(scene,1,demo);
+    plan.humanCaptureRate=profile.boardCaptureRate; plan.humanCentreRate=profile.boardCentreRate;
     plan.goal=pieces<=12 ? AIBoardGoal::Endgame : (moveNumber<=8 ? AIBoardGoal::Develop
         : (profile.boardCaptureRate>.30f ? AIBoardGoal::KingSafety : AIBoardGoal::Initiative));
     plan.request=m_gameHistory->nextSequence.fetch_add(1);
@@ -5236,7 +5865,7 @@ AIBoardPlan GamingAI::RequestBoardStrategy(int scene, uint64_t position, int iq,
     event.sequence=plan.request; event.frame.scene=scene; event.frame.demo=demo; event.board.plan=plan;
     plan.acknowledged=true; event.board.plan=plan;
     if (!m_gameHistory->Push(event)) plan.acknowledged=false;
-    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); m_gameHistory->boardStatus[scene-33]=AIBoardStatus(); m_gameHistory->boardStatus[scene-33].plan=plan; }
+    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); m_gameHistory->boardStatus[BoardSlot(scene)]=AIBoardStatus(); m_gameHistory->boardStatus[BoardSlot(scene)].plan=plan; }
     return plan;
 }
 void GamingAI::OrderBoardMoves(const AIBoardPlan& plan, const AIBoardCandidate* moves, int count, int* order)
@@ -5257,22 +5886,22 @@ void GamingAI::OrderBoardMoves(const AIBoardPlan& plan, const AIBoardCandidate* 
 }
 bool GamingAI::AcknowledgeBoardSuggestion(const AIBoardPlan& plan, const AIBoardCandidate& move, int score, int depth, bool valid)
 {
-    if (plan.scene<33 || plan.scene>35) return false;
+    if (BoardSlot(plan.scene)<0) return false;
     AIBoardStatus status; status.plan=plan; status.move=move; status.score=score; status.depth=depth; status.ready=valid;
     GameHistory::Event event;
     { std::lock_guard<std::mutex> lock(m_gameHistory->lifecycleMutex); event=m_gameHistory->Make(GameHistory::BoardSuggestion); }
     event.frame.scene=plan.scene; event.frame.demo=plan.demo; event.sequence=plan.request; event.board=status;
     const bool acknowledged=m_gameHistory->Push(event);
-    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); auto& cached=m_gameHistory->boardStatus[plan.scene-33];
+    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); auto& cached=m_gameHistory->boardStatus[BoardSlot(plan.scene)];
         if (cached.plan.request==plan.request) { status.plan.acknowledged=acknowledged&&plan.acknowledged; cached=status; } }
     return acknowledged;
 }
 void GamingAI::RecordBoardMove(int scene, uint64_t before, uint64_t after, uint64_t request,
     const AIBoardCandidate& move, bool human, bool demo, bool applied)
 {
-    if (scene<33 || scene>35) return;
+    if (BoardSlot(scene)<0) return;
     AIBoardStatus status;
-    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); auto& cached=m_gameHistory->boardStatus[scene-33];
+    { std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); auto& cached=m_gameHistory->boardStatus[BoardSlot(scene)];
         status=cached;
         if (!request && human && cached.ready && before==cached.plan.position && move.from==cached.move.from && move.to==cached.move.to && move.promotion==cached.move.promotion) request=cached.plan.request;
         status.applied=applied; status.accepted=applied && before==status.plan.position && request!=0 && request==status.plan.request;
@@ -5286,13 +5915,355 @@ void GamingAI::RecordBoardMove(int scene, uint64_t before, uint64_t after, uint6
 }
 AIBoardStatus GamingAI::GetBoardStatus(int scene) const
 {
-    if (scene<33 || scene>35) return {};
-    std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); return m_gameHistory->boardStatus[scene-33];
+    if (BoardSlot(scene)<0) return {};
+    std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); return m_gameHistory->boardStatus[BoardSlot(scene)];
 }
 void GamingAI::ResetBoardAdvisor(int scene)
 {
-    if (scene<33 || scene>35) return;
-    std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); m_gameHistory->boardStatus[scene-33]=AIBoardStatus();
+    if (BoardSlot(scene)<0) return;
+    std::lock_guard<std::mutex> lock(m_gameHistory->cacheMutex); m_gameHistory->boardStatus[BoardSlot(scene)]=AIBoardStatus();
+}
+
+// =============================================================================================================
+// STREET THUG POLICE POLICY.  Pure functions of the facts the game supplies (see AIPoliceFacts / AIPoliceUnit).
+// Heat -> wanted stars -> squad size; each unit gets a ROLE (pursue, intercept, block, flank, ram, surround, search, hold)
+// from its slot in the squad.  The force gets SMARTER with the wanted level, the game level and what it has learned
+// (AIPoliceMemory: the thug's usual heading and speed, and how often he has escaped), so it leads and cuts him off.
+// =============================================================================================================
+float GamingAI::PoliceHeatFor(AICrime crime, bool witnessed, int wanted)
+{
+    static const float base[11] = { 6.0f, 8.0f, 30.0f, 22.0f, 26.0f, 40.0f, 90.0f, 12.0f, 45.0f, 60.0f, 38.0f };       // per AICrime
+    float h = base[static_cast<int>(crime)];
+    if (!witnessed && crime != AICrime::Alarm && crime != AICrime::Robbery) h *= 0.25f;                                // nobody saw: a rumour, not a manhunt
+    return h * (1.0f + 0.08f * static_cast<float>(wanted));                                                              // the more wanted he is, the faster it climbs
+}
+int GamingAI::PoliceWantedFromHeat(float heat)
+{
+    static const float t[5] = { 20.0f, 60.0f, 130.0f, 240.0f, 400.0f }; int w = 0;
+    for (int i = 0; i < 5; ++i) if (heat >= t[i]) w = i + 1;
+    return w;
+}
+int GamingAI::PoliceSquadSize(int wanted, int level, float aggression)
+{
+    static const int base[6] = { 0, 2, 4, 6, 8, 11 };
+    const float n = static_cast<float>(base[wanted < 0 ? 0 : (wanted > 5 ? 5 : wanted)]) * (0.7f + 0.3f * aggression) + (wanted > 0 ? static_cast<float>(level) / 6.0f : 0.0f);
+    return n < 0.0f ? 0 : (n > 14.0f ? 14 : static_cast<int>(n + 0.5f));
+}
+float GamingAI::PoliceLoseTime(int wanted, float aggression)
+{
+    const float t = (8.0f + 6.0f * static_cast<float>(wanted)) / (aggression < 0.4f ? 0.4f : aggression);                // seconds out of sight before a star falls
+    return t;
+}
+void GamingAI::ObservePolice(AIPoliceMemory& m, const AIPoliceFacts& f, float dt)
+{
+    if (f.speed < 1.5f || f.wanted <= 0) return;
+    const float len = std::sqrt(f.pvx * f.pvx + f.pvy * f.pvy); if (len < 0.01f) return;
+    const float k = 1.0f - std::exp(-0.35f * dt);                                                                       // a slow average: habits, not twitches
+    m.headX += (f.pvx / len - m.headX) * k; m.headY += (f.pvy / len - m.headY) * k;
+    const float hl = std::sqrt(m.headX * m.headX + m.headY * m.headY); if (hl > 0.001f) { m.headX /= hl; m.headY /= hl; }
+    m.avgSpeed += (f.speed - m.avgSpeed) * k; ++m.encounters;
+    const float target = 0.06f * static_cast<float>(f.level) + 0.10f * static_cast<float>(m.losses);                      // sharper with the game level and with every escape
+    m.cunning += ((target > 1.0f ? 1.0f : target) - m.cunning) * k;
+}
+long GamingAI::ObserveMissionProgress(AIMissionProgress& p, int completed, float distance, float work)
+{
+    bool advanced = completed > p.completed;
+    if (advanced) { p.completed = completed; p.bestDistance = 1.0e9f; p.bestWork = 0; }
+    if (std::isfinite(distance) && distance >= 0 && distance < p.bestDistance - 1.0f) {
+        p.bestDistance = distance; advanced = true;
+    }
+    if (std::isfinite(work) && work > p.bestWork + 0.1f) { p.bestWork = work; advanced = true; }
+    if (advanced) ++p.signature;
+    return p.signature;
+}
+
+AIStreetVehicleOrder GamingAI::PlanStreetVehicleTask(AIStreetVehicleMemory& m, const AIStreetVehicleTask& f)
+{
+    AIStreetVehicleOrder order; const float dt = (std::clamp)(f.dt, 0.0f, 0.1f);
+    m.enterLock = (std::max)(0.0f, m.enterLock - dt); m.rideHold = (std::max)(0.0f, m.rideHold - dt);
+    // Observe actual game transitions rather than button requests. A completed exit
+    // locks out every ordinary re-entry long enough for the on-foot route to clear the
+    // car. A new ride is held briefly so consecutive planner frames cannot eject it.
+    if (m.wasInVehicle && !f.inVehicle) { m.enterLock = 8.0f; m.rideHold = 0.0f; m.vehicle = -1; }
+    else if ((!m.wasInVehicle && f.inVehicle) || (f.inVehicle && f.vehicle != m.vehicle)) { m.rideHold = 4.0f; m.vehicle = f.vehicle; }
+    // Delivering the marked car is the active mission. Ordinary wanted status
+    // must not replace its destination with an endless sequence of flee points.
+    order.recoverMarked = f.delivery && !f.markedVehicle;
+    order.escape = !f.delivery && (f.hunted || f.escapeObjective);
+    order.allowEnter = m.enterLock <= 0.0f || order.escape;
+    order.allowExit = m.rideHold <= 0.0f;
+    if (order.escape) order.pace = 2.0f;
+    else if (f.delivery && f.markedVehicle) {
+        order.pace = f.distance < 45.0f ? 0.55f : 1.3f;
+        // Stop inside the completion region, with room for integration/braking
+        // error. The old nine-metre stop lay outside the eight-metre garage.
+        order.stop = f.distance < f.completionRadius * 0.7f;
+    }
+    // ABANDON A DYING CAR.  Smoke starts at half damage and the fire at 78 %%, after which the car burns down and blows up with the driver in it.  An ordinary car is given up at 58 %% damage - the bot
+    // brakes to a stop (a car can only be left under 5 m/s) and gets out at once, whatever the ride commitment says, and does not take another damaged car; the marked job car is worth more, so it is
+    // held until it is on fire (80 %%).  Not while escaping from the police at speed: the bot only leaves when it can stop, and the escape plan then picks another car.
+    if (f.inVehicle && f.damage >= (f.markedVehicle ? 0.80f : 0.58f)) { order.abandon = true; order.stop = true; order.allowExit = true; order.escape = false; }
+    m.wasInVehicle = f.inVehicle;
+    return order;
+}
+AIStreetRampOrder GamingAI::PlanStreetRampRoute(AIStreetRampMemory& m, const AIStreetRampFacts& f,
+    const AIStreetRampCandidate* candidates, int count)
+{
+    AIStreetRampOrder order; count = (std::clamp)(count, 0, 160); m.hold = (std::max)(0.0f, m.hold - (std::max)(0.0f, f.dt));
+    if (!f.hasTarget || !candidates || count == 0) { m.candidate = -1; m.hold = 0; return order; }
+    if (m.onFreeway != f.onFreeway) { m.candidate = -1; m.hold = 0; m.onFreeway = f.onFreeway; }
+    if (!f.onFreeway && m.hold > 0 && m.candidate >= 0 && m.candidate < count && candidates[m.candidate].clear) {
+        order.candidate = m.candidate; order.useRamp = true; return order;
+    }
+    float best = 1.0e30f; int pick = -1;
+    for (int i = 0; i < count; ++i) {
+        const AIStreetRampCandidate& c = candidates[i]; if (!c.clear) continue;
+        // A ground car can only climb an ENTRANCE ramp; choosing an exit-only ramp made the driver pass beneath it and never reach the freeway.
+        if (!f.onFreeway && !c.entry) continue;
+        // Elevated travel is faster and avoids ground intersections. During an
+        // escape, additional separation from police is independently valuable.
+        // On the freeway the exit nearest the objective wins (distance still to drive after leaving
+        // dominates), so the driver leaves the freeway as it nears the objective area.
+        float score = f.onFreeway ? c.toRamp * 0.35f + c.goalDistance : c.toRamp + c.goalDistance * 0.55f;
+        if (f.hunted) score -= (std::min)(120.0f, c.policeDistance) * 0.32f;
+        if (score < best) { best = score; pick = i; }
+    }
+    if (pick < 0) return order;
+    const AIStreetRampCandidate& chosen = candidates[pick];
+    const bool faster = f.directDistance > 90.0f && best + 10.0f < f.directDistance;       // freeway traffic is about 1.8 x faster: use the ramps for any real distance
+    const bool safer = f.hunted && chosen.toRamp < 105.0f && chosen.policeDistance > f.policeDistance + 16.0f;
+    if (f.onFreeway || faster || safer) {
+        m.candidate = pick; m.hold = f.onFreeway ? 1.0f : 6.0f;
+        order.candidate = pick; order.useRamp = true;
+    }
+    return order;
+}
+AIStreetEdgeOrder GamingAI::PlanStreetEdgeRecovery(AIStreetEdgeMemory& m, const AIStreetEdgeFacts& f)
+{
+    AIStreetEdgeOrder order; const float dt = (std::clamp)(f.dt, 0.0f, 0.1f); m.hold = (std::max)(0.0f, m.hold - dt);
+    if (!f.driving || f.mapSize < 32.0f) { m = {}; return order; }
+    constexpr float margin = 16.0f; float inX = 0.0f, inZ = 0.0f;
+    if (f.x < margin) inX += 1.0f; else if (f.x > f.mapSize - margin) inX -= 1.0f;
+    if (f.z < margin) inZ += 1.0f; else if (f.z > f.mapSize - margin) inZ -= 1.0f;
+    const float il = std::sqrt(inX * inX + inZ * inZ); if (il > 0.001f) { inX /= il; inZ /= il; }
+    if (m.active) {
+        const float inwardHeading = f.forwardX * inX + f.forwardZ * inZ;
+        if ((il <= 0.001f && m.hold <= 0.0f) || (m.hold < 2.0f && inwardHeading > 0.72f && f.vx * inX + f.vz * inZ > 2.0f)) m.active = false;
+        else { order.targetX = m.targetX; order.targetZ = m.targetZ; order.direction = m.direction; order.turnAround = true; return order; }
+    }
+    if (il <= 0.001f || !f.oppositeClear) return order;
+    const float outwardFacing = -(f.forwardX * inX + f.forwardZ * inZ), outwardVelocity = -(f.vx * inX + f.vz * inZ);
+    if (outwardFacing < 0.45f && outwardVelocity < 1.0f) return order;
+    float goalX = f.goalX - f.x, goalZ = f.goalZ - f.z; const float gl = std::sqrt(goalX * goalX + goalZ * goalZ);
+    if (gl > 0.01f) { goalX /= gl; goalZ /= gl; } else { goalX = goalZ = 0.0f; }
+    // Inward travel dominates; a small goal component selects the useful lane
+    // after the U-turn without allowing the objective to point outside again.
+    float tx = inX + goalX * 0.22f, tz = inZ + goalZ * 0.22f; const float tl = std::sqrt(tx * tx + tz * tz); tx /= tl; tz /= tl;
+    m.targetX = (std::clamp)(f.x + tx * 70.0f, 7.0f, f.mapSize - 7.0f); m.targetZ = (std::clamp)(f.z + tz * 70.0f, 7.0f, f.mapSize - 7.0f);
+    m.direction = (f.direction + 2) & 3; m.hold = 5.0f; m.active = true; order.targetX = m.targetX; order.targetZ = m.targetZ; order.direction = m.direction; order.turnAround = true; return order;
+}
+int GamingAI::SelectStreetAmmo(int modes, bool armoured, int nearby)
+{
+    if (armoured && (modes & 2)) return 1;
+    if (nearby >= 3 && (modes & 4)) return 2;
+    return (modes & 2) ? 1 : 0;
+}
+float GamingAI::StreetHelicopterMissileCooldown(int wanted, bool playerInCar, float distance)
+{
+    if (wanted < 4 || distance < 18.0f || distance > 95.0f) return -1.0f;
+    // Cars receive slightly more pressure because they can outrun the impact;
+    // five-star pursuit shortens the interval but remains human-readable.
+    const float base = wanted >= 5 ? 3.2f : 4.8f;
+    return playerInCar ? base * 0.82f : base;
+}
+float GamingAI::StreetLaneSteering(float lateral, float forward, float speed, float yawRate, float wb, float limit, float current, float dt)
+{
+    // Pure pursuit plus yaw damping, with a dead band once aligned. The same
+    // time constant applies at every frame rate; there is no cruising weave.
+    const float distance2 = (std::max)(4.0f, lateral * lateral + forward * forward);
+    float target = std::atan2(2 * wb * lateral, distance2) - yawRate * .18f;
+    if (forward < 0) target = lateral < 0 ? -limit : limit;
+    if (std::fabs(lateral) < .06f && std::fabs(yawRate) < .02f && forward > 0) target = 0;
+    target = (std::clamp)(target, -limit, limit);
+    const float blend = 1 - std::exp(-(speed > 15 ? 7.0f : 10.0f) * (std::clamp)(dt, 0.0f, .1f));
+    return current + (target - current) * blend;
+}
+float GamingAI::StreetObstacleSteering(AIStreetAvoidanceMemory& m, float ahead, float left, float right, float reach, float dt)
+{
+    if (ahead >= reach - .5f) {
+        m.clearTime += dt; if (m.clearTime > .35f) m.side = 0;
+        return 0; // memory may hold a side, but a clear path never asks to swerve
+    }
+    m.clearTime = 0;
+    if ((std::max)(left, right) <= ahead + 1.5f) return 0; // brake if neither side improves clearance
+    if (m.side == 0 || (m.side < 0 ? left : right) <= ahead + 1) m.side = right >= left ? 1 : -1;
+    const float urgency = (std::clamp)(1 - ahead / (std::max)(1.0f, reach), 0.0f, 1.0f);
+    return m.side * (.15f + .45f * urgency);
+}
+AIStreetSupplyOrder GamingAI::PlanStreetSupply(AIStreetSupplyMemory& m, const AIStreetSupplyFacts& f, const AIStreetShop* shops, int count)
+{
+    AIStreetSupplyOrder order;
+    if (!f.insideShop) m.serviced = false;
+    if (f.delivery || f.threatened) { m.target = -1; return order; }
+    if (f.insideShop) {
+        if (!m.serviced) {
+            int cash = f.cash;
+            if (f.upgrade >= 0 && cash >= f.upgradeCost) { order.buyWeapon = f.upgrade; cash -= f.upgradeCost; }
+            if (f.ammoWeapon >= 0 && f.ammo < f.pack * 2 && cash >= 105) order.buyAmmo = f.ammoWeapon;
+            m.serviced = true; m.nextVisit = f.time + 90;
+        }
+        m.target = -1; order.leave = true; return order;
+    }
+    const bool urgent = f.needsGun || (f.ammoWeapon >= 0 && f.ammo < f.pack);
+    if (m.target < 0 && f.cash >= 105 && (urgent || f.time >= m.nextVisit)) {
+        float best = 1.0e30f;
+        for (int i = 0; shops && i < (std::min)(count, 256); ++i) {
+            const float dx = shops[i].x - f.x, dz = shops[i].z - f.z, d = dx * dx + dz * dz;
+            if (d < best) { best = d; m.target = shops[i].building; }
+        }
+    }
+    order.building = m.target; return order;
+}
+// STREET PRIORITIES.  1: the current task, always, so the bot never wanders off a job.  The one safety valve is a near-death thug ($200 in hand, a safehouse within 120 m): staying alive is a part of
+// finishing the task, so he heals first.  2: the police and the safehouse - heal / lay low at a safehouse when the safehouse policy says so, otherwise get away from the police when hunted.
+// 3: everything else - restock at a gun shop, and in free roam (no job) pick a building to rob.
+AIStreetGoal GamingAI::PlanStreetPriority(const AIStreetPriorityFacts& f)
+{
+    const bool nearDeath = f.hpFrac < 0.30f && f.cash >= 200 && f.safehouseDist < 120.0f && !f.hunted;
+    if (f.haveObjective && !nearDeath) return AIStreetGoal::Objective;
+    if (f.safehouseWanted && !f.hunted) return AIStreetGoal::Safehouse;
+    if (f.hunted && f.vehicleAvailable) return AIStreetGoal::Evade;
+    if (f.shoppingWanted) return AIStreetGoal::Shopping;
+    return AIStreetGoal::Wander;
+}
+// STREET TACTICS, STAGE 1: should the thug fight, and whom?  The fight is weighed in time: how long the thug needs to kill every relevant hostile (their health over his damage rate, plus a
+// handling overhead per target) against how long he survives their combined fire (those with a line to him count fully, the rest a third).  He EVADES when that is lost, when he has no
+// ammunition, or when he is badly hurt; the choice is held (2.5 s) so he does not flip between fighting and fleeing every frame.  Otherwise he picks ONE target (the one who sees him and
+// hurts most, the weak ones first, the near ones first; kept for 1.5 s once chosen) and ATTACKS if he has a shot from where he stands, else REPOSITIONS (the game offers candidate spots in stage 2).
+// Cost: one pass over at most a few dozen threats, no allocation.
+AIStreetTacticOrder GamingAI::DecideStreetTactics(AIStreetTacticMemory& m, const AIStreetTacticFacts& f, const AIStreetTacticThreat* T, int n)
+{
+    AIStreetTacticOrder o; m.modeT -= f.dt; m.spotT -= f.dt;
+    float pressure = 0.0f, enemyHp = 0.0f; int relevant = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const float d = std::hypot(T[i].x - f.x, T[i].z - f.z); if (!T[i].sees && d > T[i].range * 1.5f) continue;
+        ++relevant; pressure += T[i].dps * ((T[i].los || T[i].sees) ? 1.0f : 0.35f); enemyHp += T[i].hp;
+    }
+    if (relevant == 0) { if (m.modeT <= 0.0f) m = AIStreetTacticMemory{}; return o; }                                  // nobody who matters: the normal plan carries on
+    const float hpFrac = f.hp / (std::max)(1.0f, f.maxHp);
+    const float killTime = enemyHp / (std::max)(1.0f, f.weaponDps * 0.6f) + 0.7f * static_cast<float>(relevant), dieTime = f.hp / (std::max)(0.1f, pressure * 0.5f);
+    bool outgunned = (!f.hasAmmo && !f.melee) || hpFrac < 0.30f || killTime > dieTime * 0.85f || (relevant >= 3 && hpFrac < 0.6f);
+    if (m.mode == AIStreetTacticMode::Evade && m.modeT > 0.0f) outgunned = true;                                       // hysteresis: finish the retreat before re-deciding
+    // the target: the remembered one while it is still in the list and the commitment lasts, else the best score
+    int best = -1; float bestScore = -1.0e9f;
+    for (int i = 0; i < n; ++i)
+    {
+        const float d = std::hypot(T[i].x - f.x, T[i].z - f.z); if (!T[i].sees && d > T[i].range * 1.5f) continue;
+        float score = T[i].dps * 0.6f + (T[i].los ? 2.0f : 0.0f) + (T[i].sees ? 1.0f : 0.0f) - d * 0.12f - T[i].hp * 0.02f;
+        if (T[i].id == m.targetId && m.modeT > 0.0f) score += 100.0f;                                                   // stickiness
+        if (score > bestScore) { bestScore = score; best = i; }
+    }
+    const AIStreetTacticThreat& t = T[best]; const float td = std::hypot(t.x - f.x, t.z - f.z);
+    const bool inReach = f.melee ? td <= f.weaponRange + 0.4f : td <= f.weaponRange * 0.9f, shot = t.los && inReach && (f.hasAmmo || f.melee);
+    bool anySees = false; for (int i = 0; i < n; ++i) if (T[i].sees) anySees = true;
+    o.target = t.id; o.centerX = f.x; o.centerZ = f.z;
+    if (outgunned) { o.mode = AIStreetTacticMode::Evade; o.wantSpots = true; o.sprint = true; o.fire = shot; }          // run for ground nobody can see, shooting back if a shot offers itself
+    else if (shot) { o.mode = AIStreetTacticMode::Attack; o.fire = true; o.haveGoal = true; o.goalX = f.x; o.goalZ = f.z; }      // a shot from here: stand and fight
+    else { o.mode = AIStreetTacticMode::Reposition; o.wantSpots = true; o.sprint = anySees; o.centerX = t.x; o.centerZ = t.z; }   // no shot: find a spot that sees him
+    if (o.mode != m.mode || t.id != m.targetId) { m.haveSpot = false; m.spotT = 0.0f; m.modeT = o.mode == AIStreetTacticMode::Evade ? 2.5f : 1.5f; }
+    else if (m.modeT <= 0.0f) m.modeT = 1.5f;
+    m.mode = o.mode; m.targetId = t.id; return o;
+}
+// STAGE 2: choose the spot.  EVADE: low exposure first (ideally none: out of every hostile's sight), then near, and away from where the hostiles are.  REPOSITION: a spot that sees the target
+// (otherwise heavily penalised), exposed to few other hostiles, and at a good range from him (65% of the weapon's reach, a metre for fists).  The pick is held (1 s / 1.6 s) so the thug
+// walks to it rather than dithering between near-equal spots; with no usable spot he closes on a lone target or backs away from the crowd.
+void GamingAI::SelectStreetTacticSpot(AIStreetTacticMemory& m, AIStreetTacticOrder& o, const AIStreetTacticFacts& f, const AIStreetTacticThreat* T, int n, const AIStreetTacticSpot* S, int k)
+{
+    if (o.mode != AIStreetTacticMode::Evade && o.mode != AIStreetTacticMode::Reposition) return;
+    if (m.haveSpot && m.spotT > 0.0f) { o.haveGoal = true; o.goalX = m.spotX; o.goalZ = m.spotZ; return; }
+    const bool evade = o.mode == AIStreetTacticMode::Evade; int tIdx = -1; for (int i = 0; i < n; ++i) if (T[i].id == o.target) tIdx = i;
+    const float ideal = f.melee ? 1.0f : f.weaponRange * 0.65f; int pick = -1; float bestCost = 1.0e9f;
+    for (int i = 0; i < k; ++i)
+    {
+        if (!S[i].clear) continue; float cost = std::hypot(S[i].x - f.x, S[i].z - f.z) * 0.12f + static_cast<float>(S[i].exposure) * 8.0f;
+        if (evade) { for (int j = 0; j < n; ++j) cost += (std::max)(0.0f, T[j].range * 0.8f - std::hypot(T[j].x - S[i].x, T[j].z - S[i].z)) * 0.5f; }       // not toward them
+        else { if (!S[i].seesTarget) cost += 60.0f; if (tIdx >= 0) cost += std::fabs(std::hypot(T[tIdx].x - S[i].x, T[tIdx].z - S[i].z) - ideal) * 0.4f; }
+        if (cost < bestCost) { bestCost = cost; pick = i; }
+    }
+    if (pick >= 0 && (evade || S[pick].seesTarget)) { m.haveSpot = true; m.spotX = S[pick].x; m.spotZ = S[pick].z; m.spotT = evade ? 1.6f : 1.0f; o.haveGoal = true; o.goalX = m.spotX; o.goalZ = m.spotZ; return; }
+    if (!evade && tIdx >= 0 && (n == 1 || f.melee)) { o.haveGoal = true; o.goalX = T[tIdx].x; o.goalZ = T[tIdx].z; return; }      // no sighting spot: close on a lone target
+    float cx = 0.0f, cz = 0.0f; for (int j = 0; j < n; ++j) { cx += T[j].x; cz += T[j].z; } if (n > 0) { cx /= static_cast<float>(n); cz /= static_cast<float>(n); }
+    const float ax = f.x - cx, az = f.z - cz, l = std::hypot(ax, az) + 0.01f; o.haveGoal = true; o.goalX = f.x + ax / l * 12.0f; o.goalZ = f.z + az / l * 12.0f;     // back away from the crowd
+}
+// GANG EVASION.  A gang member a cop can see runs: flat out directly away from the cop until he has chosen a hiding spot (the game offers candidates and says which are covered from the cop; the
+// nearest covered one wins), then to that spot.  Once there (or once the cop has lost sight of him) he holds still, crouched and quiet, for 7 seconds; if a cop sees him while he holds, he runs again.
+AIStreetGangOrder GamingAI::PlanStreetGangEvade(const AIStreetGangFacts& f)
+{
+    AIStreetGangOrder o; o.holdT = f.holdT;
+    if (f.copSees && f.copDist < 48.0f)
+    {
+        o.holdT = 0.0f;
+        if (f.hasHide)
+        {
+            const float dx = f.hideX - f.selfX, dz = f.hideZ - f.selfZ;
+            if (dx * dx + dz * dz < 1.2f * 1.2f) { o.act = AIStreetGangAct::Hold; return o; }                       // reached the spot, though a cop still looks this way: stay put, keep low
+            o.act = AIStreetGangAct::Flee; o.goalX = f.hideX; o.goalZ = f.hideZ; o.speedK = 2.5f; return o;
+        }
+        o.act = AIStreetGangAct::Flee; o.pickHide = true; o.goalX = f.selfX + f.awayX * 14.0f; o.goalZ = f.selfZ + f.awayZ * 14.0f; o.speedK = 2.5f; return o;      // away first, pick cover as we go
+    }
+    if (f.hasHide)                                                                                                  // out of sight: go to the spot (if not there yet), hold, then carry on with the day
+    {
+        const float dx = f.hideX - f.selfX, dz = f.hideZ - f.selfZ;
+        if (dx * dx + dz * dz > 1.2f * 1.2f && f.holdT < 7.0f) { o.act = AIStreetGangAct::Flee; o.goalX = f.hideX; o.goalZ = f.hideZ; o.speedK = 2.0f; return o; }
+        o.holdT = f.holdT + f.dt; if (o.holdT < 7.0f) { o.act = AIStreetGangAct::Hold; return o; }
+        o.clearHide = true; o.holdT = 0.0f;
+    }
+    return o;
+}
+int GamingAI::SelectStreetHideSpot(const float* px, const float* pz, const bool* covered, int count, float fromX, float fromZ)
+{
+    int best = -1; float bd = 1.0e30f;
+    for (int i = 0; px && pz && covered && i < count; ++i) { if (!covered[i]) continue; const float dx = px[i] - fromX, dz = pz[i] - fromZ, d = dx * dx + dz * dz; if (d < bd) { bd = d; best = i; } }
+    return best;
+}
+// The police chase a visible gang member when he is close and either they are not after the thug (under 2 stars) or he is clearly nearer than the thug.
+bool GamingAI::PoliceChaseGang(float gangDist, float thugDist, int wanted)
+{
+    return gangDist < 38.0f && (wanted < 2 || gangDist < thugDist * 0.7f);
+}
+// SAFEHOUSE POLICY.  A safehouse patches the thug up ($200: full health, armour to 40, every gun restocked to three packs) and lets him lay low when the police have lost him, so the Master AI
+// should use one whenever it is cheap to do so, not only when near death.  Visiting costs $200 and a walk, so the rules widen as a safehouse gets closer:
+//   * critical (health under 45 %, or recovering from a bad fight): go whatever the distance, unless hunted;
+//   * hurt (under 80 %), armour gone with health under 95 %, or the current gun low on ammunition: detour if one is within 55 m;
+//   * lying low (wanted, the police have not seen him for 6 s): go if one is within 90 m;
+//   * and once standing at one (within 3 m), use it for any of those reasons.
+// Never while hunted (the fight / flight logic owns that), never without the $200, never from a vehicle.
+AIStreetSafehouseOrder GamingAI::PlanStreetSafehouse(const AIStreetSafehouseFacts& f)
+{
+    AIStreetSafehouseOrder o; if (f.cash < 200 || f.inVehicle) return o;
+    const bool critical = f.hpFrac < 0.45f || f.recovering, hurt = f.hpFrac < 0.80f || (f.armor < 1.0f && f.hpFrac < 0.95f) || f.ammoLow, lowProfile = f.wanted > 0 && f.policeSeeT > 6.0f;
+    if (!f.hunted) o.goTo = critical || (hurt && f.distance < 55.0f) || (lowProfile && f.distance < 90.0f);
+    o.useNow = f.distance < 3.0f && (critical || hurt || lowProfile);
+    return o;
+}
+int GamingAI::SelectStreetSafehouse(float x, float z, const float* hx, const float* hz, int count)
+{
+    int best = -1; float distance = 1.0e30f;
+    for (int i = 0; hx && hz && i < (std::min)(count, 3); ++i) {
+        const float dx = hx[i] - x, dz = hz[i] - z, d = dx * dx + dz * dz;
+        if (d < distance) { distance = d; best = i; }
+    }
+    return best;
+}
+int GamingAI::SelectStreetRoadExit(float x, float z, float gx, float gz, const float* ex, const float* ez, int count)
+{
+    int best = -1; float cost = 1.0e30f;
+    for (int i = 0; ex && ez && i < (std::min)(count, 160); ++i) {
+        const float score = std::hypot(ex[i] - x, ez[i] - z) + .15f * std::hypot(ex[i] - gx, ez[i] - gz);
+        if (score < cost) { cost = score; best = i; }
+    }
+    return best;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -5300,7 +6271,7 @@ void GamingAI::ResetBoardAdvisor(int scene)
 // ------------------------------------------------------------------------------------------------
 static float DogRand(AIDogfightMemory& m)                                           // tiny LCG: deterministic per pilot, no global state
 {
-    m.rng = m.rng * 1664525u + 1013904223u;
+    MyRandomizer::LcgStep(m.rng);
     return static_cast<float>((m.rng >> 8) & 0xFFFFu) / 65535.0f;
 }
 AIDogfightOrders GamingAI::StepDogfighter(AIDogfightMemory& m, const AIDogfightFacts& f)
@@ -5551,6 +6522,173 @@ int GamingAI::MissionBounty(float basePerUnit, int units, int hops, float threat
     const float h = static_cast<float>((std::max)(0, hops)), th = (std::clamp)(threat, 0.0f, 2.5f); const float v = basePerUnit * static_cast<float>((std::max)(1, units)) * (1.0f + 0.45f * h + 0.06f * h * h) * (1.0f + 1.6f * th + 1.0f * th * th) * (0.8f + 0.4f * roll);
     return (std::max)(50, static_cast<int>(v / 50.0f + 0.5f) * 50);
 }
+// ---- FACTION POLITICS (System Explorer galaxy; the adapter is in SysExpPlay.inl) ----------------------------------------------------------------------------------------------------------
+namespace
+{
+    // A tiny xorshift kept inside the world itself: the same galaxy seed always produces the same history, and no global random state is touched.
+    inline float PolRand(AIFactionWorld& w) { MyRandomizer::XorStep(w.rng); return static_cast<float>(w.rng & 0xFFFFFFu) / 16777216.0f; }
+    inline float PolClampRel(float v) { return (std::clamp)(v, -100.0f, 100.0f); }
+}
+void GamingAI::FactionWorldInit(AIFactionWorld& w, int count, const int* kinds, uint32_t seed)
+{
+    w = AIFactionWorld(); w.count = (std::clamp)(count, 0, kAIFactionMax); w.rng = seed * 2654435761u + 0x9E3779B9u; if (w.rng == 0) w.rng = 1;
+    // Temperament per faction.  Kinds: 0 friendly power (calm, rarely anarchic), 1 always-hostile rim power (aggressive, unstable), 2 conditional (police-state or guild: middling), 3 lawless (very unstable).
+    for (int a = 0; a < w.count; ++a)
+    {
+        const int ka = kinds ? kinds[a] : 0; w.ally[a] = -1; w.foe[a] = -1; w.stance[a] = AIFactionStance::Neutral;
+        w.aggression[a] = ka == 1 ? 0.55f + 0.45f * PolRand(w) : (ka == 3 ? 0.45f + 0.40f * PolRand(w) : (ka == 2 ? 0.25f + 0.40f * PolRand(w) : 0.10f + 0.50f * PolRand(w)));
+        w.deceit[a] = PolRand(w); w.curiosity[a] = PolRand(w);
+        w.chaosBase[a] = ka == 3 ? 0.30f + 0.38f * PolRand(w) : (ka == 1 ? 0.22f + 0.30f * PolRand(w) : 0.02f + 0.10f * PolRand(w)); w.chaos[a] = w.chaosBase[a];
+    }
+    // The long-term relation of every pair (computed once per pair, then each side adds its own small bias, so feelings are close to mutual but not identical).
+    for (int a = 0; a < w.count; ++a)
+        for (int b = a + 1; b < w.count; ++b)
+        {
+            const int ka = kinds ? kinds[a] : 0, kb = kinds ? kinds[b] : 0; const bool ha = ka == 1 || ka == 3, hb = kb == 1 || kb == 3; float f;
+            if (!ha && !hb) f = (ka == 2 || kb == 2) ? -5.0f + 30.0f * PolRand(w) : 20.0f + 40.0f * PolRand(w);        // powers of the core: mostly warm to each other
+            else if (ha && hb) f = -50.0f + 75.0f * PolRand(w);                                                         // two rim powers: rivals or sometimes partners in crime
+            else if (ka == 2 || kb == 2) f = -30.0f + 40.0f * PolRand(w);                                               // a conditional power and a hostile one: wary
+            else f = -35.0f - 35.0f * PolRand(w);                                                                       // core against rim: bad blood
+            w.base[a][b] = PolClampRel(f + 6.0f * (PolRand(w) - 0.5f)); w.base[b][a] = PolClampRel(f + 6.0f * (PolRand(w) - 0.5f));
+            w.rel[a][b] = w.base[a][b]; w.rel[b][a] = w.base[b][a];
+        }
+}
+// OPENING DISPOSITIONS: a quarter of the factions that exist start FRIENDLY, a quarter CURIOUS (explorers who trade and help others - the good class) and the rest NEUTRAL until relations move them.
+// Candidates are the non-hostile factions (kind 0 / 2) shuffled by the world's own RNG, so the choice varies per galaxy seed but is repeatable; the home power (index 0) is always one of the friendly.
+// Only factions flagged in `active` are counted.  Runs once at galaxy creation: a handful of loops over <= 16 entries.
+void GamingAI::FactionOpeningStances(AIFactionWorld& w, const bool* active, const int* kinds)
+{
+    int cand[kAIFactionMax], other[kAIFactionMax], nC = 0, nO = 0, nActive = 0;
+    for (int a = 0; a < w.count; ++a)
+    {
+        if (active && !active[a]) continue; ++nActive; w.stance[a] = AIFactionStance::Neutral;
+        const int k = kinds ? kinds[a] : 0; if (k == 0 || k == 2) cand[nC++] = a; else other[nO++] = a;
+    }
+    for (int i = nC - 1; i > 1; --i) { const int j = 1 + static_cast<int>(PolRand(w) * static_cast<float>(i)) % i; std::swap(cand[i], cand[j]); }       // shuffle (slot 0 stays put: the home power when it is first)
+    for (int i = nO - 1; i > 0; --i) { const int j = static_cast<int>(PolRand(w) * static_cast<float>(i + 1)) % (i + 1); std::swap(other[i], other[j]); }
+    const int want = (std::max)(1, (nActive + 2) / 4);                                       // 25 % (rounded to nearest, at least one) for each class
+    int order[kAIFactionMax], n = 0; for (int i = 0; i < nC; ++i) order[n++] = cand[i]; for (int i = 0; i < nO; ++i) order[n++] = other[i];     // good candidates first, others only if short
+    for (int i = 0; i < n; ++i) w.stance[order[i]] = i < want ? AIFactionStance::Friendly : (i < 2 * want ? AIFactionStance::Curious : AIFactionStance::Neutral);
+}
+bool GamingAI::FactionAggressive(AIFactionStance s) { return s == AIFactionStance::Anarchy || s == AIFactionStance::Hostile || s == AIFactionStance::War; }
+bool GamingAI::FactionsFight(const AIFactionWorld& w, int a, int b)
+{
+    if (w.calmT > 0.0f || a == b || a < 0 || b < 0 || a >= w.count || b >= w.count || w.ally[a] == b) return false;     // (during the opening calm nobody fights)
+    const float ra = w.rel[a][b], rb = w.rel[b][a];
+    if ((std::min)(ra, rb) < -45.0f) return true;                                             // hatred on either side is enough
+    if (FactionAggressive(w.stance[a]) && ra < -15.0f) return true;                           // an aggressive power picks fights with anyone it dislikes
+    return FactionAggressive(w.stance[b]) && rb < -15.0f;
+}
+void GamingAI::FactionWorldStep(AIFactionWorld& w, const int* counts, const uint16_t* border, float dt)
+{
+    const int n = w.count; if (n <= 1 || dt <= 0.0f) return; const float k = dt / 60.0f; w.calmT = (std::max)(0.0f, w.calmT - dt);      // the rates below are per minute (and the opening calm runs down)
+    for (int a = 0; a < n; ++a) { w.power[a] = static_cast<float>(counts[a]); w.holdT[a] -= dt; w.chaos[a] += (w.chaosBase[a] - w.chaos[a]) * (std::min)(1.0f, 0.25f * k); }
+    // ---- relations: memory fades toward temperament; aggressive neighbours grate on each other; allies mend
+    for (int a = 0; a < n; ++a)
+        for (int b = 0; b < n; ++b)
+        {
+            if (a == b) continue; float& r = w.rel[a][b]; r += (w.base[a][b] - r) * (std::min)(1.0f, 0.06f * k);
+            const float lanes = static_cast<float>(border[a * n + b] + border[b * n + a]);
+            if (lanes > 0.0f)
+            {
+                const float contact = (std::min)(1.0f, lanes / 14.0f); float friction = w.aggression[a] * contact * (FactionAggressive(w.stance[a]) ? 1.8f : 0.7f);
+                if (w.ally[a] == b) friction = -0.75f; else if (r > 40.0f) friction *= 0.3f;     // allies and good friends do not feud
+                r -= friction * 2.0f * k;
+            }
+            if (w.ally[a] == b) r += 1.0f * k; r = PolClampRel(r);
+        }
+    // ---- one random event per step at most: a border incident or a peace gesture between two neighbouring factions (about one every two minutes)
+    if (PolRand(w) < 0.5f * k)
+        for (int tries = 0; tries < 12; ++tries)
+        {
+            const int a = static_cast<int>(PolRand(w) * static_cast<float>(n)) % n, b = static_cast<int>(PolRand(w) * static_cast<float>(n)) % n; if (a == b || border[a * n + b] + border[b * n + a] == 0) continue;
+            if (w.rel[a][b] < -25.0f && PolRand(w) < 0.4f) { const float g = 20.0f + 15.0f * PolRand(w); w.rel[a][b] = PolClampRel(w.rel[a][b] + g); w.rel[b][a] = PolClampRel(w.rel[b][a] + g); }       // a treaty
+            else { w.rel[a][b] = PolClampRel(w.rel[a][b] - (6.0f + 10.0f * PolRand(w))); w.rel[b][a] = PolClampRel(w.rel[b][a] - (3.0f + 5.0f * PolRand(w))); if (w.ally[b] >= 0) w.rel[w.ally[b]][a] = PolClampRel(w.rel[w.ally[b]][a] - 4.0f); }   // a skirmish: the victim's ally takes offence too
+            break;
+        }
+    // ---- war weariness: a long war can end in a ceasefire
+    for (int a = 0; a < n; ++a)
+        if (w.stance[a] == AIFactionStance::War && w.warT[a] > 360.0f && w.foe[a] >= 0 && PolRand(w) < 0.7f * k) { const int f = w.foe[a]; w.rel[a][f] = PolClampRel(w.rel[a][f] + 40.0f); w.rel[f][a] = PolClampRel(w.rel[f][a] + 40.0f); w.warT[a] = 0.0f; }
+    // ---- alliances: a pair that thinks very well of each other joins up; the bond breaks when the feeling cools; an ally slowly takes on its partner's enemies
+    for (int a = 0; a < n; ++a) { const int al = w.ally[a]; if (al >= 0 && (w.rel[a][al] < 28.0f || w.rel[al][a] < 28.0f)) { w.ally[a] = -1; if (w.ally[al] == a) w.ally[al] = -1; } }
+    for (int a = 0; a < n; ++a)
+    {
+        if (w.ally[a] >= 0) continue; int best = -1; float bv = 50.0f;
+        for (int b = 0; b < n; ++b) if (b != a && w.ally[b] < 0 && w.rel[a][b] > bv && w.rel[b][a] > 50.0f) { bv = w.rel[a][b]; best = b; }
+        if (best >= 0) { w.ally[a] = static_cast<int8_t>(best); w.ally[best] = static_cast<int8_t>(a); }
+    }
+    for (int a = 0; a < n; ++a) { const int al = w.ally[a]; if (al < 0) continue; for (int c = 0; c < n; ++c) if (c != a && c != al && w.rel[a][c] < -45.0f) w.rel[al][c] = PolClampRel(w.rel[al][c] - 1.2f * k); }
+    // ---- stance: from how the faction feels about its NEIGHBOURS (the ones it can actually fight), its temperament and its instability
+    for (int a = 0; a < n; ++a)
+    {
+        float sumB = 0.0f, worstB = 100.0f, sumA = 0.0f, worstA = 100.0f; int cntB = 0, foeIdx = -1;
+        for (int b = 0; b < n; ++b)
+        {
+            if (b == a) continue; const float r = w.rel[a][b]; sumA += r; if (r < worstA) worstA = r;
+            if (border[a * n + b] + border[b * n + a] > 0) { sumB += r; ++cntB; if (r < worstB) { worstB = r; foeIdx = b; } }
+        }
+        const float avg = cntB > 0 ? sumB / static_cast<float>(cntB) : sumA / static_cast<float>(n - 1), worst = cntB > 0 ? worstB : worstA * 0.5f;     // with no neighbours there is nobody to fight: only a mood
+        w.foe[a] = (cntB > 0 && worstB < -50.0f) ? static_cast<int8_t>(foeIdx) : static_cast<int8_t>(-1);
+        // The opening calm: every faction starts (and stays, for a while) NEUTRAL - except the ones FactionOpeningStances made Friendly or Curious, whose disposition is kept until the calm ends.
+        if (w.calmT > 0.0f) { w.foe[a] = -1; if (w.stance[a] != AIFactionStance::Friendly && w.stance[a] != AIFactionStance::Curious) w.stance[a] = AIFactionStance::Neutral; w.holdT[a] = 0.0f; w.warT[a] = 0.0f; continue; }
+        const float allyRel = w.ally[a] >= 0 ? w.rel[a][w.ally[a]] : -100.0f; AIFactionStance want;
+        if (w.chaos[a] > 0.62f) want = AIFactionStance::Anarchy;
+        else if (worst < -62.0f && cntB > 0) want = AIFactionStance::War;
+        else if (worst < -38.0f || avg < -22.0f) want = AIFactionStance::Hostile;
+        else if (w.deceit[a] > 0.55f && (worst < -12.0f || avg < 0.0f)) want = AIFactionStance::Deceiving;      // smiles in public while it schemes
+        else if (allyRel > 55.0f && avg > 8.0f) want = AIFactionStance::Friendly;
+        else if (avg > 18.0f) want = AIFactionStance::Welcoming;
+        else if (w.curiosity[a] > 0.5f && avg > -8.0f) want = AIFactionStance::Curious;
+        else want = AIFactionStance::Neutral;
+        const bool escalate = want == AIFactionStance::Anarchy || want == AIFactionStance::War;         // trouble is declared at once; calming down waits out the dwell time (no flicker)
+        if (want != w.stance[a] && (w.holdT[a] <= 0.0f || escalate)) { w.stance[a] = want; w.holdT[a] = 30.0f; }
+        if (w.stance[a] == AIFactionStance::War) w.warT[a] += dt; else w.warT[a] = 0.0f;
+    }
+}
+void GamingAI::FactionIncident(AIFactionWorld& w, int attacker, int victim, float severity)
+{
+    if (attacker == victim || attacker < 0 || victim < 0 || attacker >= w.count || victim >= w.count) return; const float s = (std::clamp)(severity, 0.0f, 30.0f);
+    w.rel[victim][attacker] = PolClampRel(w.rel[victim][attacker] - s); w.rel[attacker][victim] = PolClampRel(w.rel[attacker][victim] - 0.4f * s);
+    const int v = w.ally[victim]; if (v >= 0 && v != attacker) { w.rel[v][attacker] = PolClampRel(w.rel[v][attacker] - 0.5f * s); w.rel[attacker][v] = PolClampRel(w.rel[attacker][v] - 0.2f * s); }      // the victim's ally takes sides
+    w.chaos[attacker] = (std::min)(1.0f, w.chaos[attacker] + 0.003f * s);                      // an aggressor only makes its own matters worse
+}
+float GamingAI::TerritoryDelta(const AIFactionWorld& w, const AITerritoryFacts& f, float roll)
+{
+    if (f.owner < 0 || f.attacker < 0 || f.owner >= w.count || f.attacker >= w.count || f.owner == f.attacker) return 0.0f;
+    const float noise = (roll - 0.5f) * 0.8f;
+    if (!FactionsFight(w, f.attacker, f.owner)) return 1.0f + 0.5f * noise;                    // no quarrel with this neighbour: the owner's grip mends
+    const AIFactionStance sa = w.stance[f.attacker], so = w.stance[f.owner];
+    const float stanceMul = sa == AIFactionStance::War ? 1.6f : (sa == AIFactionStance::Anarchy ? 1.3f : (sa == AIFactionStance::Hostile ? 1.2f : (sa == AIFactionStance::Deceiving ? 1.0f : 0.7f)));
+    const float ratio = (std::clamp)(w.power[f.attacker] / (std::max)(1.0f, w.power[f.owner]), 0.5f, 2.0f);
+    const float push = (0.5f + 1.2f * w.aggression[f.attacker]) * stanceMul * (1.0f + 0.35f * (static_cast<float>(f.attackerLinks) + 0.6f * static_cast<float>(f.attackerAllyLinks))) * ratio;
+    const float ownerMul = so == AIFactionStance::War ? 1.2f : (so == AIFactionStance::Anarchy ? 0.6f : 1.0f);     // a mobilised power digs in; an anarchic one cannot hold anything
+    const float hold = 0.9f * ownerMul * (1.0f + 0.3f * (static_cast<float>(f.ownerLinks) + 0.6f * static_cast<float>(f.ownerAllyLinks))) * (0.6f + 0.6f * f.influence / 100.0f) * (1.0f - 0.5f * w.chaos[f.owner]) * (1.0f - 0.04f * static_cast<float>(f.danger));
+    return (std::clamp)((hold - push) * 1.6f + noise, -6.0f, 1.5f);
+}
+void GamingAI::FactionTerritoryChanged(AIFactionWorld& w, int loser, int winner)
+{
+    if (loser < 0 || winner < 0 || loser >= w.count || winner >= w.count) return;
+    w.chaos[loser] = (std::min)(1.0f, w.chaos[loser] + 0.06f); w.chaos[winner] = (std::max)(0.0f, w.chaos[winner] - 0.01f);
+    w.rel[loser][winner] = PolClampRel(w.rel[loser][winner] - 5.0f); w.rel[winner][loser] = PolClampRel(w.rel[winner][loser] - 2.0f);
+}
+bool GamingAI::FactionHostileToPlayer(const AIFactionWorld& w, int fac, int standing)
+{
+    if (standing < -40) return true;                                                          // hated outright, whatever the faction's mood
+    if (fac < 0 || fac >= w.count) return false; const AIFactionStance s = w.stance[fac];
+    if (FactionAggressive(s)) return standing < 0;                                            // Anarchy, Hostile and War: anyone below neutral is a target
+    return s == AIFactionStance::Deceiving && standing < -25;                                  // the deceiver only drops its smile for someone it clearly dislikes
+}
+int GamingAI::FactionPatrolCount(AIFactionStance s, int baseCount, int danger)
+{
+    int extra = 0; switch (s) { case AIFactionStance::Anarchy: extra = 3; break; case AIFactionStance::War: extra = 4; break; case AIFactionStance::Hostile: extra = 2; break; case AIFactionStance::Deceiving: extra = 1; break; default: break; }
+    return (std::min)(7, baseCount + extra + (danger >= 3 ? 1 : 0));                           // (the ship table is small: the cap keeps room for traders and raiders)
+}
+const wchar_t* GamingAI::FactionStanceName(AIFactionStance s)
+{
+    switch (s) { case AIFactionStance::Anarchy: return L"ANARCHY"; case AIFactionStance::Hostile: return L"HOSTILE"; case AIFactionStance::Deceiving: return L"DECEIVING"; case AIFactionStance::Neutral: return L"NEUTRAL";
+                 case AIFactionStance::Welcoming: return L"WELCOMING"; case AIFactionStance::Friendly: return L"FRIENDLY"; case AIFactionStance::Curious: return L"CURIOUS"; default: return L"WAR"; }
+}
+float GamingAI::BountyJobStanding(AIFactionStance s, int hops) { return (std::clamp)(6.0f + static_cast<float>((std::max)(0, hops)) + (FactionAggressive(s) ? 4.0f : (s == AIFactionStance::Deceiving ? 2.0f : 0.0f)), 6.0f, 16.0f); }
 AIMarketQuote GamingAI::QuoteMarket(const AIMarketFacts& f)
 {
     AIMarketQuote q; q.supply = (std::clamp)(f.baseline + f.delta + f.wobble, -1.2f, 1.2f);
@@ -5613,4 +6751,5750 @@ bool GamingAI::StepWarp(AIWarpMemory& m, const AIWarpFacts& f)
     if (f.cruising && (f.dist < f.dropDist || !f.allowed)) return true;                                                                                                // arrived, or stand down for a fight
     if (f.cruising && f.obstacleClose) { m.lockUntil = f.time + f.lockSeconds; return true; }                                                                         // an obstacle is close: drop it and keep it off for a while
     return false;
+}
+
+// GOAL-DIRECTED STEERING.  The route has already chosen where to walk, so a clear and safe straight step is simply taken.  Only when it is blocked or dangerous are the other headings
+// compared: closeness to the wanted heading against danger, with a short hold on the last choice so he does not alternate left / right.  (This used to score "progress", penalise places
+// already visited and learn per-heading values; near a waypoint that made him wander in circles.)
+int GamingAI::PlanMissionMove(AIMissionNavigation& m, float x, float y, float gx, float gy,
+    float dt, const AINavigationCandidate* candidates, int count, bool committed)
+{
+    if (!candidates || count <= 0) return -1;
+    count = (std::min)(count, 16); dt = (std::clamp)(dt, 0.0f, 0.1f);
+    m.holdT -= dt;
+    if (candidates[0].clear && candidates[0].danger < 0.05f) { m.action = 0; return 0; }
+    const float distance = std::hypot(gx - x, gy - y);
+    const float ux = distance > 0.01f ? (gx - x) / distance : 0.0f, uy = distance > 0.01f ? (gy - y) / distance : 0.0f;
+    float best = -1.0e30f; int selected = -1;
+    for (int i = 0; i < count; ++i) {
+        const auto& c = candidates[i]; if (!c.clear) continue;
+        const float dx = c.x - x, dy = c.y - y, length = std::hypot(dx, dy);
+        const float align = length > 0.001f ? (dx * ux + dy * uy) / length : 0.0f;
+        const float score = align * 2.0f - c.danger * (committed ? 1.2f : 4.0f) + (i == m.action && m.holdT > 0 ? 0.6f : 0.0f);
+        if (score > best) { best = score; selected = i; }
+    }
+    if (selected != m.action) { m.action = selected; m.holdT = 0.5f; }
+    return selected;
+}
+
+int GamingAI::SelectStreetPathPoint(float x, float z, const float* pathX, const float* pathZ, int count,
+    AIStreetSegmentTest clear, const void* context, int& cursor)
+{
+    if (!pathX || !pathZ || count <= 0 || !clear) return -1;
+    cursor = (std::clamp)(cursor, 0, count - 1);
+    // The route point nearest to him, looking only forward.
+    int nearest = cursor; float bestD = 1.0e30f;
+    for (int i = cursor; i < (std::min)(count, cursor + 24); ++i) {
+        const float dx = pathX[i] - x, dz = pathZ[i] - z, d = dx * dx + dz * dz;
+        if (d < bestD) { bestD = d; nearest = i; }
+    }
+    cursor = nearest;
+    // Aim well ahead: a distant aim point cannot be overshot and orbited the way the next 1 m cell could.
+    for (int i = (std::min)(count - 1, nearest + 10); i > nearest; --i)
+        if (clear(context, pathX[i], pathZ[i])) return i;
+    if (bestD < 0.25f && nearest + 1 < count) return nearest + 1;       // standing on it: carry on to the next
+    return nearest;
+}
+
+int GamingAI::FindStreetBreakoutCell(int width, int height, int start, AITerrainReader reader, const void* context,
+    float preferX, float preferY, float minDistance, float maxDistance)
+{
+    constexpr int MaxCells = 192 * 192;
+    static thread_local std::array<int, MaxCells> queue{};
+    static thread_local std::array<uint8_t, MaxCells> seen{};
+    if (width <= 0 || height <= 0 || width > 192 || height > 192 || !reader || start < 0 || start >= width * height) return -1;
+    std::fill_n(seen.begin(), width * height, static_cast<uint8_t>(0));
+    const int sx = start % width, sy = start / width;
+    int head = 0, tail = 0, farthest = -1, chosen = -1; float farthestD = 4.0f, chosenScore = -1.0e30f;
+    queue[tail++] = start; seen[start] = 1;
+    while (head < tail) {
+        const int cell = queue[head++], x = cell % width, y = cell / width;
+        const float dx = static_cast<float>(x - sx), dy = static_cast<float>(y - sy), d = std::sqrt(dx * dx + dy * dy);
+        if (d > farthestD) { farthestD = d; farthest = cell; }
+        if (d >= minDistance && d <= maxDistance) {
+            const float score = dx * preferX + dy * preferY + d * 0.25f;
+            if (score > chosenScore) { chosenScore = score; chosen = cell; }
+        }
+        const int nx[4] = { x - 1, x + 1, x, x }, ny[4] = { y, y, y - 1, y + 1 };
+        for (int i = 0; i < 4; ++i) {
+            if (nx[i] < 0 || ny[i] < 0 || nx[i] >= width || ny[i] >= height) continue;
+            const int next = ny[i] * width + nx[i]; if (seen[next]) continue;
+            seen[next] = 1;
+            if (reader(context, next).clear) queue[tail++] = next;
+        }
+    }
+    return chosen >= 0 ? chosen : farthest;
+}
+
+int GamingAI::SelectStreetRouteExit(int size, int ix, int iz, int heading, int goalX, int goalZ, AIStreetExitTest test, const void* context, int& junctions)
+{
+    constexpr int Side = 64, States = Side * Side * 4;
+    // Breadth-first over (junction, heading).  Each queued state remembers the first exit that led to it.  Fixed scratch, no allocation.
+    static thread_local std::array<int16_t, States> queue{}, depth{};
+    static thread_local std::array<int8_t, States> first{};
+    static const int stepX[4] = { 1, 0, -1, 0 }, stepZ[4] = { 0, 1, 0, -1 };
+    junctions = 0;
+    if (!test || size <= 0 || size > Side || ix < 0 || iz < 0 || ix >= size || iz >= size || goalX < 0 || goalZ < 0 || goalX >= size || goalZ >= size) return -1;
+    if (ix == goalX && iz == goalZ) return heading & 3;
+    std::fill(depth.begin(), depth.end(), static_cast<int16_t>(-1));
+    int head = 0, tail = 0;
+    const int start = (iz * Side + ix) * 4 + (heading & 3);
+    queue[tail++] = static_cast<int16_t>(start); depth[start] = 0; first[start] = -1;
+    while (head < tail) {
+        const int state = queue[head++], dir = state & 3, x = (state / 4) % Side, z = (state / 4) / Side;
+        bool any = false;
+        for (int turn = 0; turn < 4; ++turn) {
+            static const int order[4] = { 0, 1, 3, 2 };                  // straight, the two turns, and back only if nothing else leads on
+            if (turn == 3 && any) break;
+            const int exit = (dir + order[turn]) & 3, nx = x + stepX[exit], nz = z + stepZ[exit];
+            if (nx < 0 || nz < 0 || nx >= size || nz >= size || !test(context, x, z, exit)) continue;
+            any = true;
+            const int next = (nz * Side + nx) * 4 + exit;
+            if (depth[next] >= 0) continue;
+            depth[next] = static_cast<int16_t>(depth[state] + 1);
+            first[next] = first[state] < 0 ? static_cast<int8_t>(exit) : first[state];
+            if (nx == goalX && nz == goalZ) { junctions = depth[next]; return first[next]; }
+            queue[tail++] = static_cast<int16_t>(next);
+        }
+    }
+    return -1;
+}
+
+int GamingAI::ObserveStreetDelivery(AIStreetDeliveryMemory& m, float distance, float dt)
+{
+    // Driving round a block can take the car farther away for a while, so only a long spell with no new best counts.
+    if (distance < m.best - 5.0f) { m.best = distance; m.idle = 0.0f; return 0; }
+    m.idle += (std::clamp)(dt, 0.0f, 0.1f);
+    if (m.idle < 40.0f) return 0;
+    m.idle = 0.0f; m.best = 1.0e9f;
+    return ++m.rescues;
+}
+
+AIStreetWorkOrder GamingAI::CommitStreetWork(AIStreetWorkMemory& m, const AIStreetWorkFacts& f)
+{
+    AIStreetWorkOrder o;
+    if (!f.inBuilding) { m = AIStreetWorkMemory{}; return o; }
+    const float dt = (std::clamp)(f.dt, 0.0f, 0.1f);
+    if (f.objective != m.objective) { m.objective = f.objective; m.have = f.have; m.idle = 0.0f; m.started = false; }
+    const bool working = f.work > m.work + 0.0001f;                    // the work bar moved on
+    const bool counted = f.have > m.have;                              // one more of the objective is done
+    m.itemIdle = working || f.work <= 0.0f ? 0.0f : m.itemIdle + dt;
+    m.idle = working || counted ? 0.0f : m.idle + dt;
+    m.work = f.work; m.have = f.have;
+    if (f.objectiveHere && (f.have > 0 || working)) m.started = true;
+    o.holdItem = f.atItem && f.work > 0.0f && m.itemIdle < 6.0f;       // a bar that has not moved for 6 s never will
+    o.finishHere = f.objectiveHere && m.started && m.idle < 60.0f;     // a minute with nothing done: give the other behaviour a chance
+    return o;
+}
+
+AIStreetLoopOrder GamingAI::GuardStreetLoop(AIStreetLoopMemory& m, const AIStreetLoopFacts& f)
+{
+    AIStreetLoopOrder o;
+    const float dt = (std::clamp)(f.dt, 0.0f, 0.1f);
+    m.clock += dt; m.breakT -= dt; m.shelveT -= dt; m.calmT += dt;
+    if (m.calmT > 90.0f) m.strikes = 0;                                 // a long stretch without a loop: forgiven
+    if (!m.primed) { m.primed = true; m.area = f.area; m.progress = f.progress; }
+    if (f.progress != m.progress) {                                     // something was achieved: all is well
+        m.progress = f.progress; m.count = m.next = 0; m.strikes = 0; m.changes = 0; m.breakT = m.shelveT = 0.0f;
+    }
+    bool looping = false;
+    if (f.area != m.area) {
+        // In and out of the same doors (or car) again and again is a loop too: five changes inside half a minute.
+        m.area = f.area; m.count = m.next = 0;
+        const int slots = static_cast<int>(m.changeAt.size());
+        m.changeAt[m.changeNext] = m.clock; m.changeNext = (m.changeNext + 1) % slots;
+        if (m.changes < slots) ++m.changes;
+        if (m.changes >= 5 && m.clock - m.changeAt[(m.changeNext + slots - 5) % slots] < 30.0f) { looping = true; m.changes = 0; }
+    }
+    m.sampleT += dt;
+    if (m.sampleT >= 1.0f) {
+        m.sampleT -= 1.0f;
+        m.x[m.next] = f.x; m.z[m.next] = f.z; m.busy[m.next] = f.working ? 1 : 0;
+        m.next = (m.next + 1) % AIStreetLoopMemory::Samples;
+        if (m.count < AIStreetLoopMemory::Samples) ++m.count;
+        // Two windows: a tight one (stuck on the spot / circling) and a long one (shuffling round a wider patch).
+        const int window[2] = { f.inCar ? 30 : (f.indoors ? 20 : 14), f.inCar ? 90 : (f.indoors ? 60 : 45) };
+        const float limit[2] = { f.inCar ? 50.0f : (f.indoors ? 7.0f : 12.0f), f.inCar ? 120.0f : (f.indoors ? 20.0f : 30.0f) };
+        for (int tier = 0; tier < 2 && !looping; ++tier) {
+            if (m.count < window[tier]) continue;
+            float lowX = f.x, highX = f.x, lowZ = f.z, highZ = f.z; int busy = 0;
+            for (int i = 1; i <= window[tier]; ++i) {
+                const int k = (m.next + AIStreetLoopMemory::Samples - i) % AIStreetLoopMemory::Samples;
+                lowX = (std::min)(lowX, m.x[k]); highX = (std::max)(highX, m.x[k]);
+                lowZ = (std::min)(lowZ, m.z[k]); highZ = (std::max)(highZ, m.z[k]); busy += m.busy[k];
+            }
+            if (tier == 0 && busy * 10 > window[tier] * 6) continue;    // busy at something: only the long window judges that
+            looping = (std::max)(highX - lowX, highZ - lowZ) < limit[tier];
+        }
+    }
+    if (looping) {
+        ++m.strikes; m.calmT = 0.0f; m.centreX = f.x; m.centreZ = f.z; m.count = m.next = 0;
+        m.breakT = 25.0f; m.shelveT = (std::min)(120.0f, 35.0f * static_cast<float>(m.strikes));
+        o.fresh = true;
+        if (m.strikes >= 3 && !f.inCar) { o.relocate = true; m.strikes = 0; m.breakT = 0.0f; }
+    }
+    else if (m.breakT > 0.0f && (f.arrived || std::hypot(f.x - m.centreX, f.z - m.centreZ) > (f.inCar ? 90.0f : 35.0f))) m.breakT = 0.0f;
+    o.breakOut = m.breakT > 0.0f; o.shelve = m.shelveT > 0.0f; o.strikes = m.strikes;
+    o.leaveCar = o.breakOut && f.inCar && m.strikes >= 2;
+    o.centreX = m.centreX; o.centreZ = m.centreZ;
+    return o;
+}
+
+AIGoalFix GamingAI::SolveGoalStall(AIGoalMemory& mem, AIGoalWatch& w, long sig, float dt, float rollA, float rollB, bool canVehicle, bool canFight, bool canRecover)
+{
+    w.fresh = false;
+    if (sig != w.sig)                                                                                                             // the task moved on: whatever was being tried gets the credit
+    {
+        if (w.fix != AIGoalFix::None) { const int i = static_cast<int>(w.fix) - 1; ++mem.tries[i]; ++mem.wins[i]; mem.value[i] += (1.0f - mem.value[i]) * 0.2f; }
+        w.sig = sig; w.stallT = 0.0f; w.fix = AIGoalFix::None; w.fixT = 0.0f; w.fails = 0; w.lastFix = -1; return AIGoalFix::None;
+    }
+    w.stallT += dt;
+    if (w.fix != AIGoalFix::None)
+    {
+        if ((w.fixT -= dt) > 0.0f) return w.fix;                                                                                  // still giving it a chance
+        const int i = static_cast<int>(w.fix) - 1; ++mem.tries[i]; mem.value[i] += (0.0f - mem.value[i]) * 0.2f; w.lastFix = i; w.fix = AIGoalFix::None; ++w.fails; w.stallT = 6.0f;        // it did not help: blamed, and the next one is tried soon
+    }
+    if (w.stallT < 8.0f) return AIGoalFix::None;
+    bool ok[5] = { true, true, canVehicle, canFight, canRecover }; if (w.lastFix >= 0 && w.lastFix < 5) ok[w.lastFix] = false;       // never the same fix twice running
+    int total = 0; for (int i = 0; i < 5; ++i) total += mem.tries[i]; const float eps = 0.25f / (1.0f + 0.1f * static_cast<float>(total));
+    int pick = -1; if (rollA < eps) { int n = 0; for (int i = 0; i < 5; ++i) if (ok[i]) ++n; int k = static_cast<int>(rollB * static_cast<float>(n) * 0.999f); for (int i = 0; i < 5; ++i) if (ok[i] && k-- == 0) { pick = i; break; } }
+    if (pick < 0) { float bv = -1.0f; for (int i = 0; i < 5; ++i) if (ok[i] && mem.value[i] > bv) { bv = mem.value[i]; pick = i; } }
+    if (pick < 0) pick = 0;
+    w.fix = static_cast<AIGoalFix>(1 + pick); w.fixT = 10.0f; w.fresh = true; return w.fix;
+}
+AIMoveAdvice GamingAI::SolveMovementStall(AIProblemMemory& mem, AIStall& s, float x, float y, float cx, float cy, float dt, float rollA, float rollB)
+{
+    AIMoveAdvice r; const float cl = std::sqrt(cx * cx + cy * cy);
+    if (s.cooldown > 0.0f) s.cooldown -= dt;
+    if (!s.init || (cl < 0.3f && s.fix == AIFix::Direct)) { s.init = true; s.ax = x; s.ay = y; s.aT = 0.0f; s.stallT = 0.0f; return r; }     // not trying to move: nothing to solve
+    if (s.fix != AIFix::Direct)                                                                                                                 // carrying out a fix
+    {
+        const float ux = cl > 0.01f ? cx / cl : 0.0f, uy = cl > 0.01f ? cy / cl : 0.0f; r.override = true; r.fix = s.fix;
+        switch (s.fix) { case AIFix::SideLeft: r.mx = -uy; r.my = ux; break; case AIFix::SideRight: r.mx = uy; r.my = -ux; break; case AIFix::BackOff: r.mx = -ux; r.my = -uy; break; default: r.mx = s.dx; r.my = s.dy; break; }
+        if ((s.fixT -= dt) <= 0.0f)                                                                                                             // judge it: did the actor get away from where it was stuck?
+        {
+            const int idx = static_cast<int>(s.fix) - 1; const float moved = std::sqrt((x - s.sx) * (x - s.sx) + (y - s.sy) * (y - s.sy)); const bool ok = moved > 0.8f;
+            ++mem.tries[idx]; if (ok) ++mem.wins[idx]; mem.value[idx] += ((ok ? 1.0f : 0.0f) - mem.value[idx]) * 0.2f;
+            s.fix = AIFix::Direct; s.ax = x; s.ay = y; s.aT = 0.0f; s.stallT = ok ? 0.0f : 0.5f;
+            if (ok) s.attempts = 0; else if (++s.attempts >= 6) { r.abandon = true; s.attempts = 0; s.cooldown = 3.0f; s.stallT = 0.0f; }
+        }
+        return r;
+    }
+    s.aT += dt;                                                                                                                                 // watching: every half second, has it moved?
+    if (s.aT >= 0.5f) { const float moved = std::sqrt((x - s.ax) * (x - s.ax) + (y - s.ay) * (y - s.ay)); s.stallT = (moved < 0.25f) ? s.stallT + s.aT : 0.0f; s.ax = x; s.ay = y; s.aT = 0.0f; }
+    if (s.stallT >= 1.0f && s.cooldown <= 0.0f)                                                                                                 // stalled: pick a fix (the best-valued, now and then a random one)
+    {
+        int total = 0; for (int i = 0; i < 4; ++i) total += mem.tries[i]; const float eps = 0.25f / (1.0f + 0.1f * static_cast<float>(total));
+        int pick = 0; if (rollA < eps) pick = static_cast<int>(rollB * 3.99f); else for (int i = 1; i < 4; ++i) if (mem.value[i] > mem.value[pick]) pick = i;
+        s.fix = static_cast<AIFix>(1 + pick); s.fixT = 0.9f; s.sx = x; s.sy = y;
+        const float side = (rollB < 0.5f) ? 1.0f : -1.0f, ang = side * (1.9f + 1.0f * rollA), ca = std::cos(ang), sa = std::sin(ang), ux = cl > 0.01f ? cx / cl : 1.0f, uy = cl > 0.01f ? cy / cl : 0.0f;
+        s.dx = ux * ca - uy * sa; s.dy = ux * sa + uy * ca;                                                                                      // the detour heads off to one side (about 110 - 165 degrees round)
+    }
+    return r;
+}
+int GamingAI::UnstickChoose(const AIUnstickMemory& m, float roll)
+{
+    const int total = m.tries[0] + m.tries[1] + m.tries[2]; const float eps = 0.22f / (1.0f + 0.15f * static_cast<float>(total));       // explore a lot at first, less as the evidence builds
+    if (roll < eps) { const int pick = static_cast<int>(roll / eps * 3.0f); return pick > 2 ? 2 : pick; }
+    int best = 0; for (int i = 1; i < 3; ++i) if (m.value[i] > m.value[best]) best = i; return best;
+}
+void GamingAI::UnstickReport(AIUnstickMemory& m, int a, bool ok)
+{
+    if (a < 0 || a > 2) return; ++m.tries[a]; if (ok) ++m.wins[a]; m.value[a] += ((ok ? 1.0f : 0.0f) - m.value[a]) * 0.2f;
+}
+void GamingAI::PoliceThiefEscaped(AIPoliceMemory& m) { ++m.losses; m.cunning = m.cunning + 0.08f > 1.0f ? 1.0f : m.cunning + 0.08f; }
+AIPoliceOrder GamingAI::PlanPoliceUnit(const AIPoliceMemory& m, const AIPoliceFacts& f, const AIPoliceUnit& u)
+{
+    AIPoliceOrder o; const float tau = 6.2831853f;
+    float smart = 0.14f * static_cast<float>(f.wanted) + 0.04f * static_cast<float>(f.level) + m.cunning; smart = (smart > 1.0f ? 1.0f : smart) * (f.aggression > 1.4f ? 1.4f : f.aggression); if (smart > 1.0f) smart = 1.0f;
+    o.reaction = (1.6f - 1.3f * smart) * (f.visible ? 1.0f : 1.4f); if (o.reaction < 0.15f) o.reaction = 0.15f;
+    o.speedScale = 0.82f + 0.34f * smart + 0.04f * static_cast<float>(f.wanted);
+    const float dx = f.px - u.x, dy = f.py - u.y, dist = std::sqrt(dx * dx + dy * dy) + 0.001f;
+    const float ux = dx / dist, uy = dy / dist;                                                                         // from the unit toward the thug
+    float hx = f.speed > 2.0f ? f.pvx / (f.speed + 0.001f) : m.headX, hy = f.speed > 2.0f ? f.pvy / (f.speed + 0.001f) : m.headY;     // the way he is going (or has usually gone)
+    const float hl = std::sqrt(hx * hx + hy * hy); if (hl > 0.001f) { hx /= hl; hy /= hl; } else { hx = ux; hy = uy; }
+    const float sp = f.speed > 4.0f ? f.speed : (m.avgSpeed > 4.0f ? m.avgSpeed : 6.0f);
+    float lead = smart * (dist / (u.car ? 24.0f : 9.0f)); if (lead > 3.5f) lead = 3.5f;                                     // seconds of lead: a clever unit aims where he WILL be
+    const float predX = f.px + hx * sp * lead, predY = f.py + hy * sp * lead;
+    const bool blind = !f.visible && f.sinceSeen > 1.5f;
+    if (f.inBuilding)                                                                                                   // he went inside: a cordon round the door
+    {
+        o.role = AIPoliceRole::Hold; const float a = tau * static_cast<float>(u.slot) / static_cast<float>(u.squad < 1 ? 1 : u.squad), r = u.car ? 16.0f : 8.0f;
+        o.targetX = f.px + std::cos(a) * r; o.targetY = f.py + std::sin(a) * r; o.shoot = false; return o;
+    }
+    if (blind)                                                                                                          // lost sight: search where he was, biased along his usual heading
+    {
+        o.role = AIPoliceRole::Search; const float reach = smart * 30.0f * (f.sinceSeen > 6.0f ? 1.0f : f.sinceSeen / 6.0f);
+        const float a = tau * static_cast<float>(u.slot) / static_cast<float>(u.squad < 1 ? 1 : u.squad);
+        o.targetX = f.lastX + hx * reach + std::cos(a) * 10.0f; o.targetY = f.lastY + hy * reach + std::sin(a) * 10.0f; return o;
+    }
+    if (!u.car)                                                                                                         // on foot: close in from all sides
+    {
+        o.role = AIPoliceRole::Surround; const float a = tau * static_cast<float>(u.slot) / static_cast<float>(u.squad < 1 ? 1 : u.squad) + 0.5f * std::sin(static_cast<float>(u.slot));
+        const float r = dist > 14.0f ? 4.0f : 7.0f; o.targetX = f.px + std::cos(a) * r; o.targetY = f.py + std::sin(a) * r; o.shoot = f.wanted >= 2; return o;
+    }
+    switch (u.slot % 4)                                                                                                 // cars share the work
+    {
+    case 0: o.role = AIPoliceRole::Pursue; o.targetX = f.px; o.targetY = f.py; break;
+    case 1: o.role = AIPoliceRole::Intercept; o.targetX = predX; o.targetY = predY; break;
+    case 2: { o.role = AIPoliceRole::Block; const float ahead = 18.0f + 14.0f * smart; o.targetX = f.px + hx * ahead; o.targetY = f.py + hy * ahead; break; }
+    default: { o.role = AIPoliceRole::Flank; const float side = (u.slot & 4) ? 1.0f : -1.0f; o.targetX = predX - hy * 12.0f * side; o.targetY = predY + hx * 12.0f * side; break; }
+    }
+    if (f.wanted >= 3 && f.inVehicle && dist < 22.0f && smart > 0.4f && (u.slot & 1) == 0) { o.role = AIPoliceRole::Ram; o.ram = true; o.targetX = f.px; o.targetY = f.py; o.speedScale *= 1.12f; }
+    o.shoot = f.wanted >= 4 && dist < 30.0f;
+    return o;
+}
+
+
+// =============================================================================================================================================
+// VEHICLE INTELLIGENCE  (see AIVehicleFacts in GamingAI.h)
+// Cost model: the per-call work is a stuck/TTC bookkeeping scan over at most 16 neighbours.  The heavy tactical evaluation (about 30 candidate lateral
+// positions x 16 neighbours x 6 horizons, in the worst case ~3000 float operations) runs only when it is DUE: at the profile's decision rate (lowered by
+// distance-based LOD), at once on an emergency event, and not at all while nothing is nearby and the vehicle is not stuck.  No allocation anywhere.
+// =============================================================================================================================================
+namespace {
+    constexpr float kVHorizon[7] = { 0.0f, 0.25f, 0.5f, 1.0f, 2.0f, 3.0f, 5.0f };               // prediction intervals in seconds (index 0 = now)
+    constexpr float kVStageTime[kAIVehicleStages] = { 0.6f, 1.1f, 1.8f, 2.6f, 3.6f, 4.8f, 6.2f, 8.5f };   // seconds of no progress that open recovery stages 1..8
+    std::atomic<bool> g_vehicleDebug{ false };
+
+    inline float VCl(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    inline float VAbs(float v) { return v < 0.0f ? -v : v; }
+
+    // One candidate manoeuvre: where to steer and how fast to go, with the outcome of its evaluation.
+    struct VCandidate {
+        float lat = 0, speed = 0, score = -1.0e9f, ttc = 1.0e9f, clearance = 99.0f;
+        AIVehicleReject reject = AIVehicleReject::None;
+        bool opposing = false, emergency = false, passes = false;
+    };
+
+    // Where a neighbour will be sideways after t seconds: heading for its reserved (claimed) lateral position when it has one, else carrying on at its current sideways speed.
+    inline float VNeighbourLat(const AIVehicleNeighbour& n, float t, float lo, float hi) {
+        const float move = n.claimed ? VCl(n.claimLat - n.lat, -4.0f * t, 4.0f * t) : n.latVel * t;
+        return VCl(n.lat + move, lo - 1.5f, hi + 1.5f);
+    }
+
+    // Remember a manoeuvre that did not work so it is not retried while the circumstances are unchanged.
+    inline void VRememberFailure(AIVehicleMemory& m, float lat, float until) {
+        m.failLat[m.failNext] = lat; m.failUntil[m.failNext] = until; m.failNext = (m.failNext + 1) % kAIVehicleFailSlots;
+    }
+
+    // EVALUATE one candidate: speed plan (follow / stop short of whatever blocks the swept lane), then the predicted collision sweep over the horizons, then the elimination tests
+    // (collision, physics, oncoming conflict, reservation) and finally the utility score.  A rejected candidate keeps score = -1e9 and its reason.
+    void VEvaluate(VCandidate& c, const AIVehicleFacts& f, const AIDriverProfile& p, const AIVehicleMemory& m, float brakeDecel, float tLook,
+                   const AIVehicleNeighbour* lead, float leadBumper, float myPriority)
+    {
+        const AIVehicleBody& b = f.body;
+        const float halfL = b.length * 0.5f, halfW = b.width * 0.5f, rate = (std::max)(0.5f, b.latRate);
+        const float margin = 1.0f + 1.6f * (1.0f - p.awareness);                                                       // longitudinal safety margin (m)
+        float latMargin = VCl(0.35f + 0.5f * p.defensive - 0.25f * p.aggression, 0.12f, 0.9f);                         // lateral clearance wanted beside another vehicle (m)
+        if (m.stage >= 3) latMargin *= 0.8f;                                                                           // being stuck lowers the standards a little
+        c.opposing = (c.lat < f.legalMinLat - 0.01f) || (c.lat > f.legalMaxLat + 0.01f);
+        const float dLatMove = VAbs(c.lat - f.lat);
+
+        // ---- SPEED PLAN: the fastest speed from which the vehicle can still match the speed of (or stop short of) whatever blocks the lane it will sweep ----
+        // vSafe: what the vehicle may do while SWEEPING sideways (every lane it passes through counts).  vDest: what it could do once settled in the destination lane - a candidate that slides
+        // into a free lane at low speed is judged by the speed it can then carry, which is what makes gaps and escape lanes worth taking.
+        float vSafe = c.emergency ? 0.0f : (std::max)(0.0f, f.desiredSpeed), vDest = vSafe;
+        const float headway = (0.35f + 0.75f * (1.0f - p.aggression)) * (1.0f + 0.3f * (1.0f - p.awareness));          // seconds of gap a cautious driver keeps
+        const float swLo = (std::min)(f.lat, c.lat), swHi = (std::max)(f.lat, c.lat);
+        for (int i = 0; i < f.count && !c.emergency; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i];
+            const float band = (b.width + n.width) * 0.5f + latMargin;
+            const float dLat = n.lat < swLo ? swLo - n.lat : (n.lat > swHi ? n.lat - swHi : 0.0f);
+            if (dLat >= band) continue;                                                                                // not in the swept lane
+            const float ahead = n.along - (halfL + n.length * 0.5f);
+            if (ahead < -0.5f) continue;                                                                               // alongside / behind: the sweep below handles it
+            const float nv = n.oncoming ? 0.0f : (std::max)(0.0f, n.speed);
+            const float standoff = 2.0f + headway * nv;
+            float stopDist;
+            if (n.oncoming) { const float e = (std::max)(f.speed, 3.0f), share = e / (e + VAbs(n.speed)); stopDist = (std::max)(0.0f, ahead * share - standoff); }   // both close: only our share of the gap is ours to stop in
+            else stopDist = (std::max)(0.0f, ahead - standoff);
+            const float vLimit = std::sqrt(nv * nv + 2.0f * brakeDecel * stopDist);                                    // v^2 = vLead^2 + 2 a d: arrive at the stand-off no faster than the leader
+            vSafe = (std::min)(vSafe, vLimit);
+            if (VAbs(n.lat - c.lat) < band) vDest = (std::min)(vDest, vLimit);
+        }
+        c.speed = vSafe;
+
+        // ---- PREDICTED COLLISION SWEEP over the configured horizons (limited by how far this driver looks) ----
+        bool hit = false; float ttc = 1.0e9f, clear = 99.0f;
+        for (int h = 0; h < 7; ++h) {
+            const float t = kVHorizon[h]; if (h > 1 && t > tLook) break;
+            float vt = f.speed > vSafe ? (std::max)(vSafe, f.speed - brakeDecel * t) : (std::min)(vSafe, f.speed + b.accel * t);   // speed after t seconds of the plan
+            const float x = (f.speed + vt) * 0.5f * t;
+            const float lt = f.lat + VCl(c.lat - f.lat, -rate * t, rate * t);
+            for (int i = 0; i < f.count; ++i) {
+                const AIVehicleNeighbour& n = f.neighbours[i];
+                const float nx = n.along + n.speed * t - x, nl = VNeighbourLat(n, t, f.minLat, f.maxLat);
+                const float lenPhys = halfL + n.length * 0.5f, widPhys = halfW + n.width * 0.5f, dl = VAbs(lt - nl);
+                if (VAbs(nx) < lenPhys + margin) clear = (std::min)(clear, dl - widPhys);                              // how close it gets sideways while level with it
+                if (h == 0) continue;
+                // Vehicles already overlapping NOW are a contact situation to escape from, not a reason to reject every option.
+                if (VAbs(n.along) < lenPhys && VAbs(n.lat - f.lat) < widPhys) continue;
+                if (VAbs(nx) < lenPhys + 0.3f && dl < widPhys + 0.1f) { hit = true; if (t < ttc) ttc = t; }
+            }
+        }
+        c.clearance = clear; c.ttc = ttc;
+        if (hit && !c.emergency) { c.reject = AIVehicleReject::Collision; return; }
+
+        // ---- PHYSICS: a sideways move too large for the speed and the tyres is not available ----
+        const float stab = VCl(dLatMove * VAbs(f.speed) / (VCl(b.grip, 0.3f, 2.0f) * 9.81f * 12.0f), 0.0f, 4.0f);
+        if (stab > 2.5f) { c.reject = AIVehicleReject::Physics; return; }
+
+        // ---- OPPOSING SIDE: never without permission; with it, the WHOLE manoeuvre (out, past the leader, back) must finish before any oncoming vehicle reaches the conflict point ----
+        if (c.opposing) {
+            if (!f.allowOpposing) { c.reject = AIVehicleReject::Boundary; return; }
+            float tPass = dLatMove / rate + VAbs(c.lat - f.desiredLat) / rate;                                         // out and back
+            if (lead) {
+                const float rel = (std::max)(1.5f, f.speed + b.accel * 1.0f - (std::max)(0.0f, lead->speed));
+                tPass += (leadBumper + b.length + lead->length + 2.0f * margin + 4.0f) / rel;
+            }
+            const float safety = 1.15f + 0.6f * (1.0f - p.riskTolerance);
+            for (int i = 0; i < f.count; ++i) {
+                const AIVehicleNeighbour& n = f.neighbours[i];
+                if (!n.oncoming || VAbs(n.lat - c.lat) > (halfW + n.width * 0.5f + 1.2f) || n.along < -n.length) continue;
+                const float gapN = (std::max)(0.0f, n.along - halfL - n.length * 0.5f);
+                if (gapN / ((std::max)(f.speed, 3.0f) + VAbs(n.speed)) < tPass * safety) { c.reject = AIVehicleReject::Oncoming; return; }
+            }
+        }
+
+        // ---- RESERVATIONS: another vehicle with equal or higher priority has already claimed this space ----
+        for (int i = 0; i < f.count; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i];
+            if (!n.claimed || n.priority < myPriority) continue;
+            if (VAbs(n.claimLat - c.lat) < (halfW + n.width * 0.5f + latMargin) * 0.9f && VAbs(n.along) < halfL + n.length * 0.5f + 10.0f + (std::max)(0.0f, f.speed - n.speed)) { c.reject = AIVehicleReject::Reserved; return; }
+        }
+
+        // ---- UTILITY SCORE (weights follow the driver's character) ----
+        const float wProgress = 3.0f + 2.0f * p.aggression + (f.racing ? 1.5f : 0.0f);
+        const float wClear = 1.2f + 1.5f * p.defensive, wRisk = 4.0f * (1.2f - 0.6f * p.riskTolerance);
+        const float wRoute = 1.4f + 1.2f * (1.0f - p.aggression) + 2.0f * f.cornerK, wTime = 0.6f, wStab = 1.1f - 0.4f * p.experience;
+        const float wOpp = 2.5f * (1.1f - p.overtakeConfidence) + 1.5f * (1.0f - p.aggression), wDisrupt = 1.0f + 1.5f * p.defensive;
+        const float progress = (0.4f * vSafe + 0.6f * vDest) / (std::max)(f.desiredSpeed, 1.0f);
+        const float clearTerm = VCl(clear / (2.0f * b.width), 0.0f, 1.0f);
+        const float riskTerm = c.ttc < 4.0f ? 1.0f - c.ttc / 4.0f : 0.0f;
+        const float deviation = VAbs(c.lat - f.desiredLat) / (std::max)(2.0f, (f.maxLat - f.minLat) * 0.5f);
+        const float exec = VCl(dLatMove / rate / 5.0f, 0.0f, 1.0f);
+        float disrupt = 0.0f;                                                                                          // would we cut in front of a faster vehicle behind?
+        float fail = 0.0f;
+        for (int i = 0; i < f.count; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i];
+            if (n.along < 0.0f && n.along > -(15.0f + b.length) && !n.oncoming && n.speed > vSafe + 2.0f && VAbs(n.lat - c.lat) < (halfW + n.width * 0.5f + 0.6f) && dLatMove > 0.8f) disrupt = 1.0f;
+        }
+        for (int k = 0; k < kAIVehicleFailSlots; ++k) if (m.failUntil[k] > f.time && VAbs(m.failLat[k] - c.lat) < 0.8f) fail = 1.0f;
+        const float win = (m.winUntil > f.time && VAbs(m.winLat - c.lat) < 0.8f) ? 1.0f : 0.0f;
+        const float nudge = (m.stage == 2 && dLatMove > 0.4f && dLatMove < 1.6f) ? 0.8f : 0.0f;                         // recovery stage 2: a small change of position is worth trying
+        c.score = wProgress * progress + wClear * clearTerm - wRisk * riskTerm - wRoute * deviation - wTime * exec - wStab * stab
+                - (c.opposing ? wOpp : 0.0f) - wDisrupt * disrupt - 2.5f * fail + 0.6f * win + nudge;
+    }
+
+    // DECIDE: build the candidate set, evaluate it, drop the impossible, take the best, then apply commitment and hysteresis.  Called only when a decision is due.
+    void VThink(AIVehicleMemory& m, const AIVehicleFacts& f, const AIDriverProfile& p, float ttcNow, bool emergency, float myPriority)
+    {
+        const AIVehicleBody& b = f.body;
+        const float halfL = b.length * 0.5f, halfW = b.width * 0.5f, rate = (std::max)(0.5f, b.latRate);
+        const float dmgK = 1.0f - 0.35f * VCl(b.damage, 0.0f, 1.0f);
+        const float maxBrake = b.brake * dmgK, comfBrake = maxBrake * (0.55f + 0.45f * p.brakingConfidence);
+        const float brakeDecel = emergency ? maxBrake : comfBrake;
+        const float tLook = 2.0f + 3.0f * p.awareness;
+        const float latMarginG = VCl(0.35f + 0.5f * p.defensive - 0.25f * p.aggression, 0.12f, 0.9f);
+        ++m.dbg.evaluations;
+
+        // The leader to pass: the nearest slower same-direction vehicle ahead in the current lane.
+        const AIVehicleNeighbour* lead = nullptr; float leadBumper = 1.0e9f;
+        for (int i = 0; i < f.count; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i];
+            if (n.oncoming || VAbs(n.lat - f.lat) >= (b.width + n.width) * 0.5f + latMarginG) continue;
+            const float ahead = n.along - (halfL + n.length * 0.5f);
+            if (ahead < -0.5f || ahead > 140.0f || n.speed > f.desiredSpeed - 1.0f) continue;
+            if (ahead < leadBumper) { leadBumper = ahead; lead = &n; }
+        }
+
+        // ---- CANDIDATE LATERAL POSITIONS: the navigation's wish, "stay here", an even grid across the corridor, and the exact pass lines hugging the nearest vehicles ----
+        VCandidate cand[kAIVehicleMaxCandidates]; int nc = 0;
+        const float maxDev = (m.stage >= 3) ? 1.0e9f : (6.0f + 6.0f * p.aggression) * (1.0f - 0.75f * f.cornerK);        // recovery stage 3: the search area widens
+        auto add = [&](float lat, bool force) {
+            lat = VCl(lat, f.minLat, f.maxLat);
+            if (!force && VAbs(lat - f.desiredLat) > maxDev && VAbs(lat - f.lat) > 0.05f) return;
+            lat = f.lat + VCl(lat - f.lat, -rate * 5.0f, rate * 5.0f);                                                 // only what can be reached within the longest horizon
+            for (int k = 0; k < nc; ++k) if (VAbs(cand[k].lat - lat) < 0.15f) return;
+            if (nc < kAIVehicleMaxCandidates - 1) cand[nc++].lat = lat;                                                // (one slot is kept for the emergency stop)
+        };
+        add(f.desiredLat, true); add(f.lat, true);
+        const float span = f.maxLat - f.minLat;
+        if (span > 0.1f) {
+            const float step = (std::max)(halfW + 0.2f, span / 16.0f);
+            for (float lat = f.minLat; lat <= f.maxLat + 0.001f; lat += step) add(lat, false);
+        }
+        for (int i = 0, used = 0; i < f.count && used < 4; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i]; if (VAbs(n.along) > 60.0f + VAbs(f.speed)) continue;
+            const float off = (b.width + n.width) * 0.5f + latMarginG + 0.15f;
+            add(n.lat + off, false); add(n.lat - off, false); ++used;
+        }
+
+        // ---- EVALUATE every candidate; eliminate the impossible BEFORE scoring ----
+        int best = -1, viable = 0; float second = -1.0e9f;
+        for (int k = 0; k < static_cast<int>(AIVehicleReject::Count); ++k) m.dbg.rejected[k] = 0;
+        bool passViable = false;
+        for (int k = 0; k < nc; ++k) {
+            VEvaluate(cand[k], f, p, m, brakeDecel, tLook, lead, leadBumper, myPriority);
+            if (lead) cand[k].passes = VAbs(cand[k].lat - lead->lat) > (halfW + lead->width * 0.5f + latMarginG);
+            if (cand[k].reject != AIVehicleReject::None) { ++m.dbg.rejected[static_cast<int>(cand[k].reject)]; continue; }
+            ++viable; if (cand[k].passes && lead) passViable = true;
+            if (best < 0 || cand[k].score > cand[best].score) { if (best >= 0) second = cand[best].score; best = k; }
+            else if (cand[k].score > second) second = cand[k].score;
+        }
+        m.dbg.candidates = static_cast<uint8_t>(nc); m.dbg.viable = static_cast<uint8_t>(viable);
+
+        // ---- NOTHING VIABLE: the maximum controlled stop is always available ----
+        VCandidate stop; stop.lat = f.lat; stop.emergency = true;
+        if (best < 0) { VEvaluate(stop, f, p, m, maxBrake, tLook, lead, leadBumper, myPriority); stop.score = 0.0f; stop.reject = AIVehicleReject::None; emergency = true; }
+        VCandidate chosen = (best >= 0) ? cand[best] : stop;
+
+        // ---- COMMITMENT: keep the manoeuvre in progress unless the new one is clearly better (hysteresis).  Emergencies always override. ----
+        const float hyst = 0.35f + 0.5f * (1.0f - p.aggression);
+        if (!emergency && best >= 0 && m.commitT > 0.0f) {
+            int keep = -1;
+            for (int k = 0; k < nc; ++k) if (cand[k].reject == AIVehicleReject::None && VAbs(cand[k].lat - m.targetLat) < 0.45f && (keep < 0 || VAbs(cand[k].lat - m.targetLat) < VAbs(cand[keep].lat - m.targetLat))) keep = k;
+            if (keep >= 0 && chosen.score < cand[keep].score + hyst) chosen = cand[keep];
+        }
+
+        // ---- CLASSIFY the decision ----
+        const float shift = VAbs(chosen.lat - f.lat);
+        AIManoeuvre kind;
+        if (emergency) kind = AIManoeuvre::EmergencyBrake;
+        else if (shift > 0.6f) kind = (lead && chosen.passes) ? AIManoeuvre::Overtake : AIManoeuvre::LaneShift;
+        else if (chosen.speed < 0.6f && f.desiredSpeed > 2.0f) kind = AIManoeuvre::Wait;
+        else if (chosen.speed < f.desiredSpeed * 0.97f) kind = (chosen.speed >= f.speed - 0.5f) ? AIManoeuvre::Follow : AIManoeuvre::Brake;
+        else kind = AIManoeuvre::Cruise;
+
+        // ---- OVERTAKE PHASES: opportunity -> preparation -> commitment -> execution -> return -> complete (or abort when the plan stops being safe) ----
+        if (kind == AIManoeuvre::Overtake) {
+            if (m.overtake == AIOvertakePhase::None || m.overtake == AIOvertakePhase::Complete || m.overtake == AIOvertakePhase::Opportunity) m.overtake = AIOvertakePhase::Preparation;
+            else if (m.overtake == AIOvertakePhase::Preparation) m.overtake = AIOvertakePhase::Commitment;
+            else if (m.overtake == AIOvertakePhase::Commitment) m.overtake = AIOvertakePhase::Execution;
+            if (lead) m.overtakeLead = lead->id;
+        }
+        else if (m.overtake == AIOvertakePhase::Preparation || m.overtake == AIOvertakePhase::Commitment || m.overtake == AIOvertakePhase::Execution) {
+            const AIVehicleNeighbour* L = nullptr;
+            for (int i = 0; i < f.count; ++i) if (f.neighbours[i].id == m.overtakeLead) { L = &f.neighbours[i]; break; }
+            if (!L || L->along < 0.0f) m.overtake = AIOvertakePhase::Return;                                           // the leader is behind us: swing back
+            else { VRememberFailure(m, chosen.lat, f.time + 6.0f); m.overtake = AIOvertakePhase::Complete; }          // circumstances changed with the leader still ahead: ABORT and remember it
+        }
+        else if (m.overtake == AIOvertakePhase::Return) { if (VAbs(f.lat - f.desiredLat) < 0.6f) m.overtake = AIOvertakePhase::Complete; }
+        else if (m.overtake == AIOvertakePhase::Complete) m.overtake = AIOvertakePhase::None;
+        if (kind != AIManoeuvre::Overtake && m.overtake == AIOvertakePhase::None && passViable) m.overtake = AIOvertakePhase::Opportunity;
+        if (m.overtake == AIOvertakePhase::Return && kind != AIManoeuvre::Overtake) kind = AIManoeuvre::LaneShift;    // returning to the lane is still a lateral move
+
+        // ---- STABILITY: count direction reversals of the lateral decision (oscillation) and start the commitment timer for a new lateral decision ----
+        const float dir = shift > 0.5f ? ((chosen.lat > f.lat) ? 1.0f : -1.0f) : 0.0f;
+        if (dir != 0.0f && m.lastDir != 0.0f && dir != m.lastDir) { ++m.flips; m.flipT = 3.0f; }
+        if (dir != 0.0f) m.lastDir = dir;
+        if (VAbs(chosen.lat - m.targetLat) > 0.45f && !emergency) m.commitT = (kind == AIManoeuvre::Overtake ? 1.5f : 0.6f) + 0.8f * (1.0f - p.aggression) + (m.flips >= 3 ? 1.0f : 0.0f);
+
+        // ---- CONFIDENCE and result ----
+        const float riskTerm = chosen.ttc < 4.0f ? 1.0f - chosen.ttc / 4.0f : 0.0f;
+        m.confidence = emergency ? 0.2f : VCl(1.0f - 0.8f * riskTerm - (viable <= 1 ? 0.2f : 0.0f), 0.1f, 1.0f);
+        m.dbg.ttc = (std::min)(ttcNow, chosen.ttc); m.dbg.bestScore = chosen.score; m.dbg.confidence = m.confidence;
+        m.targetLat = chosen.lat; m.targetSpeed = chosen.speed; m.manoeuvre = kind;
+    }
+}
+
+AIDriverProfile GamingAI::VehicleDriverProfile(AIDriverType type, float difficulty01) {
+    //                                aggr  pat   react risk  ovtk  def   brake aware exp   rate  recov
+    struct Row { float v[11]; };
+    static const Row kRows[8] = {
+        { { 0.15f, 0.85f, 0.45f, 0.10f, 0.15f, 0.90f, 0.80f, 0.60f, 0.60f,  8.0f, 0.50f } },   // defensive civilian
+        { { 0.30f, 0.70f, 0.35f, 0.25f, 0.35f, 0.60f, 0.80f, 0.70f, 0.75f, 10.0f, 0.65f } },   // experienced civilian
+        { { 0.25f, 0.50f, 0.65f, 0.20f, 0.15f, 0.40f, 0.50f, 0.40f, 0.25f,  6.0f, 0.30f } },   // inexperienced
+        { { 0.90f, 0.30f, 0.25f, 0.75f, 0.85f, 0.15f, 0.85f, 0.70f, 0.70f, 14.0f, 0.70f } },   // aggressive racer
+        { { 0.70f, 0.60f, 0.15f, 0.50f, 0.70f, 0.50f, 0.95f, 0.95f, 0.95f, 18.0f, 0.90f } },   // professional racer
+        { { 0.75f, 0.45f, 0.20f, 0.60f, 0.90f, 0.25f, 0.85f, 0.80f, 0.80f, 16.0f, 0.75f } },   // opportunistic racer
+        { { 0.45f, 0.70f, 0.20f, 0.30f, 0.40f, 0.85f, 0.90f, 0.85f, 0.85f, 14.0f, 0.80f } },   // highly defensive racer
+        { { 1.00f, 0.15f, 0.30f, 0.95f, 0.95f, 0.05f, 0.70f, 0.50f, 0.45f, 14.0f, 0.50f } },   // reckless racer
+    };
+    const Row& r = kRows[static_cast<int>(type) & 7];
+    AIDriverProfile p;
+    p.aggression = r.v[0]; p.patience = r.v[1]; p.reaction = r.v[2]; p.riskTolerance = r.v[3]; p.overtakeConfidence = r.v[4]; p.defensive = r.v[5];
+    p.brakingConfidence = r.v[6]; p.awareness = r.v[7]; p.experience = r.v[8]; p.decisionRate = r.v[9]; p.recovery = r.v[10];
+    // DIFFICULTY changes competence, never speed: a harder driver reacts sooner, sees more, decides faster and recovers better.
+    const float d = VCl(difficulty01, 0.0f, 1.0f);
+    p.reaction *= 1.5f - 0.9f * d; p.awareness = VCl(p.awareness * (0.8f + 0.35f * d), 0.0f, 1.0f); p.experience = VCl(p.experience * (0.8f + 0.35f * d), 0.0f, 1.0f);
+    p.decisionRate *= 0.8f + 0.5f * d; p.recovery = VCl(p.recovery * (0.8f + 0.35f * d), 0.0f, 1.0f);
+    return p;
+}
+
+AIVehicleOrder GamingAI::PlanVehicle(AIVehicleMemory& m, const AIVehicleFacts& f, const AIDriverProfile& p) {
+    const float dt = VCl(f.dt, 0.0005f, 0.25f);
+    const AIVehicleBody& b = f.body;
+    if (!m.started) { m.started = true; m.outLat = f.lat; m.outSpeed = f.speed; m.targetLat = f.desiredLat; m.targetSpeed = f.desiredSpeed; m.thinkT = 0.0f; }
+    const AIManoeuvre prevKind = m.manoeuvre; const uint8_t prevStage = m.stage;
+    m.commitT = (std::max)(0.0f, m.commitT - dt); m.reverseCool = (std::max)(0.0f, m.reverseCool - dt);
+    if (m.flipT > 0.0f) { m.flipT -= dt; if (m.flipT <= 0.0f) m.flips = 0; }
+    const float myPriority = m.stuckT + static_cast<float>(f.id) * 1.0e-4f;                                          // deadlock priority: who has waited longest, id as the deterministic tie-break
+
+    // ---- 1. CHEAP PER-CALL SCAN: time to collision with what is in the lane we are in (the event trigger for an emergency reassessment) ----
+    float ttcNow = 1.0e9f;
+    for (int i = 0; i < f.count; ++i) {
+        const AIVehicleNeighbour& n = f.neighbours[i];
+        if (VAbs(n.lat - f.lat) >= (b.width + n.width) * 0.5f + 0.35f) continue;
+        const float ahead = n.along - (b.length + n.length) * 0.5f, closing = f.speed - n.speed;
+        if (ahead < -0.5f || closing <= 0.1f) continue;
+        ttcNow = (std::min)(ttcNow, (std::max)(0.0f, ahead) / closing);
+    }
+    const float emergTTC = VCl(1.0f + 1.6f * p.awareness + 0.8f * p.experience - 1.2f * p.reaction, 0.8f, 3.5f);        // slow reactions notice late
+    const bool emergencyNow = ttcNow < emergTTC && !f.grace;
+    if (emergencyNow && !m.emergency) { m.forceThink = true; ++m.dbg.emergencies; }
+    m.emergency = emergencyNow;
+
+    // ---- 2. PROGRESS / STUCK DETECTION and the eight recovery stages ----
+    const bool wants = f.desiredSpeed > 2.5f && !f.legitimateStop;
+    const float spd = VAbs(f.speed);
+    if (wants && spd < 1.2f && m.reverseT <= 0.0f) { m.stuckT += dt * (1.0f + (f.inContact ? 0.8f : 0.0f) + (f.facingError > 1.9f ? 1.0f : 0.0f)); m.movingT = 0.0f; }
+    else if (spd > 3.0f && m.reverseT <= 0.0f) {
+        m.movingT += dt;
+        if (m.movingT > 0.8f) {
+            m.stuckT = (std::max)(0.0f, m.stuckT - dt * 3.0f);
+            if (m.stage > 0 && m.stuckT < 0.2f) { m.winLat = m.targetLat; m.winUntil = f.time + 8.0f; ++m.dbg.recoveries; m.reversals = 0; m.stage = 0; m.yieldT = 0.0f; }   // it worked: favour it for a while
+        }
+    }
+    else if (!wants) m.stuckT = (std::max)(0.0f, m.stuckT - dt * 2.0f);
+    if (m.flips >= 4) m.stuckT += dt * 0.5f;                                                                        // left-right oscillation is no progress either
+    const float scale = VCl(0.7f + 0.6f * p.patience - 0.25f * p.recovery, 0.5f, 1.5f);
+    uint8_t stage = 0; for (int k = 0; k < kAIVehicleStages; ++k) if (m.stuckT >= kVStageTime[k] * scale) stage = static_cast<uint8_t>(k + 1);
+    if (stage > m.stage) {                                                                                          // a stage has FAILED to free the vehicle: remember what was tried, reassess at once
+        if (VAbs(m.targetLat - f.lat) > 0.3f) VRememberFailure(m, m.targetLat, f.time + 6.0f + 8.0f * p.patience);
+        m.forceThink = true;
+    }
+    m.stage = stage;
+
+    // ---- 3. DEADLOCK: stuck vehicles waiting on each other.  The one with the highest priority (waited longest, id as tie-break) goes; the others yield and make room. ----
+    m.yieldNow = false;
+    if (m.yieldT < 0.0f) m.yieldT = (std::min)(0.0f, m.yieldT + dt);                                               // a yield that ran too long is on cooldown: this vehicle tries too
+    const AIVehicleNeighbour* winner = nullptr;
+    if (stage >= 5 && m.yieldT >= 0.0f) {
+        for (int i = 0; i < f.count; ++i) {
+            const AIVehicleNeighbour& n = f.neighbours[i];
+            if (!n.stuck || VAbs(n.along) > (b.length + n.length) * 0.5f + 14.0f || VAbs(n.lat - f.lat) > 6.0f) continue;
+            if (n.priority > myPriority && (!winner || n.priority > winner->priority)) winner = &n;
+        }
+        if (winner) { m.yieldNow = true; m.yieldT += dt; if (m.yieldT > 3.5f) m.yieldT = -4.0f; }
+    }
+
+    // ---- 4. REVERSE (stage 6+): only with room behind and not twice in a row; afterwards the forward search resumes with the failures remembered ----
+    if (m.reverseT > 0.0f) {
+        m.reverseT -= dt;
+        if (f.rearClear < 1.0f || m.reverseT <= 0.0f) {
+            m.reverseT = 0.0f; m.reverseCool = 3.0f; ++m.reversals;
+            m.stuckT = kVStageTime[(std::min)(1 + m.reversals, 6)] * scale;                                         // back to a mid stage, not zero: the next escalation comes sooner
+            m.forceThink = true;
+        }
+    }
+    else if (stage >= 6 && m.reverseCool <= 0.0f && f.mayReverse && f.rearClear > 2.0f) {
+        m.reverseT = VCl(0.6f + f.rearClear * 0.22f, 0.7f, 1.9f);
+        m.reverseSide = ((f.maxLat - f.lat) >= (f.lat - f.minLat)) ? 1.0f : -1.0f;                                  // the nose swings toward the side with more room
+        m.manoeuvre = AIManoeuvre::Reverse;
+    }
+
+    // ---- 5. DECIDE (when due) ----
+    const bool idle = f.count == 0 && stage == 0 && m.reverseT <= 0.0f;
+    if (idle) {                                                                                                     // FAST PATH: nothing near, nothing wrong - the navigation's wish is the plan, at zero cost
+        m.targetLat = f.desiredLat; m.targetSpeed = f.desiredSpeed; m.manoeuvre = AIManoeuvre::Cruise; m.confidence = 1.0f; m.dbg.ttc = 1.0e9f; m.dbg.candidates = 0; m.dbg.viable = 0;
+        if (m.overtake == AIOvertakePhase::Execution || m.overtake == AIOvertakePhase::Commitment || m.overtake == AIOvertakePhase::Preparation) m.overtake = AIOvertakePhase::Return;
+        else if (m.overtake == AIOvertakePhase::Return && VAbs(f.lat - f.desiredLat) < 0.6f) m.overtake = AIOvertakePhase::Complete;
+        else if (m.overtake == AIOvertakePhase::Complete || m.overtake == AIOvertakePhase::Opportunity) m.overtake = AIOvertakePhase::None;
+        m.thinkT = 0.0f;
+    }
+    else if (m.reverseT <= 0.0f) {
+        m.thinkT -= dt;
+        const float interval = (1.0f / VCl(p.decisionRate, 2.0f, 40.0f)) * (1.0f + 3.0f * VCl(f.lod, 0.0f, 1.0f));   // distant / unimportant vehicles think less often
+        if (m.forceThink || m.thinkT <= 0.0f) {
+            VThink(m, f, p, ttcNow, emergencyNow, myPriority);
+            m.thinkT = (ttcNow < 3.0f) ? (std::min)(interval, 0.05f) : interval;                                   // vehicles in danger get tactical priority
+            m.forceThink = false;
+        }
+    }
+
+    // ---- 6. COMPOSE THE ORDER (smoothed: no sudden steering or pedal jumps except in an emergency) ----
+    AIVehicleOrder o; o.stage = stage; o.ttc = ttcNow; o.confidence = m.confidence; o.overtake = m.overtake;
+    o.manoeuvre = m.manoeuvre; o.emergency = m.emergency;
+    float tLat = m.targetLat, tSpeed = m.targetSpeed;
+    if (m.yieldNow) {                                                                                               // yield: hold position and slide away from the vehicle that has priority to give it room
+        const float away = (winner && winner->lat > f.lat) ? -1.0f : 1.0f;
+        tLat = VCl(f.lat + away * 1.2f, f.minLat, f.maxLat); tSpeed = 0.0f; o.manoeuvre = AIManoeuvre::Yield; o.yield = true;
+    }
+    if (m.reverseT > 0.0f) { o.reverse = true; o.manoeuvre = AIManoeuvre::Reverse; tSpeed = -2.0f; tLat = VCl(f.lat + m.reverseSide * 1.0f, f.minLat, f.maxLat); }
+    else if (stage >= 2 && stage < 6 && o.manoeuvre == AIManoeuvre::Cruise) o.manoeuvre = AIManoeuvre::Recover;
+    const bool following = (o.manoeuvre == AIManoeuvre::Cruise || o.manoeuvre == AIManoeuvre::Follow || o.manoeuvre == AIManoeuvre::Brake || o.manoeuvre == AIManoeuvre::Wait);
+    const float latStep = b.latRate * (m.emergency ? 3.0f : 1.4f) * dt;
+    if (following && VAbs(tLat - f.desiredLat) < 0.05f) m.outLat = tLat;                                            // cruising: the navigation's own line, untouched
+    else m.outLat += VCl(tLat - m.outLat, -latStep, latStep);
+    m.outLat = VCl(m.outLat, f.lat - 4.0f, f.lat + 4.0f);
+    if (m.emergency || o.reverse) m.outSpeed = tSpeed;
+    else {
+        if (tSpeed < m.outSpeed) m.outSpeed = (std::max)(tSpeed, m.outSpeed - b.brake * 1.4f * dt);                // smooth braking ...
+        else m.outSpeed = (std::min)(tSpeed, m.outSpeed + b.accel * 2.0f * dt);                                     // ... and throttle
+        if (tSpeed > f.speed) m.outSpeed = (std::max)(m.outSpeed, f.speed);                                         // never hold a vehicle back below what it is already doing
+    }
+    o.targetLat = m.outLat; o.targetSpeed = m.outSpeed;
+    o.replan = stage >= 7;
+    o.resetAllowed = stage >= 8 && (m.reversals >= 1 || !f.mayReverse || f.rearClear < 2.0f);                       // the emergency recovery mechanism is the LAST resort
+    m.resetAllowed = o.resetAllowed; m.replan = o.replan;
+
+    // ---- 7. DIAGNOSTICS (state changes only, and only when switched on) ----
+    if (g_vehicleDebug.load(std::memory_order_relaxed) && (o.manoeuvre != prevKind || stage != prevStage)) {
+        static const wchar_t* const kNames[10] = { L"Cruise", L"Follow", L"Brake", L"Emergency", L"LaneShift", L"Overtake", L"Yield", L"Wait", L"Reverse", L"Recover" };
+        debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[VehicleAI] id=" + std::to_wstring(f.id) + L" " + kNames[static_cast<int>(o.manoeuvre) % 10] + L" stage=" + std::to_wstring(static_cast<int>(stage))
+            + L" ttc=" + std::to_wstring(ttcNow > 99.0f ? 99.0f : ttcNow) + L" conf=" + std::to_wstring(m.confidence) + L" viable=" + std::to_wstring(static_cast<int>(m.dbg.viable)) + L"/" + std::to_wstring(static_cast<int>(m.dbg.candidates))
+            + L" stuck=" + std::to_wstring(m.stuckT));
+    }
+    return o;
+}
+
+// DEADLOCK RESOLUTION: who moves first when several vehicles wait on each other.  Deterministic: score from time waited, free escape space, right of way, urgency and the ability to
+// reverse; the lowest id wins a tie.  Returns the index of the vehicle granted movement priority (-1 for an empty list); the others hold or make room.
+int GamingAI::ResolveVehicleDeadlock(const AIVehicleDeadlockEntry* entries, int count) {
+    int best = -1; float bestScore = -1.0e30f;
+    for (int i = 0; i < count; ++i) {
+        const AIVehicleDeadlockEntry& e = entries[i];
+        const float s = e.waited * 1.0f + e.escapeSpace * 0.6f + e.rightOfWay * 2.0f + e.urgency + (e.canReverse ? 0.5f : 0.0f);
+        if (best < 0 || s > bestScore + 1.0e-4f || (VAbs(s - bestScore) <= 1.0e-4f && e.id < entries[best].id)) { best = i; bestScore = s; }
+    }
+    return best;
+}
+
+void GamingAI::SetVehicleDebug(bool enabled) { g_vehicleDebug.store(enabled, std::memory_order_relaxed); }
+bool GamingAI::VehicleDebugEnabled() { return g_vehicleDebug.load(std::memory_order_relaxed); }
+
+// REPEATABLE SCENARIOS (section 23 of the brief).  A deterministic one-dimensional world drives real PlanVehicle brains through kinematics limited by each vehicle's body, so
+// the same code the games run is checked for collisions, recovery time and failed manoeuvres.  Call on demand (for example from a debug key); nothing runs automatically.
+namespace {
+    struct VSim {
+        float s = 0, x = 0, v = 0, len = 4.5f, wid = 1.8f, desiredSpeed = 0, desiredLat = 0, minLat = -3.5f, maxLat = 3.5f, legalMin = -3.5f, legalMax = 3.5f;
+        float dir = 1.0f;                       // travel direction along s
+        bool allowOpposing = false, fixed = false;
+        AIVehicleMemory mem; AIDriverProfile prof = GamingAI::VehicleDriverProfile(AIDriverType::ProfessionalRacer, 0.7f);
+    };
+    // Runs `n` vehicles for `seconds`; returns the collision count and fills the result.  Lateral x is measured to the right of +s; each vehicle's own lat is x * dir.
+    void VRunSim(VSim* v, int n, float seconds, AIVehicleScenarioResult& r) {
+        const float dt = 0.05f; bool pairHit[8][8] = {}; r.minGap = 1.0e9f;
+        for (float t = 0.0f; t < seconds; t += dt) {
+            for (int i = 0; i < n; ++i) {
+                VSim& e = v[i]; if (e.fixed) continue;
+                AIVehicleNeighbour nb[kAIVehicleMaxNeighbours]; int nn = 0; float rear = 30.0f;
+                for (int j = 0; j < n && nn < kAIVehicleMaxNeighbours; ++j) {
+                    if (j == i) continue; const VSim& o = v[j]; const float along = (o.s - e.s) * e.dir; if (along > 160.0f || along < -60.0f) continue;
+                    AIVehicleNeighbour& q = nb[nn++]; q = AIVehicleNeighbour();
+                    q.along = along; q.lat = o.x * e.dir; q.speed = o.v * o.dir * e.dir; q.length = o.len; q.width = o.wid; q.id = j; q.oncoming = (o.dir != e.dir);
+                    q.stationary = VAbs(o.v) < 0.3f; q.stuck = !o.fixed && o.mem.stuckT > 1.0f; q.claimed = o.mem.started && !o.fixed; q.claimLat = o.mem.outLat * (o.dir * e.dir); q.priority = o.mem.stuckT + static_cast<float>(j) * 1.0e-4f;
+                    if (along < 0.0f && VAbs(q.lat - e.x * e.dir) < 2.0f) rear = (std::min)(rear, -along - (o.len + e.len) * 0.5f);
+                }
+                AIVehicleFacts f; f.id = i; f.time = t; f.dt = dt; f.lat = e.x * e.dir; f.speed = e.v;
+                f.body.length = e.len; f.body.width = e.wid; f.body.accel = 5.0f; f.body.brake = 9.0f; f.body.latRate = 4.0f;
+                f.minLat = e.minLat; f.maxLat = e.maxLat; f.legalMinLat = e.legalMin; f.legalMaxLat = e.legalMax; f.desiredLat = e.desiredLat; f.desiredSpeed = e.desiredSpeed;
+                f.rearClear = (std::max)(0.0f, rear); f.allowOpposing = e.allowOpposing; f.racing = true; f.neighbours = nb; f.count = nn;
+                const AIVehicleOrder o = GamingAI::PlanVehicle(e.mem, f, e.prof);
+                // Execute through limited kinematics: the vehicle only accelerates / brakes / slides as its body allows.
+                const float a = (o.targetSpeed > e.v) ? 5.0f : -9.0f * (o.emergency ? 1.0f : 0.8f);
+                e.v = o.reverse ? -2.0f : (a > 0.0f ? (std::min)(o.targetSpeed, e.v + a * dt) : (std::max)(o.targetSpeed, e.v + a * dt));
+                const float dl = VCl(o.targetLat - f.lat, -4.0f * dt, 4.0f * dt);
+                e.x += dl * e.dir; e.x = VCl(e.x, e.minLat, e.maxLat);
+            }
+            for (int i = 0; i < n; ++i) if (!v[i].fixed) v[i].s += v[i].v * v[i].dir * dt;
+            for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) {
+                const float ds = VAbs(v[i].s - v[j].s) - (v[i].len + v[j].len) * 0.5f, dx = VAbs(v[i].x - v[j].x) - (v[i].wid + v[j].wid) * 0.5f;
+                if (dx < 0.4f) r.minGap = (std::min)(r.minGap, ds);
+                if (ds < 0.0f && dx < 0.0f && i < 8 && j < 8 && !pairHit[i][j]) { pairHit[i][j] = true; ++r.collisions; }
+            }
+        }
+        for (int i = 0; i < n; ++i) { r.evaluations += v[i].mem.dbg.evaluations; for (int k = 0; k < kAIVehicleFailSlots; ++k) if (v[i].mem.failUntil[k] > 0.0f) ++r.failedManoeuvres; }
+    }
+}
+
+int GamingAI::RunVehicleScenarios(AIVehicleScenarioResult* results, int capacity, bool log) {
+    int done = 0;
+    auto finish = [&](AIVehicleScenarioResult& r) {
+        if (log) debug.logLevelMessage(LogLevel::LOG_INFO, std::wstring(L"[VehicleAI scenario] ") + r.name + (r.passed ? L" PASS" : L" FAIL") + L" collisions=" + std::to_wstring(r.collisions)
+            + L" minGap=" + std::to_wstring(r.minGap) + L" resolve=" + std::to_wstring(r.resolveTime) + L"s evals=" + std::to_wstring(r.evaluations) + L" failedManoeuvres=" + std::to_wstring(r.failedManoeuvres));
+    };
+    // 1. A slow vehicle in front of a faster one on a road wide enough to pass.
+    if (done < capacity) {
+        VSim v[2]; AIVehicleScenarioResult& r = results[done]; r = AIVehicleScenarioResult(); r.name = L"Slow vehicle obstructing";
+        for (int i = 0; i < 2; ++i) { v[i].maxLat = 6.0f; v[i].legalMin = 0.5f; v[i].legalMax = 6.0f; }                // a road two vehicles wide on the driving side
+        v[0].s = 0; v[0].v = 25; v[0].x = 2.0f; v[0].desiredLat = 2.0f; v[0].desiredSpeed = 30;
+        v[1].s = 45; v[1].v = 10; v[1].x = 2.0f; v[1].desiredLat = 2.0f; v[1].desiredSpeed = 10; v[1].prof = VehicleDriverProfile(AIDriverType::ExperiencedCivilian, 0.5f);
+        VRunSim(v, 2, 20.0f, r); r.passed = r.collisions == 0 && v[0].s > v[1].s + 8.0f; r.resolveTime = 20.0f; finish(r); ++done;
+    }
+    // 2. Overtaking in the opposing lane with oncoming traffic: whatever it chooses must not collide.
+    if (done < capacity) {
+        VSim v[3]; AIVehicleScenarioResult& r = results[done]; r = AIVehicleScenarioResult(); r.name = L"Overtake with oncoming traffic";
+        for (int i = 0; i < 3; ++i) { v[i].minLat = -3.5f; v[i].maxLat = 3.5f; v[i].legalMin = 1.0f; v[i].legalMax = 3.5f; v[i].allowOpposing = true; }
+        v[0].s = 0; v[0].v = 25; v[0].x = 2.2f; v[0].desiredLat = 2.2f; v[0].desiredSpeed = 30;
+        v[1].s = 40; v[1].v = 10; v[1].x = 2.2f; v[1].desiredLat = 2.2f; v[1].desiredSpeed = 10; v[1].prof = VehicleDriverProfile(AIDriverType::DefensiveCivilian, 0.5f);
+        v[2].s = 260; v[2].dir = -1.0f; v[2].v = 25; v[2].x = -2.2f; v[2].desiredLat = 2.2f; v[2].desiredSpeed = 25; v[2].legalMin = 1.0f; v[2].legalMax = 3.5f;
+        VRunSim(v, 3, 20.0f, r); r.passed = r.collisions == 0; r.resolveTime = 20.0f; finish(r); ++done;
+    }
+    // 3. Head-on in the same lane (one driver is in the wrong lane): both brains must avoid it.
+    if (done < capacity) {
+        VSim v[2]; AIVehicleScenarioResult& r = results[done]; r = AIVehicleScenarioResult(); r.name = L"Head-on collision avoidance";
+        v[0].s = 0; v[0].v = 20; v[0].x = 0.0f; v[0].desiredLat = 0.0f; v[0].desiredSpeed = 25; v[0].allowOpposing = true;
+        v[1].s = 190; v[1].dir = -1.0f; v[1].v = 20; v[1].x = 0.0f; v[1].desiredLat = 0.0f; v[1].desiredSpeed = 25; v[1].allowOpposing = true;
+        VRunSim(v, 2, 12.0f, r); r.passed = r.collisions == 0; r.resolveTime = 12.0f; finish(r); ++done;
+    }
+    // 4. Boxed in on three sides: it must try the legitimate options, then reverse.
+    if (done < capacity) {
+        VSim v[4]; AIVehicleScenarioResult& r = results[done]; r = AIVehicleScenarioResult(); r.name = L"Boxed in on all sides";
+        v[0].s = 0; v[0].v = 0; v[0].x = 0.0f; v[0].desiredLat = 0.0f; v[0].desiredSpeed = 20; v[0].minLat = -2.0f; v[0].maxLat = 2.0f; v[0].legalMin = -2.0f; v[0].legalMax = 2.0f;
+        v[1].s = 6.5f; v[1].fixed = true; v[1].x = 0.0f; v[2].s = 0.5f; v[2].fixed = true; v[2].x = -2.1f; v[3].s = 0.5f; v[3].fixed = true; v[3].x = 2.1f;
+        VRunSim(v, 4, 20.0f, r); r.passed = r.collisions == 0 && v[0].mem.reversals >= 1; r.resolveTime = 20.0f; finish(r); ++done;
+    }
+    // 5. Two vehicles nose to nose on a road wide enough to pass sideways: deadlock resolution must separate them.
+    if (done < capacity) {
+        VSim v[2]; AIVehicleScenarioResult& r = results[done]; r = AIVehicleScenarioResult(); r.name = L"Mutual deadlock";
+        v[0].s = 0; v[0].v = 0; v[0].x = 0.0f; v[0].desiredLat = 0.0f; v[0].desiredSpeed = 15; v[0].minLat = -3.0f; v[0].maxLat = 3.0f; v[0].legalMin = -3.0f; v[0].legalMax = 3.0f;
+        v[1].s = 6.5f; v[1].dir = -1.0f; v[1].v = 0; v[1].x = 0.0f; v[1].desiredLat = 0.0f; v[1].desiredSpeed = 15; v[1].minLat = -3.0f; v[1].maxLat = 3.0f; v[1].legalMin = -3.0f; v[1].legalMax = 3.0f;
+        VRunSim(v, 2, 25.0f, r); r.passed = r.collisions == 0 && v[0].s > v[1].s; r.resolveTime = 25.0f; finish(r); ++done;
+    }
+    return done;
+}
+
+//==============================================================================
+// Strategic Intelligence and Adaptive Learning System (SIALS) - Phase 1
+// Implementation of AIStrategyManager (see GamingAI.h for the design overview).
+// Everything below works on fixed size arrays: no heap allocation happens in
+// Update() / Evaluate(); strings are only built for logging and Explain().
+//==============================================================================
+namespace {
+    inline float StratClamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+    inline float StratSane(float v, float fallback) { return std::isfinite(v) ? v : fallback; }
+    inline int StratRank(StratPriority p) { return static_cast<int>(p); }
+
+    // Default authority of each instruction source (a player or the environment outranks a chatty NPC).
+    float StratDefaultAuthority(StratSource s) {
+        static const float table[static_cast<int>(StratSource::Count)] = { 0.60f, 0.70f, 0.50f, 0.30f, 0.90f, 0.70f, 0.80f, 0.40f, 0.80f };
+        const int i = static_cast<int>(s);
+        return (i >= 0 && i < static_cast<int>(StratSource::Count)) ? table[i] : 0.5f;
+    }
+}
+
+AIStrategyManager::AIStrategyManager(StratGame game) : m_cfg(DefaultConfig(game)), m_game(game), m_replan(false) {
+    StratScope scope; scope.game = game;                     // the manager's own store is scoped to its game
+    m_ownStore.SetScope(scope);
+    m_store = &m_ownStore;
+}
+
+// Per game presets. Only data differs between games; the decision logic is shared.
+StratConfig AIStrategyManager::DefaultConfig(StratGame game) {
+    StratConfig c;
+    switch (game) {
+    case StratGame::StreetThug:         // jobs are optional and rewarding; pursuit handling must be quick
+        c.wReward = 0.20f; c.wImportance = 0.15f; c.switchCooldown = 1.5f; c.retryLimit = 3; c.blockedTimeout = 90.0f;
+        break;
+    case StratGame::SoldierOn:          // mission discipline: longer commitment, survival weighs more, fewer retries
+        c.wSurvival = 0.20f; c.wRisk = 0.18f; c.minExecute = 2.0f; c.hysteresis = 0.10f; c.retryLimit = 2; c.retryCooldown = 1.5f;
+        break;
+    case StratGame::SpaceExplorer:      // long travel legs: tolerate slower objectives
+        c.timeHorizon = 300.0f; c.minExecute = 3.0f; c.blockedTimeout = 120.0f;
+        break;
+    case StratGame::NeonArena:          // fast arena: short commitment, quick replanning
+        c.minExecute = 0.8f; c.switchCooldown = 0.5f; c.evalInterval = 0.10f; c.timeHorizon = 30.0f; c.retryCooldown = 1.0f;
+        break;
+    default: break;
+    }
+    return c;
+}
+
+void AIStrategyManager::Configure(const StratConfig& config) {
+    StratConfig c = config;
+    // Clamp everything so a bad profile cannot produce NaN scores, zero intervals or endless retries.
+    auto nonNeg = [](float v, float lo, float hi) { return std::isfinite(v) ? (std::min)((std::max)(v, lo), hi) : lo; };
+    c.wImportance = nonNeg(c.wImportance, 0.0f, 4.0f); c.wUrgency = nonNeg(c.wUrgency, 0.0f, 4.0f);
+    c.wSuccess = nonNeg(c.wSuccess, 0.0f, 4.0f); c.wReward = nonNeg(c.wReward, 0.0f, 4.0f); c.wSurvival = nonNeg(c.wSurvival, 0.0f, 4.0f);
+    c.wCost = nonNeg(c.wCost, 0.0f, 4.0f); c.wRisk = nonNeg(c.wRisk, 0.0f, 4.0f); c.wTime = nonNeg(c.wTime, 0.0f, 4.0f);
+    c.wAuthority = nonNeg(c.wAuthority, 0.0f, 1.0f); c.bandWeight = nonNeg(c.bandWeight, 0.0f, 2.0f);
+    c.agingRate = nonNeg(c.agingRate, 0.0f, 1.0f); c.agingMax = nonNeg(c.agingMax, 0.0f, 2.0f);
+    c.hysteresis = nonNeg(c.hysteresis, 0.0f, 1.0f); c.minExecute = nonNeg(c.minExecute, 0.0f, 60.0f);
+    c.switchCooldown = nonNeg(c.switchCooldown, 0.0f, 60.0f); c.evalInterval = nonNeg(c.evalInterval, 0.01f, 5.0f);
+    c.retryLimit = (std::min)((std::max)(c.retryLimit, 0), 20); c.retryCooldown = nonNeg(c.retryCooldown, 0.0f, 120.0f);
+    c.blockedTimeout = nonNeg(c.blockedTimeout, 0.0f, 3600.0f); c.timeHorizon = nonNeg(c.timeHorizon, 1.0f, 36000.0f);
+    c.noMoveTime = nonNeg(c.noMoveTime, 0.5f, 120.0f); c.moveEpsilon = nonNeg(c.moveEpsilon, 0.01f, 1000.0f); c.failureWindow = nonNeg(c.failureWindow, 1.0f, 600.0f);
+    c.timeoutFactor = nonNeg(c.timeoutFactor, 1.0f, 50.0f); c.categoryCooldown = nonNeg(c.categoryCooldown, 0.0f, 120.0f); c.recoveryHold = nonNeg(c.recoveryHold, 0.0f, 120.0f);
+    c.penaltyAmount = nonNeg(c.penaltyAmount, 0.0f, 0.6f); c.penaltyDecayTime = nonNeg(c.penaltyDecayTime, 1.0f, 3600.0f);
+    c.navRequestLimit = (std::max)(1, c.navRequestLimit); c.collisionLimit = (std::max)(1, c.collisionLimit); c.actionFailLimit = (std::max)(1, c.actionFailLimit);
+    c.interruptLimit = (std::max)(1, c.interruptLimit); c.conflictLimit = (std::max)(1, c.conflictLimit); c.escalationLimit = (std::max)(1, c.escalationLimit);
+    c.threat.targetMinHold = nonNeg(c.threat.targetMinHold, 0.0f, 60.0f); c.threat.switchMargin = nonNeg(c.threat.switchMargin, 0.0f, 1.0f);
+    c.threat.emergencyHealth = nonNeg(c.threat.emergencyHealth, 0.0f, 1.0f); c.threat.confidenceMin = nonNeg(c.threat.confidenceMin, 0.0f, 1.0f);
+    c.threat.engageThreshold = (std::min)((std::max)(std::isfinite(c.threat.engageThreshold) ? c.threat.engageThreshold : 0.2f, -1.0f), 1.0f);
+    c.threat.responseHold = nonNeg(c.threat.responseHold, 0.0f, 60.0f); c.threat.staleTime = nonNeg(c.threat.staleTime, 0.1f, 60.0f);
+    c.predictionBlend = nonNeg(c.predictionBlend, 0.0f, 1.0f); c.predictionHorizon = nonNeg(c.predictionHorizon, 1.0f, 3600.0f);
+    c.wImpact = nonNeg(c.wImpact, 0.0f, 4.0f); c.wInterrupt = nonNeg(c.wInterrupt, 0.0f, 4.0f); c.teamTrust = nonNeg(c.teamTrust, 0.0f, 1.0f);
+    c.planDepth = (std::min)((std::max)(c.planDepth, 1), kPlanMaxDepth); c.planNodeBudget = (std::min)((std::max)(c.planNodeBudget, 4), kPlanMaxNodes); c.maxReplans = (std::min)((std::max)(c.maxReplans, 0), 8);
+    c.evalBudgetMicros = nonNeg(c.evalBudgetMicros, 0.0f, 1.0e6f); c.throttleMax = nonNeg(c.throttleMax, 1.0f, 16.0f);
+    if (c.threat.targetPolicy > 4) c.threat.targetPolicy = 0;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_cfg = c;
+}
+
+StratConfig AIStrategyManager::GetConfig() const { std::lock_guard<std::mutex> lock(m_mutex); return m_cfg; }
+
+void AIStrategyManager::SetLogging(bool enabled) { std::lock_guard<std::mutex> lock(m_mutex); m_cfg.logging = enabled; }
+
+void AIStrategyManager::Reset() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (int i = 0; i < kStratMaxObjectives; ++i) m_obj[i] = StratObjective();
+    for (int i = 0; i < kStratEndedRing; ++i) m_ended[i] = Ended();
+    m_endedHead = 0; m_time = 0; m_sinceEval = 0; m_activeFor = 0; m_lastSwitch = -1000.0f;
+    m_nextId = 1; m_lastFlags = 0; m_revision = 0; m_active = -1; m_first = true; m_replan.store(false);
+    m_pendingReason = StratReason::Idle; m_decision = StratDecision(); m_stats = StratStats();
+    // Phase 2 state: the personality and configuration are kept, everything learned in this run is forgotten.
+    m_threat.Reset(); m_threatReport = StratThreatReport(); m_threatTime = -1000.0f; m_ctx = StratContext(); m_fm = FailMon();
+    for (int i = 0; i < kStratPenalties; ++i) m_pen[i] = Penalty();
+    for (int i = 0; i < kStratFailureHistory; ++i) m_failHist[i] = StratFailureRecord();
+    for (int i = 0; i < kStratFailureKinds; ++i) m_catCooldown[i] = 0;
+    m_failHead = 0; m_failCount = 0; m_conflict = 0; m_commitBoostUntil = 0; m_failureUntil = -1.0f;
+    m_lastFailure = StratFailure::None; m_lastRecovery = StratRecovery::None; m_lastFailObj = 0; m_lastEscalated = false;
+    m_mem.Clear(); m_row = StratQRow(); m_stateIdx = 0; m_visitId = 0; m_memT = 0; m_visitT = 0; m_prevFlags = 0;      // learned data lives in the store and is kept
+}
+
+const wchar_t* AIStrategyManager::StateName(StratTaskState s) {
+    static const wchar_t* n[] = { L"Pending", L"Ready", L"Evaluating", L"Executing", L"Blocked", L"Interrupted", L"Suspended", L"Completed", L"Failed", L"Cancelled", L"Replanning" };
+    const int i = static_cast<int>(s); return (i >= 0 && i < 11) ? n[i] : L"?";
+}
+const wchar_t* AIStrategyManager::ReasonName(StratReason r) {
+    static const wchar_t* n[] = { L"idle", L"only candidate", L"highest score", L"preempted by higher priority", L"resumed", L"previous objective ended", L"previous task failed, retrying elsewhere" };
+    const int i = static_cast<int>(r); return (i >= 0 && i < 7) ? n[i] : L"?";
+}
+const wchar_t* AIStrategyManager::HoldName(StratHold h) {
+    static const wchar_t* n[] = { L"none", L"active objective not interruptible", L"minimum execution time", L"switch cooldown", L"hysteresis margin", L"critical objective active" };
+    const int i = static_cast<int>(h); return (i >= 0 && i < 6) ? n[i] : L"?";
+}
+const wchar_t* AIStrategyManager::EndName(StratEnd e) {
+    static const wchar_t* n[] = { L"none", L"completed", L"expired", L"failure condition", L"task timed out", L"retry limit reached", L"dependency failed", L"blocked too long", L"cancelled", L"unrecoverable" };
+    const int i = static_cast<int>(e); return (i >= 0 && i < 10) ? n[i] : L"?";
+}
+
+// Diagnostics: [MasterAI][Tag] message. Only called on state changes, never per frame.
+void AIStrategyManager::Log(const wchar_t* tag, const std::wstring& message) const {
+    if (!m_cfg.logging) return;
+    debug.logLevelMessage(LogLevel::LOG_DEBUG, std::wstring(L"[MasterAI][") + tag + L"] " + message);
+}
+
+int AIStrategyManager::FindSlot(uint32_t id) const {
+    if (id == 0) return -1;
+    int found = -1;
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        if (!m_obj[i].used || m_obj[i].ins.id != id) continue;
+        if (!IsTerminal(m_obj[i].state)) return i;      // a live objective always wins over an ended one with the same id
+        found = i;
+    }
+    return found;
+}
+
+// A free slot, else the oldest ended objective (its record is recycled), else -1 (every slot is live).
+int AIStrategyManager::AllocSlot() const {
+    int oldest = -1;
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        if (!m_obj[i].used) return i;
+        if (IsTerminal(m_obj[i].state) && (oldest < 0 || m_obj[i].acceptedAt < m_obj[oldest].acceptedAt)) oldest = i;
+    }
+    return oldest;
+}
+
+int AIStrategyManager::DependencyState(uint32_t id) const {
+    const int slot = FindSlot(id);
+    if (slot >= 0 && !IsTerminal(m_obj[slot].state)) return 0;
+    for (int i = 0; i < kStratEndedRing; ++i) if (m_ended[i].id == id) return m_ended[i].ok ? 1 : 2;
+    if (slot >= 0) return m_obj[slot].state == StratTaskState::Completed ? 1 : 2;
+    return 3;
+}
+
+StratPriority AIStrategyManager::EffectivePriority(const StratObjective& o) const {
+    const StratPriority stepMin = o.steps[o.current].minPriority;
+    return StratRank(stepMin) > StratRank(o.ins.priority) ? stepMin : o.ins.priority;
+}
+
+StratVerdict AIStrategyManager::SubmitInstruction(const StratInstruction& in, const StratTaskSpec* steps, int stepCount) {
+    StratVerdict v;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto reject = [&](StratReject why) {
+        v.ack = StratAck::Rejected; v.reason = why; ++m_stats.rejected;
+        if (why == StratReject::Duplicate) m_conflict += 1.0f;        // repeated conflicting orders are evidence of a conflict
+        Log(L"Strategy", L"Instruction rejected (reason " + std::to_wstring(static_cast<int>(why)) + L")");
+        return v;
+    };
+    // ---- validation ----
+    if (!steps || stepCount <= 0) return reject(StratReject::NoSteps);
+    if (stepCount > kStratMaxSteps) return reject(StratReject::TooManySteps);
+    if (in.dependCount > kStratMaxDeps || static_cast<int>(in.source) >= static_cast<int>(StratSource::Count)) return reject(StratReject::Invalid);
+    if (!std::isfinite(in.lifetime) || in.lifetime < 0.0f || !std::isfinite(in.x + in.y + in.z)) return reject(StratReject::Invalid);
+    for (int s = 0; s < stepCount; ++s) {
+        const StratTaskSpec& t = steps[s];
+        if (!std::isfinite(t.estTime + t.resourceCost + t.exposure + t.survivalBenefit + t.successProb + t.timeout + t.x + t.y + t.z) || t.estTime < 0.0f || t.timeout < 0.0f) return reject(StratReject::Invalid);
+        if ((in.permittedActions & (1u << (static_cast<uint32_t>(t.kind) & 31u))) == 0) return reject(StratReject::Unauthorised);
+    }
+    if (in.id != 0) { const int existing = FindSlot(in.id); if (existing >= 0 && !IsTerminal(m_obj[existing].state)) return reject(StratReject::Duplicate); }
+    for (int i = 0; i < kStratMaxObjectives; ++i) {         // the same job aimed at the same target is a duplicate, not a second job
+        const StratObjective& o = m_obj[i];
+        if (!o.used || IsTerminal(o.state) || o.ins.objectiveKind != in.objectiveKind || o.ins.hasTarget != in.hasTarget) continue;
+        if (in.hasTarget ? (o.ins.targetEntity == in.targetEntity && std::fabs(o.ins.x - in.x) < 0.5f && std::fabs(o.ins.y - in.y) < 0.5f && std::fabs(o.ins.z - in.z) < 0.5f) : o.ins.targetEntity == in.targetEntity)
+            return reject(StratReject::Duplicate);
+    }
+    for (int d = 0; d < in.dependCount; ++d) {
+        if (in.dependsOn[d] == 0 || (in.id != 0 && in.dependsOn[d] == in.id)) return reject(StratReject::Invalid);
+        const int ds = DependencyState(in.dependsOn[d]);
+        if (ds == 2) return reject(StratReject::DependencyFailed);
+        if (ds == 3) return reject(StratReject::UnknownDependency);
+    }
+    const int slot = AllocSlot();
+    if (slot < 0) return reject(StratReject::CapacityFull);
+    if (m_team && in.teamKey != 0 && !m_team->Claim(in.teamKey, m_memberId, m_time)) return reject(StratReject::Duplicate);       // a team mate already holds this work
+
+    // ---- accept: copy, clamp every normalised value, then report whether it competes now or waits ----
+    StratObjective& o = m_obj[slot];
+    o = StratObjective();
+    o.used = true; o.ins = in;
+    o.ins.id = in.id != 0 ? in.id : m_nextId++;
+    if (in.id >= m_nextId) m_nextId = in.id + 1;                 // never hand out an id a caller already chose
+    o.ins.importance = StratClamp01(StratSane(in.importance, 0.5f)); o.ins.urgency = StratClamp01(StratSane(in.urgency, 0.3f));
+    o.ins.reward = StratClamp01(StratSane(in.reward, 0.5f)); o.ins.riskTolerance = StratClamp01(StratSane(in.riskTolerance, 0.5f));
+    o.ins.requiredResource = StratClamp01(StratSane(in.requiredResource, 0.0f));
+    o.ins.authority = in.authority < 0.0f ? StratDefaultAuthority(in.source) : StratClamp01(StratSane(in.authority, 0.5f));
+    o.stepCount = stepCount;
+    for (int s = 0; s < stepCount; ++s) {
+        o.steps[s] = steps[s];
+        o.steps[s].resourceCost = StratClamp01(o.steps[s].resourceCost); o.steps[s].exposure = StratClamp01(o.steps[s].exposure);
+        o.steps[s].survivalBenefit = StratClamp01(o.steps[s].survivalBenefit); o.steps[s].successProb = StratClamp01(o.steps[s].successProb);
+        o.stepState[s] = StratTaskState::Pending;
+    }
+    o.stepState[0] = StratTaskState::Ready;
+    o.state = StratTaskState::Pending;
+    o.acceptedAt = m_time; o.expiresAt = in.lifetime > 0.0f ? m_time + in.lifetime : 0.0f;
+    v.id = o.ins.id; v.ack = StratAck::Accepted;
+    m_mem.Remember(StratMemoryKind::Instruction, static_cast<int>(o.ins.id), o.ins.x, o.ins.y, o.ins.z, static_cast<float>(StratRank(o.ins.priority)), 1.0f, 1.0f, m_time);
+
+    // An instruction does not automatically override the active objective: it must outrank it, or tie on
+    // priority with clearly higher authority. A non-interruptible objective only yields to Critical work.
+    if (m_active >= 0 && !IsTerminal(m_obj[m_active].state)) {
+        const StratObjective& act = m_obj[m_active];
+        const int rn = StratRank(EffectivePriority(o)), ra = StratRank(EffectivePriority(act));
+        bool preempts = rn > ra || (rn == ra && o.ins.authority >= act.ins.authority + 0.15f);
+        if (!act.ins.interruptible && !(rn == StratRank(StratPriority::Critical) && ra < rn)) preempts = false;
+        if (!preempts) { v.ack = StratAck::Deferred; m_conflict += 0.5f; }
+    }
+    m_replan.store(true);
+    Log(L"Strategy", L"Instruction " + std::to_wstring(o.ins.id) + (v.ack == StratAck::Accepted ? L" accepted" : L" deferred") + L" (priority " + std::to_wstring(StratRank(o.ins.priority)) + L", " + std::to_wstring(stepCount) + L" tasks)");
+    return v;
+}
+
+bool AIStrategyManager::CancelInstruction(uint32_t id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state)) return false;
+    EndObjective(i, StratTaskState::Cancelled, StratEnd::Cancelled);
+    m_replan.store(true);
+    return true;
+}
+
+bool AIStrategyManager::SuspendInstruction(uint32_t id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state)) return false;
+    m_obj[i].externalHold = true;                           // Evaluate() moves it to Suspended and gives up control
+    m_replan.store(true);
+    return true;
+}
+
+bool AIStrategyManager::ResumeInstruction(uint32_t id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state) || !m_obj[i].externalHold) return false;
+    m_obj[i].externalHold = false;                          // validity (expiry, conditions, dependencies) is rechecked by the next Evaluate()
+    m_replan.store(true);
+    return true;
+}
+
+bool AIStrategyManager::ReportProgress(uint32_t id, float progress01) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state)) return false;
+    const float np = StratClamp01(StratSane(progress01, 0.0f));
+    if (np > m_obj[i].progress + 0.02f && m_fm.objectiveId == id) { m_fm.nav = 0; m_fm.collide *= 0.5f; }    // real progress forgives navigation / collision evidence
+    m_obj[i].progress = np;
+    return true;
+}
+
+bool AIStrategyManager::ReportTaskResult(uint32_t id, bool success) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state)) return false;
+    if (success) AdvanceStep(i); else TaskFailed(i);
+    m_replan.store(true);
+    return true;
+}
+
+void AIStrategyManager::RequestReplan() { m_replan.store(true); }
+
+// Record the final outcome (dependencies of other objectives read it) and release control if it was active.
+void AIStrategyManager::EndObjective(int index, StratTaskState terminal, StratEnd why) {
+    StratObjective& o = m_obj[index];
+    o.state = terminal; o.end = why;
+    o.stepState[o.current] = terminal == StratTaskState::Completed ? StratTaskState::Completed : terminal;
+    m_ended[m_endedHead].id = o.ins.id; m_ended[m_endedHead].ok = terminal == StratTaskState::Completed;
+    m_endedHead = (m_endedHead + 1) % kStratEndedRing;
+    if (terminal == StratTaskState::Completed) ++m_stats.completed; else if (terminal == StratTaskState::Cancelled) ++m_stats.cancelled; else ++m_stats.failed;
+    LearnFromEnd(index, terminal, why);                      // Phase 3: reinforce / record the outcome before the slot's state is reused
+    if (m_team) {                                            // Phase 6: free the team claim; tell the others when it was completed
+        if (o.ins.teamKey != 0) m_team->Release(o.ins.teamKey, m_memberId);
+        if (terminal == StratTaskState::Completed) ShareToTeam(TeamMessageKind::Completion, o.ins.objectiveKind, o.ins.x, o.ins.y, o.ins.z, static_cast<float>(o.ins.id), 1.0f);
+    }
+    if (index == m_active) { m_active = -1; m_pendingReason = terminal == StratTaskState::Completed ? StratReason::ObjectiveComplete : StratReason::Idle; }
+    Log(L"Strategy", L"Objective " + std::to_wstring(o.ins.id) + L" " + StateName(terminal) + L" (" + EndName(why) + L")");
+}
+
+// The current step finished: move to the next one, or complete the objective after the last step.
+void AIStrategyManager::AdvanceStep(int index) {
+    StratObjective& o = m_obj[index];
+    o.stepState[o.current] = StratTaskState::Completed;
+    if (o.current + 1 >= o.stepCount) { EndObjective(index, StratTaskState::Completed, StratEnd::Completed); return; }
+    LearnEvent(index, m_store->GetConfig().reward.stepComplete);      // a finished step reinforces the strategy a little (the last step is rewarded at the objective's end)
+    ++o.current; o.progress = 0; o.stepExecuted = 0; o.stepStarted = false; o.retries = 0;
+    o.stepState[o.current] = StratTaskState::Ready;
+    if (o.state == StratTaskState::Executing) o.state = StratTaskState::Ready;     // Evaluate() re-promotes it if it keeps control
+    Log(L"Task", L"Objective " + std::to_wstring(o.ins.id) + L" advanced to task " + std::to_wstring(o.current));
+}
+
+// A failed attempt: retry after a cooldown (the objective replans, letting alternatives run), or fail it for good.
+void AIStrategyManager::TaskFailed(int index) {
+    StratObjective& o = m_obj[index];
+    ++o.retries; ++m_stats.retries;
+    LearnEvent(index, m_store->GetConfig().reward.stepFail);          // a failed attempt discourages this strategy in this situation
+    if (o.retries > (std::max)(0, m_cfg.retryLimit + m_mod.retryBonus)) { if (TryReplan(index)) return; EndObjective(index, StratTaskState::Failed, StratEnd::RetryLimit); return; }       // persistent personalities retry once more
+    o.state = StratTaskState::Replanning; o.stepState[o.current] = StratTaskState::Replanning;
+    o.cooldownUntil = m_time + m_cfg.retryCooldown;
+    o.progress = 0; o.stepExecuted = 0; o.stepStarted = false;
+    if (index == m_active) { m_active = -1; m_pendingReason = StratReason::TaskFailedRetry; }
+    Log(L"Recovery", L"Objective " + std::to_wstring(o.ins.id) + L" task failed, replanning (attempt " + std::to_wstring(o.retries) + L")");
+}
+
+// The objective loses control without ending (blocked, held, expired preconditions). Its state is set by the caller.
+void AIStrategyManager::Deactivate(int index, StratReason nextReason) {
+    if (index != m_active) return;
+    m_active = -1; m_pendingReason = nextReason;
+    ++m_stats.interrupts;
+}
+
+// Utility score of one objective's current task. All inputs are normalised 0..1; the weighted sum is
+// divided by the sum of the positive weights so the base stays comparable when weights are retuned.
+// Priority band, authority and aging (anti-starvation) are added on top.
+float AIStrategyManager::ScoreObjective(const StratObjective& o, const StratContext& ctx) const {
+    const StratTaskSpec& s = o.steps[o.current];
+    const float expiryPressure = o.expiresAt > 0.0f ? StratClamp01(1.0f - (o.expiresAt - m_time) / m_cfg.timeHorizon) : 0.0f;
+    const float importance = o.ins.importance;
+    const float urgency = (std::max)(o.ins.urgency, expiryPressure);
+    const float rt = StratClamp01(o.ins.riskTolerance + m_mod.riskShift);                 // personality shifts the instruction's risk tolerance
+    const StratPrediction pr = Predict(o, ctx);                                          // Phase 6: the plan's odds, adjusted by what is known about this kind of objective and its route
+    const float success = pr.successProb;
+    const float reward = o.ins.reward;
+    const float survival = StratClamp01(s.survivalBenefit * (0.7f * ctx.threat + 0.3f * (1.0f - ctx.health)));      // survival tasks matter when it is dangerous / the agent is hurt
+    const float cost = StratClamp01(s.resourceCost / (std::max)(0.05f, ctx.resources));
+    const float risk = StratClamp01(ctx.threat * s.exposure * (1.2f - rt));
+    const float time = StratClamp01(s.estTime * (1.0f - o.progress) / m_cfg.timeHorizon);
+    const float positive = m_cfg.wImportance + m_cfg.wUrgency + m_cfg.wSuccess + m_cfg.wReward + m_cfg.wSurvival;
+    const float raw = m_cfg.wImportance * importance + m_cfg.wUrgency * urgency + m_cfg.wSuccess * success + m_cfg.wReward * m_mod.rewardMul * reward
+        + m_cfg.wSurvival * m_mod.survivalMul * survival - m_cfg.wCost * m_mod.costMul * cost - m_cfg.wRisk * risk - m_cfg.wTime * time - m_cfg.wImpact * pr.impactOnOthers - m_cfg.wInterrupt * pr.interruptProb;
+    float base = positive > 0.0001f ? raw / positive : 0.0f;
+    base = (std::min)((std::max)(base, -0.5f), 1.0f);
+    const float aging = (std::min)(m_cfg.agingMax, o.waited * m_cfg.agingRate);
+    // A strategy that recently failed is temporarily discouraged (Phase 2); the penalty fades so it can be tried again later.
+    return base + StratRank(EffectivePriority(o)) * m_cfg.bandWeight + o.ins.authority * m_cfg.wAuthority + aging - PenaltyFor(o.ins.objectiveKind, s.kind) + LearnedBias(o, ctx);
+}
+
+// One strategic evaluation:
+//   1. lifecycle: expiry, dependencies, completion / failure conditions, task timeouts
+//   2. eligibility: preconditions and resources decide Ready / Blocked / Pending
+//   3. scoring of every candidate objective
+//   4. selection with commitment (minimum execute time, cooldown, hysteresis, interruptibility)
+//   5. state transitions (suspend the old objective, resume or start the new one) and the published decision
+void AIStrategyManager::Evaluate(const StratContext& ctx) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ++m_stats.evaluations;
+    const uint32_t flags = ctx.flags;
+    DetectFailures(ctx);                                     // Phase 2: a failing active strategy is penalised / retried / escalated before anything else
+    if (m_bt && m_btAction && m_active >= 0 && m_obj[m_active].state == StratTaskState::Executing && m_obj[m_active].stepStarted
+        && m_time >= m_catCooldown[static_cast<int>(StratFailure::RepeatedAction) - 1]
+        && m_bt->Tick(ctx, m_decision, m_btAction, m_btUser) == StratBtStatus::Failure)
+        HandleFailure(m_active, StratFailure::RepeatedAction);                                   // Phase 7: the behaviour tree that monitors the running behaviour reports it failing
+    m_stateIdx = StratLearningStore::StateIndex(ctx);        // Phase 3: copy the learned values of this state once (no lock while scoring)
+    m_store->SnapshotRow(m_stateIdx, m_row);
+
+    // ---- 1 + 2: lifecycle and eligibility ----
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        StratObjective& o = m_obj[i];
+        if (!o.used || IsTerminal(o.state)) continue;
+
+        if (o.expiresAt > 0.0f && m_time >= o.expiresAt) { EndObjective(i, StratTaskState::Failed, StratEnd::Expired); continue; }
+
+        bool depsMet = true, depsBroken = false;
+        for (int d = 0; d < o.ins.dependCount; ++d) {
+            const int ds = DependencyState(o.ins.dependsOn[d]);
+            if (ds == 2 || ds == 3) depsBroken = true; else if (ds == 0) depsMet = false;
+        }
+        if (depsBroken) { EndObjective(i, StratTaskState::Failed, StratEnd::DependencyFailed); continue; }
+
+        // Completion / failure conditions only count once the work has actually started, otherwise an
+        // objective such as "escape the pursuit" would complete before the pursuit ever began.
+        if (o.started) {
+            if (o.ins.fail.Defined() && o.ins.fail.Met(flags)) { EndObjective(i, StratTaskState::Failed, StratEnd::ConditionFailed); continue; }
+            if (o.ins.done.Defined() && o.ins.done.Met(flags)) { EndObjective(i, StratTaskState::Completed, StratEnd::Completed); continue; }
+        }
+        if (o.stepStarted) {
+            const StratTaskSpec& step = o.steps[o.current];
+            if (step.fail.Defined() && step.fail.Met(flags)) TaskFailed(i);
+            else if (step.done.Defined() && step.done.Met(flags)) AdvanceStep(i);
+            else if (step.timeout > 0.0f && o.stepExecuted >= step.timeout) TaskFailed(i);
+            if (IsTerminal(o.state)) continue;
+        }
+
+        if (o.externalHold) {                                // held from outside: keeps its resume data, never competes
+            if (o.state != StratTaskState::Suspended) { o.state = StratTaskState::Suspended; Deactivate(i, StratReason::Idle); }
+            continue;
+        }
+        if (!depsMet) { o.state = StratTaskState::Pending; Deactivate(i, StratReason::Idle); continue; }
+        if (o.state == StratTaskState::Replanning && m_time < o.cooldownUntil) continue;     // cooling down after a failed attempt
+
+        if (o.state == StratTaskState::Pending) o.state = StratTaskState::Evaluating;
+        const StratTaskSpec& step = o.steps[o.current];
+        const bool preOk = o.ins.pre.Met(flags) && step.pre.Met(flags) && ctx.resources >= o.ins.requiredResource;
+        if (!preOk) {
+            if (o.state != StratTaskState::Blocked) { o.blockedFor = 0; Log(L"Task", L"Objective " + std::to_wstring(o.ins.id) + L" blocked"); }
+            o.state = StratTaskState::Blocked;
+            Deactivate(i, StratReason::Idle);
+            const float limit = o.ins.blockTimeout >= 0.0f ? o.ins.blockTimeout : m_cfg.blockedTimeout;
+            if (limit > 0.0f && o.blockedFor >= limit) EndObjective(i, StratTaskState::Failed, StratEnd::BlockedTimeout);
+            continue;
+        }
+        if (o.state == StratTaskState::Evaluating || o.state == StratTaskState::Blocked || o.state == StratTaskState::Replanning || o.state == StratTaskState::Pending) {
+            o.state = StratTaskState::Ready; o.blockedFor = 0;
+        }
+    }
+
+    // ---- 3: score the candidates ----
+    int best = -1, rival = -1;                               // rival: the strongest candidate that is not the winner of the pass
+    float bestScore = -1000.0f;
+    int candidates = 0;
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        StratObjective& o = m_obj[i];
+        if (!o.used || o.externalHold || !IsCandidateState(o.state)) continue;
+        o.score = ScoreObjective(o, ctx);
+        ++candidates;
+        if (o.score > bestScore) { bestScore = o.score; best = i; }
+    }
+
+    // ---- 4: selection with commitment ----
+    int target = best;
+    StratReason reason = StratReason::HighestScore;
+    StratHold hold = StratHold::None;
+    bool forced = false;
+    // Personality scales commitment (persistent, disciplined agents hold on longer); after an interruption storm commitment doubles for a while.
+    const float minExec = m_cfg.minExecute * m_mod.commitMul * (m_time < m_commitBoostUntil ? 2.0f : 1.0f);
+    const float hyst = m_cfg.hysteresis * m_mod.commitMul;
+    const bool activeValid = m_active >= 0 && m_obj[m_active].used && !m_obj[m_active].externalHold && IsCandidateState(m_obj[m_active].state);
+    if (activeValid && best != m_active) {
+        const StratObjective& act = m_obj[m_active];
+        const StratObjective& cand = m_obj[best];
+        const int rc = StratRank(EffectivePriority(cand)), ra = StratRank(EffectivePriority(act));
+        const int critical = StratRank(StratPriority::Critical);
+        // Only strictly higher Critical work may break commitment (pursuit, survival emergencies).
+        forced = rc >= critical && rc > ra;
+        if (!forced && ra >= critical) hold = StratHold::CriticalActive;
+        else if (!forced && !act.ins.interruptible) hold = StratHold::NonInterruptible;
+        else if (!forced && m_activeFor < minExec) hold = StratHold::MinExecuteTime;
+        else if (!forced && m_time - m_lastSwitch < m_cfg.switchCooldown) hold = StratHold::SwitchCooldown;
+        else if (!forced && cand.score - act.score < hyst) hold = StratHold::Hysteresis;
+        if (hold != StratHold::None) target = m_active;
+        else reason = rc > ra ? StratReason::Preempted : StratReason::HighestScore;
+    } else if (!activeValid && m_pendingReason != StratReason::Idle) {
+        reason = m_pendingReason;                            // control became free because the previous objective ended / failed
+    }
+    if (candidates == 1) reason = StratReason::OnlyCandidate;
+
+    // ---- 5: transitions ----
+    uint32_t interruptedId = 0;
+    if (target != m_active) {
+        if (m_active >= 0) {
+            StratObjective& prev = m_obj[m_active];
+            if (prev.used && !IsTerminal(prev.state) && prev.state == StratTaskState::Executing) {
+                prev.state = forced ? StratTaskState::Interrupted : StratTaskState::Suspended;
+                ++prev.interrupts; prev.interruptLeaky += 1.0f; ++m_stats.interrupts; if (forced) ++m_stats.preemptions;
+                interruptedId = prev.ins.id;
+                Log(L"Strategy", L"Objective " + std::to_wstring(prev.ins.id) + L" suspended");
+            }
+        }
+        m_active = target;
+        if (target >= 0) {
+            StratObjective& o = m_obj[target];
+            const bool resumed = o.state == StratTaskState::Suspended || o.state == StratTaskState::Interrupted;
+            if (resumed) { ++m_stats.resumes; if (reason != StratReason::Preempted) reason = StratReason::Resumed; }
+            ++m_stats.switches; m_activeFor = 0; m_lastSwitch = m_time;
+            o.learnState = m_stateIdx;                       // the state this strategy was chosen in: the "s" of its Q update
+            if (!o.resourceSet) { o.resourceSet = true; o.resourceStart = ctx.resources; }
+            Log(L"Strategy", L"Objective " + std::to_wstring(o.ins.id) + (resumed ? L" resumed" : L" started") + L" (" + ReasonName(reason) + L")");
+        }
+        m_pendingReason = StratReason::Idle;
+    } else if (target >= 0) {
+        reason = m_decision.objectiveId == m_obj[target].ins.id ? m_decision.reason : reason;   // unchanged selection keeps its original reason
+    }
+    if (m_active >= 0) {
+        StratObjective& o = m_obj[m_active];
+        o.state = StratTaskState::Executing; o.started = true; o.stepStarted = true; o.waited = 0;
+        o.stepState[o.current] = StratTaskState::Executing;
+    }
+    // Any other objective still marked Executing (its control ended through a completion) is simply ready again.
+    for (int i = 0; i < kStratMaxObjectives; ++i)
+        if (i != m_active && m_obj[i].used && m_obj[i].state == StratTaskState::Executing) m_obj[i].state = StratTaskState::Suspended;
+
+    // Strongest alternative, used for the confidence figure.
+    float rivalScore = -1000.0f;
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        const StratObjective& o = m_obj[i];
+        if (i == m_active || !o.used || o.externalHold || !IsCandidateState(o.state)) continue;
+        if (o.score > rivalScore) { rivalScore = o.score; rival = i; }
+    }
+
+    // ---- publish the decision ----
+    StratDecision d;
+    d.liveObjectives = 0;
+    for (int i = 0; i < kStratMaxObjectives; ++i) if (m_obj[i].used && !IsTerminal(m_obj[i].state)) ++d.liveObjectives;
+    d.reason = StratReason::Idle;
+    if (m_threatReport.valid && m_time - m_threatTime <= m_cfg.threat.staleTime) { d.threatLevel = m_threatReport.overallLevel; d.response = m_threatReport.response; d.threatTarget = m_threatReport.targetId; }
+    if (m_time < m_failureUntil) { d.failure = m_lastFailure; d.recovery = m_lastRecovery; d.failureObjectiveId = m_lastFailObj; d.escalated = m_lastEscalated; }
+    if (m_active >= 0) {
+        const StratObjective& o = m_obj[m_active];
+        const StratTaskSpec& s = o.steps[o.current];
+        d.objectiveId = o.ins.id; d.objectiveKind = o.ins.objectiveKind; d.taskKind = s.kind; d.step = o.current;
+        d.state = o.state; d.priority = EffectivePriority(o); d.score = o.score; d.progress = o.progress;
+        d.hasTarget = s.hasTarget || o.ins.hasTarget;
+        if (s.hasTarget) { d.targetEntity = s.targetEntity; d.x = s.x; d.y = s.y; d.z = s.z; }
+        else { d.targetEntity = o.ins.targetEntity; d.x = o.ins.x; d.y = o.ins.y; d.z = o.ins.z; }
+        d.reason = reason; d.hold = hold; d.interruptedId = interruptedId;
+        d.confidence = rival < 0 ? 1.0f : StratClamp01(0.5f + (o.score - rivalScore));
+    }
+    const bool changedSel = d.objectiveId != m_decision.objectiveId || d.step != m_decision.step || d.state != m_decision.state || d.failure != m_decision.failure;
+    if (changedSel) ++m_revision;
+    d.revision = m_revision; d.changed = changedSel;
+    if (!changedSel && d.interruptedId == 0) d.interruptedId = m_decision.interruptedId;
+    m_decision = d;
+
+    const float micros = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    m_stats.lastEvalMicros = micros;
+    m_stats.avgEvalMicros += (micros - m_stats.avgEvalMicros) * (m_stats.evaluations > 1 ? 0.05f : 1.0f);     // cheap running average
+    if (micros > m_stats.maxEvalMicros) m_stats.maxEvalMicros = micros;
+    if (m_cfg.evalBudgetMicros > 0.0f) {                                                        // adaptive throttle: slow evaluations stretch the interval, fast ones relax it
+        if (micros > m_cfg.evalBudgetMicros) m_throttle = (std::min)(m_cfg.throttleMax, m_throttle * 1.25f);
+        else m_throttle = (std::max)(1.0f, m_throttle * 0.98f);
+    }
+    m_stats.throttle = m_throttle;
+}
+
+StratDecision AIStrategyManager::Update(const StratContext& rawContext, float dt) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // A fresh threat report (AssessThreats) feeds the strategy: the danger level can only rise above what the game stated,
+    // and an engaged / level 3+ picture raises the combat flag. Stale reports are ignored (the game stopped assessing).
+    StratContext ctx = rawContext;
+    if (m_threatReport.valid && m_time - m_threatTime <= m_cfg.threat.staleTime) {
+        ctx.threat = (std::max)(ctx.threat, m_threatReport.overallThreat);
+        if (m_threatReport.anyEngaged || m_threatReport.overallLevel >= 3) ctx.flags |= StratFlag::InCombat;
+    }
+    m_ctx = ctx;
+    if (!(dt > 0.0f)) dt = 0.0f;                              // also rejects NaN
+    if (dt > 0.5f) dt = 0.5f;                                 // a hitch must not age or expire everything at once
+    m_time += dt; m_sinceEval += dt;
+
+    // Per-call time accounting (cheap: at most 8 slots): the active objective executes, the others wait or stay blocked.
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        StratObjective& o = m_obj[i];
+        if (!o.used || IsTerminal(o.state)) continue;
+        if (i == m_active && o.state == StratTaskState::Executing) { o.executed += dt; o.stepExecuted += dt; }
+        else if (o.state == StratTaskState::Blocked) o.blockedFor += dt;
+        else if (IsCandidateState(o.state) && !o.externalHold) o.waited += dt;
+    }
+    if (m_active >= 0) m_activeFor += dt;
+
+    // Phase 2 bookkeeping: evidence fades (leaky counters), penalties decay, and movement is observed for the no-movement check.
+    {
+        const float fade = (std::max)(0.0f, 1.0f - dt / m_cfg.failureWindow);
+        m_fm.nav *= fade; m_fm.collide *= fade; m_conflict *= fade;
+        for (int i = 0; i < 3; ++i) m_fm.actCount[i] *= fade;
+        const float slow = (std::max)(0.0f, 1.0f - dt / (3.0f * m_cfg.failureWindow));       // interruptions are counted over a longer window
+        for (int i = 0; i < kStratMaxObjectives; ++i) m_obj[i].interruptLeaky *= slow;
+        const float decay = dt * m_cfg.penaltyAmount / m_cfg.penaltyDecayTime;
+        for (int i = 0; i < kStratPenalties; ++i) if (m_pen[i].value > 0.0f) { m_pen[i].value -= decay; if (m_pen[i].value <= 0.0f) m_pen[i] = Penalty(); }
+        SyncMonitor();
+        if (m_active >= 0 && m_obj[m_active].state == StratTaskState::Executing && ctx.hasPosition && ctx.expectMoving) {
+            if (!m_fm.haveAnchor) { m_fm.haveAnchor = true; m_fm.ax = ctx.x; m_fm.az = ctx.z; m_fm.still = 0; }
+            else {
+                const float dx = ctx.x - m_fm.ax, dz = ctx.z - m_fm.az;
+                if (dx * dx + dz * dz > m_cfg.moveEpsilon * m_cfg.moveEpsilon) { m_fm.ax = ctx.x; m_fm.az = ctx.z; m_fm.still = 0; }   // it moved: new anchor
+                else m_fm.still += dt;
+            }
+        } else { m_fm.haveAnchor = false; m_fm.still = 0; }
+    }
+
+    // Phase 3 bookkeeping: pursuit changes, visited places and memory decay.
+    if ((ctx.flags ^ m_prevFlags) & StratFlag::InPursuit)
+        m_mem.Remember(StratMemoryKind::Pursuit, 0, ctx.x, 0, ctx.z, (ctx.flags & StratFlag::InPursuit) ? 1.0f : 0.0f, 1.0f, 1.0f, m_time);
+    m_prevFlags = ctx.flags;
+    m_visitT += dt;
+    if (m_visitT >= 5.0f && ctx.hasPosition) {                // a place is only re-recorded once its memory has faded or the agent moved on
+        m_visitT = 0;
+        if (!m_mem.WasVisited(ctx.x, ctx.z, 6.0f, m_time)) m_mem.Remember(StratMemoryKind::Visited, m_visitId++, ctx.x, 0, ctx.z, 0.0f, 1.0f, 0.5f, m_time);
+    }
+    m_memT += dt;
+    if (m_memT >= 1.0f) { m_memT = 0; m_mem.Update(m_time); }
+    m_teamT += dt;
+    if (m_teamT >= 1.0f) { m_teamT = 0; SyncTeam(); }                                       // Phase 6: report to the team and read what the others shared (once a second)
+
+    // A flag change or an explicit request is an event: evaluate now instead of waiting for the interval.
+    const bool event = m_replan.exchange(false) || ctx.flags != m_lastFlags || m_first;
+    m_decision.changed = false;
+    // Phase 7: level of detail and the adaptive throttle stretch the interval; a shared frame budget may defer a SCHEDULED evaluation to a later
+    // frame (events are always evaluated at once).
+    const float interval = m_cfg.evalInterval * StratLodGate::Scale(m_lod) * m_throttle;
+    bool run = event || m_sinceEval >= interval;
+    if (run && m_budget && !m_budget->TryAcquire((std::max)(5.0f, m_stats.avgEvalMicros), event)) { ++m_stats.deferred; run = false; }
+    if (run) {
+        Evaluate(ctx);
+        m_sinceEval = 0; m_lastFlags = ctx.flags; m_first = false;
+    }
+    return m_decision;
+}
+
+StratDecision AIStrategyManager::GetDecision() const { std::lock_guard<std::mutex> lock(m_mutex); return m_decision; }
+StratStats AIStrategyManager::GetStats() const { std::lock_guard<std::mutex> lock(m_mutex); return m_stats; }
+
+bool AIStrategyManager::GetObjectiveInfo(uint32_t id, StratTaskState& state, StratEnd& end, int& step, float& progress, int* retries) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0) return false;
+    state = m_obj[i].state; end = m_obj[i].end; step = m_obj[i].current; progress = m_obj[i].progress;
+    if (retries) *retries = m_obj[i].retries;
+    return true;
+}
+
+// Every decision must be explainable: objective, task, score, why it won, what was held back and the alternatives.
+std::wstring AIStrategyManager::Explain() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::wstring s = L"[MasterAI] ";
+    if (m_decision.objectiveId == 0) s += L"no active objective";
+    else {
+        s += L"objective " + std::to_wstring(m_decision.objectiveId) + L" task " + std::to_wstring(m_decision.step) + L" (kind " + std::to_wstring(m_decision.taskKind) + L") score "
+            + std::to_wstring(m_decision.score) + L" confidence " + std::to_wstring(m_decision.confidence) + L" chosen: " + ReasonName(m_decision.reason);
+        if (m_decision.hold != StratHold::None) s += std::wstring(L"; better candidate held back by ") + HoldName(m_decision.hold);
+    }
+    if (m_decision.threatLevel > 0) s += L" | threat level " + std::to_wstring(m_decision.threatLevel) + L" -> " + ResponseName(m_decision.response) + L" (target " + std::to_wstring(m_decision.threatTarget) + L")";
+    if (m_decision.failure != StratFailure::None) s += std::wstring(L" | failure: ") + FailureName(m_decision.failure) + L" -> " + RecoveryName(m_decision.recovery) + (m_decision.escalated ? L" (escalated)" : L"");
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        const StratObjective& o = m_obj[i];
+        if (!o.used || i == m_active) continue;
+        s += L" | #" + std::to_wstring(o.ins.id) + L" " + StateName(o.state);
+        if (IsCandidateState(o.state)) s += L" score " + std::to_wstring(o.score);
+        if (IsTerminal(o.state)) s += std::wstring(L" (") + EndName(o.end) + L")";
+    }
+    return s;
+}
+
+//==============================================================================
+// SIALS Phase 1 - repeatable scenarios (no game needed). Same pattern as RunVehicleScenarios.
+//==============================================================================
+int GamingAI::RunStrategyScenarios(AIStrategyScenarioResult* results, int capacity, bool log) {
+    int done = 0;
+    if (!results || capacity <= 0) return 0;
+    auto finish = [&](AIStrategyScenarioResult& r, const AIStrategyManager& m) {
+        const StratStats st = m.GetStats();
+        r.evaluations = st.evaluations; r.switches = st.switches; r.avgEvalMicros = st.avgEvalMicros;
+        if (log) debug.logLevelMessage(LogLevel::LOG_INFO, std::wstring(L"[StrategyAI scenario] ") + r.name + (r.passed ? L" PASS" : L" FAIL") + L" evals=" + std::to_wstring(r.evaluations)
+            + L" switches=" + std::to_wstring(r.switches) + L" avgEvalMicros=" + std::to_wstring(r.avgEvalMicros));
+    };
+    // Helpers: build an instruction / task, and run the clock forward.
+    auto makeIns = [](StratPriority p, int kind, float importance, float urgency) { StratInstruction i; i.priority = p; i.objectiveKind = kind; i.importance = importance; i.urgency = urgency; return i; };
+    auto makeStep = [](int kind, float est) { StratTaskSpec s; s.kind = kind; s.estTime = est; return s; };
+    auto run = [](AIStrategyManager& m, const StratContext& c, float seconds) { StratDecision d; for (float t = 0; t < seconds; t += 0.1f) d = m.Update(c, 0.1f); return d; };
+    auto stateOf = [](const AIStrategyManager& m, uint32_t id) { StratTaskState st = StratTaskState::Pending; StratEnd e; int step; float p; m.GetObjectiveInfo(id, st, e, step, p); return st; };
+    auto endOf = [](const AIStrategyManager& m, uint32_t id) { StratTaskState st; StratEnd e = StratEnd::None; int step; float p; m.GetObjectiveInfo(id, st, e, step, p); return e; };
+
+    // 1. A Street Thug job is interrupted by a police pursuit, suspended (not discarded) and resumed with its progress intact.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Job suspended by pursuit, then resumed";
+        AIStrategyManager m(StratGame::StreetThug); m.SetLogging(log);
+        StratContext c;
+        StratInstruction job = makeIns(StratPriority::High, 10, 0.7f, 0.4f); job.source = StratSource::JobManager;
+        StratTaskSpec jobSteps[3] = { makeStep(1, 30), makeStep(2, 10), makeStep(3, 30) };
+        const uint32_t jobId = m.SubmitInstruction(job, jobSteps, 3).id;
+        StratInstruction flee = makeIns(StratPriority::Critical, 20, 0.9f, 0.9f); flee.source = StratSource::Environment;
+        flee.pre.set = StratFlag::InPursuit; flee.done.clear = StratFlag::InPursuit; flee.blockTimeout = 0.0f;
+        StratTaskSpec fleeStep = makeStep(4, 20); fleeStep.survivalBenefit = 1.0f; fleeStep.exposure = 0.1f;
+        const uint32_t fleeId = m.SubmitInstruction(flee, &fleeStep, 1).id;
+        bool ok = jobId != 0 && fleeId != 0;
+        ok = ok && run(m, c, 3.0f).objectiveId == jobId;
+        m.ReportProgress(jobId, 0.4f);
+        c.flags = StratFlag::InPursuit; c.threat = 0.8f;
+        StratDecision d = run(m, c, 2.0f);
+        StratTaskState js = stateOf(m, jobId);
+        ok = ok && d.objectiveId == fleeId && (js == StratTaskState::Interrupted || js == StratTaskState::Suspended);
+        c.flags = 0; c.threat = 0.0f;
+        d = run(m, c, 3.0f);
+        StratTaskState st; StratEnd e; int step = -1; float progress = 0; m.GetObjectiveInfo(jobId, st, e, step, progress);
+        ok = ok && stateOf(m, fleeId) == StratTaskState::Completed && d.objectiveId == jobId && step == 0 && progress > 0.39f && progress < 0.41f;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 2. Conflicting instructions: duplicates and invalid orders are rejected, a non-interruptible task resists ordinary work but not Critical work.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Conflicting instructions";
+        AIStrategyManager m(StratGame::SoldierOn); m.SetLogging(log);
+        StratContext c;
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); a.interruptible = false;
+        StratTaskSpec s1 = makeStep(1, 20);
+        const uint32_t aId = m.SubmitInstruction(a, &s1, 1).id;
+        bool ok = run(m, c, 2.0f).objectiveId == aId;
+        ok = ok && m.SubmitInstruction(a, &s1, 1).reason == StratReject::Duplicate;
+        StratInstruction b = makeIns(StratPriority::High, 2, 0.9f, 0.9f); StratTaskSpec s2 = makeStep(2, 20);
+        const StratVerdict bv = m.SubmitInstruction(b, &s2, 1);
+        ok = ok && bv.ack == StratAck::Deferred;
+        StratDecision d = run(m, c, 5.0f);
+        ok = ok && d.objectiveId == aId && d.hold == StratHold::NonInterruptible;
+        StratInstruction k = makeIns(StratPriority::Critical, 3, 0.9f, 0.9f); StratTaskSpec s3 = makeStep(3, 5);
+        const StratVerdict kv = m.SubmitInstruction(k, &s3, 1);
+        ok = ok && kv.ack == StratAck::Accepted && run(m, c, 1.0f).objectiveId == kv.id;
+        ok = ok && m.SubmitInstruction(a, nullptr, 0).reason == StratReject::NoSteps;
+        StratInstruction narrow = makeIns(StratPriority::Low, 9, 0.5f, 0.3f); narrow.permittedActions = 1u << 5;
+        StratTaskSpec s9 = makeStep(1, 5);
+        ok = ok && m.SubmitInstruction(narrow, &s9, 1).reason == StratReject::Unauthorised;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 3. Dependencies: B waits for A even though B has the higher priority; a cancelled A fails its dependants.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Dependencies";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratContext c;
+        StratInstruction a = makeIns(StratPriority::Low, 1, 0.5f, 0.3f); StratTaskSpec sa = makeStep(1, 10);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id;
+        StratInstruction b = makeIns(StratPriority::High, 2, 0.9f, 0.9f); b.dependsOn[0] = aId; b.dependCount = 1; StratTaskSpec sb = makeStep(2, 10);
+        const uint32_t bId = m.SubmitInstruction(b, &sb, 1).id;
+        bool ok = run(m, c, 3.0f).objectiveId == aId;
+        m.ReportTaskResult(aId, true);
+        ok = ok && run(m, c, 1.0f).objectiveId == bId && stateOf(m, aId) == StratTaskState::Completed;
+        StratInstruction a2 = makeIns(StratPriority::Low, 3, 0.5f, 0.3f); StratTaskSpec sa2 = makeStep(1, 10);
+        const uint32_t a2Id = m.SubmitInstruction(a2, &sa2, 1).id;
+        StratInstruction b2 = makeIns(StratPriority::High, 4, 0.9f, 0.9f); b2.dependsOn[0] = a2Id; b2.dependCount = 1; StratTaskSpec sb2 = makeStep(2, 10);
+        const uint32_t b2Id = m.SubmitInstruction(b2, &sb2, 1).id;
+        m.CancelInstruction(a2Id);
+        run(m, c, 1.0f);
+        ok = ok && stateOf(m, b2Id) == StratTaskState::Failed && endOf(m, b2Id) == StratEnd::DependencyFailed;
+        StratInstruction b3 = makeIns(StratPriority::High, 5, 0.9f, 0.9f); b3.dependsOn[0] = 9999; b3.dependCount = 1;
+        ok = ok && m.SubmitInstruction(b3, &sb2, 1).reason == StratReject::UnknownDependency;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 4. Resume validation: an objective that expires while externally suspended is not resumed; a valid one is.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Expiry while suspended";
+        AIStrategyManager m(StratGame::StreetThug); m.SetLogging(log);
+        StratContext c;
+        StratInstruction shortJob = makeIns(StratPriority::High, 1, 0.8f, 0.5f); shortJob.lifetime = 10.0f; StratTaskSpec ss = makeStep(1, 30);
+        const uint32_t shortId = m.SubmitInstruction(shortJob, &ss, 1).id;
+        StratInstruction longJob = makeIns(StratPriority::Low, 2, 0.4f, 0.2f); StratTaskSpec ls = makeStep(2, 30);
+        const uint32_t longId = m.SubmitInstruction(longJob, &ls, 1).id;
+        bool ok = run(m, c, 2.0f).objectiveId == shortId;
+        m.SuspendInstruction(shortId); m.SuspendInstruction(longId);
+        run(m, c, 12.0f);
+        m.ResumeInstruction(shortId); m.ResumeInstruction(longId);
+        StratDecision d = run(m, c, 1.0f);
+        ok = ok && stateOf(m, shortId) == StratTaskState::Failed && endOf(m, shortId) == StratEnd::Expired && d.objectiveId == longId;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 5. Retry limit: failures replan after a cooldown (an alternative runs meanwhile) and the objective finally fails.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Retry limit and replanning";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratContext c;
+        StratConfig cfg = m.GetConfig(); const int limit = cfg.retryLimit;
+        StratInstruction a = makeIns(StratPriority::High, 1, 0.9f, 0.9f); StratTaskSpec sa = makeStep(1, 10);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id;
+        StratInstruction b = makeIns(StratPriority::Low, 2, 0.4f, 0.2f); StratTaskSpec sb = makeStep(2, 10);
+        const uint32_t bId = m.SubmitInstruction(b, &sb, 1).id;
+        bool ok = run(m, c, 2.0f).objectiveId == aId;
+        bool alternativeRan = false;
+        for (int attempt = 0; attempt <= limit; ++attempt) {
+            m.ReportTaskResult(aId, false);
+            if (attempt < limit) {
+                ok = ok && stateOf(m, aId) == StratTaskState::Replanning;
+                alternativeRan = alternativeRan || run(m, c, 0.5f).objectiveId == bId;
+                run(m, c, cfg.retryCooldown + 1.0f);          // cooldown over: A competes again and wins on priority
+            }
+        }
+        run(m, c, 0.5f);
+        ok = ok && alternativeRan && stateOf(m, aId) == StratTaskState::Failed && endOf(m, aId) == StratEnd::RetryLimit;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 6a. No thrashing: two near-equal objectives under a noisy threat level keep one owner (hysteresis + commitment).
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"No task thrashing";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.50f, 0.3f); StratTaskSpec sa = makeStep(1, 20); sa.exposure = 0.2f;
+        StratInstruction b = makeIns(StratPriority::Medium, 2, 0.62f, 0.3f); StratTaskSpec sb = makeStep(2, 20); sb.exposure = 0.6f;
+        m.SubmitInstruction(a, &sa, 1); m.SubmitInstruction(b, &sb, 1);
+        StratContext c;
+        for (int i = 0; i < 40; ++i) { c.threat = (i / 3) % 2 ? 0.5f : 0.0f; m.Update(c, 0.1f); }   // threat flips every 0.3 s for 4 s
+        r.passed = m.GetStats().switches == 1; finish(r, m); ++done;
+    }
+    // 6b. Anti-starvation: a lower scored objective is not postponed forever behind an endless higher scored one.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Aging prevents starvation";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.9f, 0.3f); StratTaskSpec sa = makeStep(1, 20);
+        StratInstruction b = makeIns(StratPriority::Medium, 2, 0.3f, 0.3f); StratTaskSpec sb = makeStep(2, 20);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id; const uint32_t bId = m.SubmitInstruction(b, &sb, 1).id;
+        StratContext c;
+        bool bRan = false, aFirst = false;
+        for (int i = 0; i < 600; ++i) {                     // 60 s
+            const StratDecision d = m.Update(c, 0.1f);
+            if (i == 20) aFirst = d.objectiveId == aId;
+            if (d.objectiveId == bId) bRan = true;
+        }
+        r.passed = aFirst && bRan; finish(r, m); ++done;
+    }
+    // ---- Phase 2 scenarios: threat assessment, personality, failure recovery ----
+    auto hostile = [](int id, uint8_t hostility, float difficulty, float dist) { StratThreatEntity e; e.id = id; e.hostility = hostility; e.difficulty = difficulty; e.distance = dist; return e; };
+    // 7. The target is chosen by threat, not by distance: a far elite that is hitting us beats a near weak enemy; friendlies are never threats.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Threat target is not the nearest";
+        StratThreatAssessment ta; const StratThreatConfig tc = StratThreatConfig(); const StratPersonality bal = StratPersonality();
+        StratThreatEntity list[3];
+        list[0] = hostile(1, 3, 0.2f, 0.1f);
+        list[1] = hostile(2, 3, 0.9f, 0.8f); list[1].engaged = true; list[1].elite = true; list[1].recentDamage = 0.6f;
+        list[2] = hostile(3, 3, 0.9f, 0.1f); list[2].cls = StratEntityClass::Friendly;
+        StratThreatAgent agent;
+        const StratThreatReport rep = ta.Assess(list, 3, agent, bal, tc, 0.0f);
+        r.passed = rep.targetId == 2 && rep.overallLevel == 4 && rep.hostileCount == 2;
+        AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 8. Target commitment: near-equal scores never flip the target; an invalid target is dropped at once; a much better one waits for the hold time.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Target commitment";
+        StratThreatAssessment ta; const StratThreatConfig tc = StratThreatConfig(); const StratPersonality bal = StratPersonality(); StratThreatAgent agent;
+        StratThreatEntity list[3];
+        int changes = 0; float now = 0.0f; int lastTarget = -2;
+        for (int i = 0; i < 20; ++i, now += 0.1f) {
+            list[0] = hostile(1, 3, 0.5f, 0.5f); list[0].recentDamage = (i % 2) ? 0.5f : 0.4f;
+            list[1] = hostile(2, 3, 0.5f, 0.5f); list[1].recentDamage = (i % 2) ? 0.4f : 0.5f;
+            const StratThreatReport rep = ta.Assess(list, 2, agent, bal, tc, now);
+            if (rep.targetId != lastTarget) { ++changes; lastTarget = rep.targetId; }
+        }
+        bool ok = changes == 1;
+        const int first = lastTarget, other = first == 1 ? 2 : 1;
+        // The current target becomes ineligible: the other one is taken immediately (no hold time applies to an invalid target).
+        list[0] = hostile(1, 3, 0.5f, 0.5f); list[1] = hostile(2, 3, 0.5f, 0.5f);
+        list[first - 1].eligible = false;
+        StratThreatReport rep = ta.Assess(list, 2, agent, bal, tc, now);
+        ok = ok && rep.targetId == other;
+        const float switched = now;
+        // A far stronger challenger appears right away: it must wait for targetMinHold before taking over.
+        list[2] = hostile(3, 4, 1.0f, 0.5f); list[2].engaged = true; list[2].elite = true; list[2].recentDamage = 1.0f;
+        for (now += 0.1f; now < switched + 1.0f; now += 0.1f) rep = ta.Assess(list, 3, agent, bal, tc, now);
+        ok = ok && rep.targetId == other;
+        for (; now < switched + 2.3f; now += 0.1f) rep = ta.Assess(list, 3, agent, bal, tc, now);
+        ok = ok && rep.targetId == 3;
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 9. Responses follow health, personality and the objective: healthy balanced engages, a low-health agent retreats (level 5),
+    //    a cautious agent does not take a fight a reckless one takes, and a calm target is ignored while an important objective runs.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Threat response";
+        const StratThreatConfig tc = StratThreatConfig();
+        StratThreatEntity list[2];
+        list[0] = hostile(1, 3, 0.2f, 0.1f);
+        list[1] = hostile(2, 3, 0.8f, 0.8f); list[1].engaged = true; list[1].elite = true; list[1].recentDamage = 0.6f;
+        StratThreatAgent agent;
+        StratThreatAssessment a1; const StratThreatReport balanced = a1.Assess(list, 2, agent, StratPersonality(), tc, 0.0f);
+        StratThreatAssessment a2; const StratThreatReport reckless = a2.Assess(list, 2, agent, StratPersonality::Preset(StratArchetype::Reckless), tc, 0.0f);
+        StratThreatAssessment a3; const StratThreatReport cautious = a3.Assess(list, 2, agent, StratPersonality::Preset(StratArchetype::Cautious), tc, 0.0f);
+        StratThreatAgent hurt = agent; hurt.health = 0.2f;
+        StratThreatAssessment a4; const StratThreatReport emergency = a4.Assess(list, 2, hurt, StratPersonality(), tc, 0.0f);
+        StratThreatEntity calm[1]; calm[0] = hostile(1, 3, 0.2f, 0.1f);
+        StratThreatAgent busy = agent; busy.objectiveImportance = 0.8f;
+        StratThreatAssessment a5; const StratThreatReport focused = a5.Assess(calm, 1, busy, StratPersonality(), tc, 0.0f);
+        StratThreatAssessment a6; const StratThreatReport unpressed = a6.Assess(calm, 1, agent, StratPersonality(), tc, 0.0f);
+        const bool ok = balanced.response == StratResponse::Engage && reckless.response == StratResponse::Engage
+            && cautious.response != StratResponse::Engage && cautious.response != StratResponse::ChangeTarget
+            && emergency.overallLevel == 5 && emergency.response == StratResponse::Retreat && emergency.suspendObjective
+            && focused.response == StratResponse::Defend && unpressed.response == StratResponse::Engage;
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 10. No movement: a task that should move but stands still is detected, penalised and retried while an alternative runs.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"No movement recovery";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.8f, 0.5f); StratTaskSpec sa = makeStep(1, 30);
+        StratInstruction b = makeIns(StratPriority::Low, 2, 0.4f, 0.2f); StratTaskSpec sb = makeStep(2, 30);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id; m.SubmitInstruction(b, &sb, 1);
+        StratContext c; c.hasPosition = true; c.expectMoving = true; c.x = 5.0f; c.z = 5.0f;
+        bool sawFailure = false, ok = true;
+        for (int i = 0; i < 60; ++i) { const StratDecision d = m.Update(c, 0.1f); if (d.failure == StratFailure::NoMovement && d.recovery == StratRecovery::Unstick) sawFailure = true; }
+        StratTaskState st; StratEnd e; int step; float p; int retries = 0;
+        ok = ok && m.GetObjectiveInfo(aId, st, e, step, p, &retries) && retries >= 1 && m.GetStrategyPenalty(1, 1) > 0.0f;
+        r.passed = ok && sawFailure; finish(r, m); ++done;
+    }
+    // 11. Repeated collisions: the first batch retries (back off), the same category again on the same objective escalates.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Collision escalation";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.8f, 0.5f); StratTaskSpec sa = makeStep(1, 60);
+        StratInstruction b = makeIns(StratPriority::Low, 2, 0.4f, 0.2f); StratTaskSpec sb = makeStep(2, 60);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id; m.SubmitInstruction(b, &sb, 1);
+        StratContext c;
+        bool ok = run(m, c, 2.0f).objectiveId == aId;
+        for (int i = 0; i < 6; ++i) m.ReportEvent(StratEventKind::Collision);
+        StratDecision d = run(m, c, 1.0f);
+        ok = ok && d.failure == StratFailure::RepeatedCollision && d.recovery == StratRecovery::BackOff && !d.escalated && stateOf(m, aId) == StratTaskState::Replanning;
+        ok = ok && run(m, c, 5.0f).objectiveId == aId;
+        for (int i = 0; i < 6; ++i) m.ReportEvent(StratEventKind::Collision);
+        d = run(m, c, 1.0f);
+        ok = ok && d.escalated && stateOf(m, aId) == StratTaskState::Failed && endOf(m, aId) == StratEnd::Unrecoverable;
+        StratFailureRecord hist[4]; ok = ok && m.GetFailureHistory(hist, 4) == 2 && hist[0].escalated && !hist[1].escalated;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 12a. An invalid target is unrecoverable at once and asks for a new target.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Invalid target";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.8f, 0.5f); StratTaskSpec sa = makeStep(1, 30);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id;
+        StratContext c;
+        bool ok = run(m, c, 1.0f).objectiveId == aId;
+        m.ReportEvent(StratEventKind::InvalidTarget);
+        const StratDecision d = run(m, c, 1.0f);
+        ok = ok && d.failure == StratFailure::InvalidTarget && d.recovery == StratRecovery::ChooseNewTarget && stateOf(m, aId) == StratTaskState::Failed && endOf(m, aId) == StratEnd::Unrecoverable;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 12b. A state loop (A,B,A,B,A,B) is recognised and broken.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"State loop";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.8f, 0.5f); StratTaskSpec sa = makeStep(1, 30);
+        const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id;
+        StratContext c;
+        bool ok = run(m, c, 1.0f).objectiveId == aId;
+        for (int i = 0; i < 6; ++i) m.ReportEvent(StratEventKind::StateTransition, (i % 2) + 1);
+        const StratDecision d = run(m, c, 1.0f);
+        int retries = 0; StratTaskState st; StratEnd e; int step; float p;
+        ok = ok && d.failure == StratFailure::StateLoop && d.recovery == StratRecovery::BreakLoop && m.GetObjectiveInfo(aId, st, e, step, p, &retries) && retries == 1;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 13. Personality: traits are clamped; a cautious agent prefers the safe objective, a reckless one the exposed, more important one.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Personality bias";
+        auto pick = [&](StratArchetype arch, uint32_t& riskyId, uint32_t& safeId) {
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+            m.SetPersonality(StratPersonality::Preset(arch));
+            StratInstruction risky = makeIns(StratPriority::Medium, 1, 0.80f, 0.3f); StratTaskSpec sr = makeStep(1, 30); sr.exposure = 0.9f;
+            StratInstruction safe = makeIns(StratPriority::Medium, 2, 0.55f, 0.3f); StratTaskSpec ss = makeStep(2, 30); ss.exposure = 0.1f;
+            riskyId = m.SubmitInstruction(risky, &sr, 1).id; safeId = m.SubmitInstruction(safe, &ss, 1).id;
+            StratContext c; c.threat = 0.6f;
+            return m.Update(c, 0.1f).objectiveId;
+        };
+        uint32_t ri = 0, si = 0;
+        const uint32_t cautiousPick = pick(StratArchetype::Cautious, ri, si);
+        const bool cautiousSafe = cautiousPick == si;
+        const uint32_t recklessPick = pick(StratArchetype::Reckless, ri, si);
+        const bool recklessRisky = recklessPick == ri;
+        AIStrategyManager bounded; StratPersonality wild; wild.aggression = 5.0f; wild.caution = -3.0f;
+        bounded.SetPersonality(wild);
+        const StratPersonality got = bounded.GetPersonality();
+        r.passed = cautiousSafe && recklessRisky && got.aggression <= 0.95f && got.caution >= 0.05f;
+        finish(r, bounded); ++done;
+    }
+    // ---- Phase 3 scenarios: short-term memory, learning, persistence ----
+    // 14. Short-term memory: refresh instead of duplicate, decay by kind, drop weak entries, a full memory forgets the weakest, manager hooks.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Short-term memory";
+        StratShortTermMemory mem;
+        mem.Remember(StratMemoryKind::Encounter, 7, 1, 0, 2, 0.5f, 1.0f, 1.0f, 0.0f);
+        mem.Remember(StratMemoryKind::BlockedRoute, 1, 10, 0, 10, 0, 0.9f, 1.0f, 0.0f);
+        mem.Remember(StratMemoryKind::Observation, 3, 4, 0, 4, 0, 0.5f, 1.0f, 0.0f);
+        bool ok = mem.Count(StratMemoryKind::Encounter) == 1 && mem.IsBlocked(10.5f, 9.5f, 2.0f, 0.0f) && !mem.IsBlocked(50.0f, 50.0f, 2.0f, 0.0f);
+        mem.Remember(StratMemoryKind::Encounter, 7, 1, 0, 2, 0.6f, 1.0f, 1.0f, 10.0f);          // seen again: refreshed, not duplicated
+        ok = ok && mem.Count(StratMemoryKind::Encounter) == 1;
+        mem.Update(16.0f);                                                                       // observation strength 0.5 * e^-2 = 0.07: still remembered
+        ok = ok && mem.Count(StratMemoryKind::Observation) == 1;
+        mem.Update(30.0f);                                                                       // 0.5 * e^-3.75 = 0.012: forgotten; the route (lifetime 90 s) and the refreshed encounter remain
+        ok = ok && mem.Count(StratMemoryKind::Observation) == 0 && mem.Count(StratMemoryKind::BlockedRoute) == 1 && mem.Count(StratMemoryKind::Encounter) == 1;
+        StratMemoryEntry got[2];
+        ok = ok && mem.Recall(StratMemoryKind::Encounter, 30.0f, got, 2) == 1 && got[0].id == 7;
+        StratShortTermMemory full;
+        full.Remember(StratMemoryKind::BlockedRoute, 1, 10, 0, 10, 0, 0.9f, 1.0f, 0.0f);
+        for (int i = 0; i < 70; ++i) full.Remember(StratMemoryKind::Visited, i, static_cast<float>(i), 0, 0, 0, 1.0f, 0.3f, 0.0f);
+        ok = ok && full.Size() == kStratMemoryCapacity && full.Count(StratMemoryKind::BlockedRoute) == 1;      // the strong route survives the flood of weak places
+        // Manager hooks: an unreachable target is remembered as a blocked route and a failed action; a pursuit change is remembered.
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(log);
+        StratInstruction a = makeIns(StratPriority::Medium, 1, 0.8f, 0.5f); StratTaskSpec sa = makeStep(1, 30);
+        m.SubmitInstruction(a, &sa, 1);
+        StratContext c; c.hasPosition = true; c.x = 3.0f; c.z = 4.0f;
+        run(m, c, 1.0f);
+        m.ReportEvent(StratEventKind::Unreachable);
+        run(m, c, 1.0f);
+        c.flags = StratFlag::InPursuit;
+        run(m, c, 0.5f);
+        ok = ok && m.IsRouteBlocked(3.0f, 4.0f, 1.0f) && m.MemoryCount(StratMemoryKind::FailedAction) == 1 && m.MemoryCount(StratMemoryKind::Pursuit) == 1 && m.MemoryCount(StratMemoryKind::Instruction) == 1;
+        r.passed = ok; finish(r, m); ++done;
+    }
+    // 15. Learning improves decisions: objective kind 1 always fails, kind 2 succeeds. With learning the agent stops choosing kind 1;
+    //     with learning disabled it repeats the failure every episode. (Learning counts as successful only when this difference is measurable.)
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Learning improves choices";
+        auto episodes = [&](bool learning, StratLearningStore& store) {
+            store.SetEnabled(learning);
+            int failures = 0;
+            for (int ep = 0; ep < 10; ++ep) {
+                AIStrategyManager m(StratGame::Generic); m.SetLogging(false); m.AttachLearning(&store);
+                StratInstruction x = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sx = makeStep(1, 20);
+                StratInstruction y = makeIns(StratPriority::Medium, 2, 0.5f, 0.3f); StratTaskSpec sy = makeStep(2, 20);
+                m.SubmitInstruction(x, &sx, 1); m.SubmitInstruction(y, &sy, 1);
+                const StratDecision d = m.Update(StratContext(), 0.1f);
+                if (d.objectiveKind == 1) { ++failures; m.ReportTaskResult(d.objectiveId, false); }       // the doomed strategy fails its task
+                else m.ReportTaskResult(d.objectiveId, true);                                              // the good strategy completes
+            }
+            return failures;
+        };
+        StratScope sc; sc.game = StratGame::Generic;
+        StratLearningStore withLearning(sc), without(sc);
+        const int learnedFailures = episodes(true, withLearning);
+        const int plainFailures = episodes(false, without);
+        const int state = StratLearningStore::StateIndex(StratContext());
+        const bool ok = learnedFailures <= 2 && plainFailures == 10 && withLearning.GetQ(state, 1) < 0.0f && withLearning.GetQ(state, 2) > 0.0f
+            && without.GetQ(state, 1) == 0.0f && withLearning.Summary().updates >= 2;
+        AIStrategyManager m; r.passed = ok; finish(r, m); ++done;
+    }
+    // 16. Persistence: round trip, scope isolation, corruption / truncation / version rejection, file save and load, reset, disable.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Learning persistence";
+        StratScope sc; sc.game = StratGame::StreetThug; sc.profile = 7; sc.map = 3; sc.difficulty = 2;
+        StratLearningStore a(sc);
+        a.Update(32, 1, 1.0f, 32, true); a.Update(32, 2, -0.5f, 32, false);
+        StratExperience e; e.action = 1; e.started = true; e.success = true; e.end = StratEnd::Completed; e.recovery = StratRecovery::Unstick; e.actualTime = 3.0f;
+        a.RecordOutcome(e);
+        const std::string text = a.ExportJson();
+        StratLearningStore b(sc);
+        bool ok = b.ImportJson(text) == StratLoadResult::Ok && std::fabs(b.GetQ(32, 1) - a.GetQ(32, 1)) < 1.0e-6f && b.GetVisits(32, 1) == 1;
+        StratActionStats st; uint32_t tries = 0, wins = 0;
+        ok = ok && b.GetActionStats(1, st) && st.attempts == 1 && st.successes == 1 && b.GetRecoveryStats(StratRecovery::Unstick, tries, wins) && tries == 1 && wins == 1;
+        StratScope other = sc; other.game = StratGame::SoldierOn;                               // another game must not inherit this behaviour
+        StratLearningStore foreign(other); foreign.Update(32, 5, 1.0f, 32, true);
+        const float before = foreign.GetQ(32, 5);
+        ok = ok && foreign.ImportJson(text) == StratLoadResult::ScopeMismatch && foreign.GetQ(32, 5) == before && foreign.GetQ(32, 1) == 0.0f;
+        std::string bad = text; const size_t at = bad.find("\"attempts\":1");
+        ok = ok && at != std::string::npos;
+        if (at != std::string::npos) { bad.replace(at, 12, "\"attempts\":9"); ok = ok && b.ImportJson(bad) == StratLoadResult::ChecksumMismatch; }
+        ok = ok && b.ImportJson(text.substr(0, text.size() / 2)) == StratLoadResult::ParseError;
+        std::string future = text; const size_t vat = future.find("\"version\":1");
+        if (vat != std::string::npos) { future.replace(vat, 11, "\"version\":2"); ok = ok && b.ImportJson(future) == StratLoadResult::VersionMismatch; } else ok = false;
+        ok = ok && b.GetVisits(32, 1) == 1;                                                      // rejected files changed nothing
+        std::error_code fec;
+        const std::string path = (std::filesystem::temp_directory_path(fec) / "cpge_sials_scenario.json").string();
+        StratLearningStore d(sc);
+        ok = ok && a.Save(path) && d.Load(path) == StratLoadResult::Ok && std::fabs(d.GetQ(32, 1) - a.GetQ(32, 1)) < 1.0e-6f;
+        std::filesystem::remove(path, fec);
+        ok = ok && d.Load(path) == StratLoadResult::FileMissing;
+        b.SetEnabled(false); b.Update(32, 1, 5.0f, 32, true);
+        ok = ok && b.GetVisits(32, 1) == 1;                                                      // disabled: nothing is learned
+        b.SetEnabled(true); b.Reset();
+        ok = ok && b.GetVisits(32, 1) == 0 && b.Summary().updates == 0;
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // ---- Phase 4 scenarios: the Street Thug profile ----
+    auto thugRun = [](AIStreetThugBrain& b, const StreetThugFacts& f, float seconds) { StreetThugOrder o; for (float t = 0; t < seconds; t += 0.1f) o = b.Step(f, 0.1f); return o; };
+    // 17. A job is suspended (not discarded) by a police pursuit, the thug escapes, and the job resumes at the same task.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Street Thug job and pursuit";
+        AIStreetThugBrain brain; brain.Strategy().SetLogging(log); brain.Configure(0, 1, 0);
+        StreetThugFacts f; f.hasJob = true; f.jobKey = 1; f.jobReward = 800; f.jobActionable = true; f.x = 10.0f; f.z = 10.0f;
+        StreetThugOrder o = thugRun(brain, f, 3.0f);
+        bool ok = o.goal == AIStreetGoal::Objective && o.pursuit == StreetPursuitState::Normal && !o.jobSuspended;
+        f.jobPhase = 1;                                                                           // he reaches the building: the travel task is done, he is working
+        o = thugRun(brain, f, 1.0f);
+        ok = ok && o.decision.step == 1 && o.goal == AIStreetGoal::Objective;
+        f.wanted = 3; f.hunted = true; f.policeSeeT = 0.0f; f.hp01 = 0.9f;                         // a pursuit starts
+        o = thugRun(brain, f, 2.0f);
+        ok = ok && o.goal == AIStreetGoal::Evade && o.jobSuspended && (o.pursuit == StreetPursuitState::PursuitDetected || o.pursuit == StreetPursuitState::EscapeObjectiveActive);
+        f.wanted = 0; f.hunted = false; f.policeSeeT = 99.0f;                                      // he gets away
+        o = thugRun(brain, f, 3.0f);
+        ok = ok && o.goal == AIStreetGoal::Objective && !o.jobSuspended && o.decision.step == 1
+            && (o.pursuit == StreetPursuitState::ResumeJob || o.pursuit == StreetPursuitState::Normal || o.pursuit == StreetPursuitState::Recovery);
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // 18. Needs: near death a safehouse visit outranks the job, merely hurt the job comes first, shopping beats wandering, nothing to do means wandering.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Street Thug needs";
+        bool ok = true;
+        {
+            AIStreetThugBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 1, 0);
+            StreetThugFacts f; f.hasJob = true; f.jobKey = 2; f.jobReward = 500; f.jobActionable = true; f.cash = 500; f.safehouseDist = 50.0f;
+            f.needsHeal = true; f.hp01 = 0.20f;
+            ok = ok && thugRun(brain, f, 3.0f).goal == AIStreetGoal::Safehouse;               // near death
+        }
+        {
+            AIStreetThugBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 1, 0);
+            StreetThugFacts f; f.hasJob = true; f.jobKey = 3; f.jobReward = 500; f.jobActionable = true; f.cash = 500; f.safehouseDist = 50.0f;
+            f.needsHeal = true; f.hp01 = 0.60f;
+            ok = ok && thugRun(brain, f, 3.0f).goal == AIStreetGoal::Objective;              // hurt, but the job comes first
+            f.hasJob = false;
+            ok = ok && thugRun(brain, f, 3.0f).goal == AIStreetGoal::Safehouse;              // no job: heal
+        }
+        {
+            AIStreetThugBrain brain; brain.Strategy().SetLogging(false); brain.Configure(1, 1, 0);
+            StreetThugFacts f; f.wantsShop = true;
+            ok = ok && thugRun(brain, f, 3.0f).goal == AIStreetGoal::Shopping;
+            f.wantsShop = false;
+            ok = ok && thugRun(brain, f, 3.0f).goal == AIStreetGoal::Wander;
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 19. The pursuit state machine walks through every state.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Street Thug pursuit states";
+        AIStreetThugBrain brain; brain.Strategy().SetLogging(false); brain.Configure(2, 1, 0);
+        StreetThugFacts f; f.hp01 = 1.0f;
+        bool ok = thugRun(brain, f, 1.0f).pursuit == StreetPursuitState::Normal;
+        f.wanted = 2; f.policeSeeT = 0.0f; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::Alert;
+        f.hunted = true; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::PursuitDetected;
+        ok = ok && thugRun(brain, f, 2.0f).pursuit == StreetPursuitState::EscapeObjectiveActive;
+        f.hunted = false; f.policeSeeT = 3.0f; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::SearchState;
+        f.wanted = 0; f.policeSeeT = 99.0f; f.hp01 = 0.5f; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::Recovery;
+        f.hp01 = 1.0f; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::Normal;                      // no job to resume
+        f.wanted = 1; f.policeSeeT = 0.0f; f.bustProgress01 = 0.7f; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::Surrendered;
+        f.captured = true; ok = ok && thugRun(brain, f, 0.5f).pursuit == StreetPursuitState::Captured;
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // 20. Personalities differ by thug class, are repeatable and stay inside their bounds.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Street Thug personalities";
+        const StratPersonality brawler = AIStreetThugBrain::PersonalityFor(0, 1), ghost = AIStreetThugBrain::PersonalityFor(3, 1), again = AIStreetThugBrain::PersonalityFor(0, 1);
+        const StratPersonality cracker = AIStreetThugBrain::PersonalityFor(2, 2);
+        bool ok = brawler.aggression > ghost.aggression + 0.3f && brawler.caution + 0.3f < ghost.caution && brawler.aggression == again.aggression && cracker.discipline > brawler.discipline;
+        const float* t[3] = { &brawler.aggression, &ghost.caution, &cracker.patience };
+        for (const float* v : t) ok = ok && *v >= 0.05f && *v <= 0.95f;
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // ---- Phase 5 scenarios: the Soldier On profile ----
+    auto soldierRun = [](AISoldierBrain& b, const SoldierFacts& f, float seconds) { SoldierOrder o; for (float t = 0; t < seconds; t += 0.1f) o = b.Step(f, 0.1f); return o; };
+    // 21. A wave is a mission: assault first, advance to the way out when the objective is met, and a higher wave number finishes (and teaches) the mission.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Soldier On mission";
+        AISoldierBrain brain; brain.Strategy().SetLogging(log); brain.Configure(0, 0, 0);
+        SoldierFacts f; f.wave = 1; f.x = 5.0f; f.z = 5.0f; f.visibleEnemies = 2; f.holding = true;
+        SoldierOrder o = soldierRun(brain, f, 3.0f);
+        bool ok = o.missionActive && o.decision.objectiveKind == SoldierOnStrat::kObjMission && o.decision.taskKind == SoldierOnStrat::kTaskAssault && o.focus == SoldierFocus::Free && o.combat == SoldierCombatState::Engaged;
+        f.extracting = true; f.visibleEnemies = 0;
+        o = soldierRun(brain, f, 1.0f);
+        ok = ok && o.decision.taskKind == SoldierOnStrat::kTaskAdvance && o.combat == SoldierCombatState::Extracting;
+        f.wave = 2; f.extracting = false;
+        o = soldierRun(brain, f, 1.0f);
+        ok = ok && o.decision.objectiveKind == SoldierOnStrat::kObjMission && o.decision.taskKind == SoldierOnStrat::kTaskAssault && brain.Strategy().GetLearning()->Summary().completed >= 1;
+        const int lives = f.lives; f.lives = lives - 1;                                         // a life is lost: the running mission fails and is restarted
+        o = soldierRun(brain, f, 1.5f);
+        ok = ok && brain.Strategy().GetLearning()->Summary().failed >= 1 && o.missionActive;
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // 22. Survival needs: critical healing and dry ammunition outrank the mission; moderate needs and pick-ups do not.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Soldier On needs";
+        bool ok = true;
+        { AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 0, 0);
+          SoldierFacts f; f.healAvailable = true; f.hp01 = 0.30f; ok = ok && soldierRun(brain, f, 3.0f).focus == SoldierFocus::Heal; }                     // badly hurt
+        { AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 0, 0);
+          SoldierFacts f; f.healAvailable = true; f.hp01 = 0.60f; ok = ok && soldierRun(brain, f, 3.0f).focus == SoldierFocus::Free; }                     // hurt, but the mission comes first
+        { AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 0, 0);
+          SoldierFacts f; f.resupplyAvailable = true; f.dry = true; f.ammo01 = 0.0f; ok = ok && soldierRun(brain, f, 3.0f).focus == SoldierFocus::Resupply; }  // dry
+        { AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 0, 0);
+          SoldierFacts f; f.resupplyAvailable = true; f.ammo01 = 0.2f; ok = ok && soldierRun(brain, f, 3.0f).focus == SoldierFocus::Free; }                // low, not dry
+        { AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(0, 0, 0);
+          SoldierFacts f; f.collectAvailable = true; ok = ok && soldierRun(brain, f, 3.0f).focus == SoldierFocus::Free; }                                   // pick-ups are below the mission
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 23. A survival emergency (low health under fire) makes the soldier retreat; once it passes the mission resumes.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Soldier On retreat";
+        AISoldierBrain brain; brain.Strategy().SetLogging(log); brain.Configure(2, 0, 0);
+        SoldierFacts f; f.hp01 = 0.9f;
+        bool ok = soldierRun(brain, f, 2.0f).focus == SoldierFocus::Free;
+        StratThreatEntity foe[2];
+        for (int i = 0; i < 2; ++i) { foe[i].id = i; foe[i].hostility = 3; foe[i].engaged = true; foe[i].difficulty = 0.7f; foe[i].distance = 0.2f; }
+        f.hostiles = foe; f.hostileCount = 2; f.visibleEnemies = 2; f.hp01 = 0.20f;
+        SoldierOrder o = soldierRun(brain, f, 2.0f);
+        ok = ok && o.focus == SoldierFocus::Retreat && o.combat == SoldierCombatState::Retreating && o.threatLevel >= 5;
+        f.hostiles = nullptr; f.hostileCount = 0; f.visibleEnemies = 0; f.hp01 = 0.9f;
+        o = soldierRun(brain, f, 4.0f);
+        ok = ok && o.focus == SoldierFocus::Free && o.decision.objectiveKind == SoldierOnStrat::kObjMission;
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // 24. Mission orders from any source are validated and prioritised: a Critical order preempts the mission and the mission resumes after it;
+    //     duplicates are rejected; soldier classes have different personalities.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Soldier On orders and classes";
+        AISoldierBrain brain; brain.Strategy().SetLogging(false); brain.Configure(1, 0, 0);
+        SoldierFacts f; f.wave = 3;
+        bool ok = soldierRun(brain, f, 3.0f).decision.objectiveKind == SoldierOnStrat::kObjMission;
+        SoldierMissionOrder order; order.kind = SoldierOrderKind::Collect; order.source = StratSource::Squad; order.priority = StratPriority::Critical; order.hasTarget = true; order.x = 20.0f; order.z = 30.0f;
+        const uint32_t id = brain.IssueOrder(order);
+        ok = ok && id != 0 && brain.IssueOrder(order) == 0;                                       // the same order twice is a duplicate
+        SoldierOrder o = soldierRun(brain, f, 1.0f);
+        ok = ok && o.decision.objectiveKind == SoldierOnStrat::kObjOrder && o.focus == SoldierFocus::Collect;
+        ok = ok && brain.CompleteOrder(id, true);
+        o = soldierRun(brain, f, 2.0f);
+        ok = ok && o.decision.objectiveKind == SoldierOnStrat::kObjMission;
+        const StratPersonality heavy = AISoldierBrain::PersonalityFor(2), demo = AISoldierBrain::PersonalityFor(5), again = AISoldierBrain::PersonalityFor(2);
+        ok = ok && heavy.caution > demo.caution + 0.3f && demo.aggression > heavy.aggression + 0.3f && heavy.caution == again.caution;
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // ---- Phase 6 scenarios: prediction, team coordination, Space Explorer, Neon Arena ----
+    // 25. Prediction: a remembered blocked route and a poor track record lower the predicted success and steer the choice; a long task only partly fits the horizon.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Prediction";
+        bool ok = true;
+        {   // route memory
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); a.hasTarget = true; a.x = 10.0f; a.z = 10.0f; StratTaskSpec sa = makeStep(1, 20); sa.hasTarget = true; sa.x = 10.0f; sa.z = 10.0f;
+            StratInstruction b = makeIns(StratPriority::Medium, 2, 0.5f, 0.3f); b.hasTarget = true; b.x = 200.0f; b.z = 200.0f; StratTaskSpec sb = makeStep(2, 20); sb.hasTarget = true; sb.x = 200.0f; sb.z = 200.0f;
+            const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id, bId = m.SubmitInstruction(b, &sb, 1).id;
+            m.Remember(StratMemoryKind::BlockedRoute, 1, 10.0f, 0.0f, 10.0f, 0.0f, 0.9f, 1.0f);
+            const StratDecision d = m.Update(StratContext(), 0.1f);
+            StratPrediction pa, pb; ok = ok && m.PredictObjective(aId, pa) && m.PredictObjective(bId, pb);
+            ok = ok && std::fabs(pa.navFeasibility - 0.5f) < 0.01f && pb.navFeasibility > 0.99f && pa.successProb < pb.successProb && d.objectiveId == bId;
+            StratPrediction all[4]; ok = ok && m.PredictAll(all, 4) == 2;
+        }
+        {   // learned track record: five failures of kind 1 against none of kind 2
+            StratScope sc; sc.game = StratGame::Generic; StratLearningStore store(sc);
+            for (int i = 0; i < 5; ++i) { StratExperience e; e.action = 1; e.started = true; e.success = false; e.end = StratEnd::ConditionFailed; store.RecordOutcome(e); }
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false); m.AttachLearning(&store);
+            StratInstruction x = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sx = makeStep(1, 20);
+            StratInstruction y = makeIns(StratPriority::Medium, 2, 0.5f, 0.3f); StratTaskSpec sy = makeStep(2, 20);
+            const uint32_t xId = m.SubmitInstruction(x, &sx, 1).id; m.SubmitInstruction(y, &sy, 1);
+            const StratDecision d = m.Update(StratContext(), 0.1f);
+            StratPrediction px; ok = ok && m.PredictObjective(xId, px) && std::fabs(px.successProb - 0.6f) < 0.02f && d.objectiveKind == 2;
+        }
+        {   // horizon: a 300 s task fits the 30 s horizon a tenth, a 10 s task fully
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sa = makeStep(1, 300);
+            StratInstruction b = makeIns(StratPriority::Medium, 2, 0.5f, 0.3f); StratTaskSpec sb = makeStep(2, 10);
+            const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id, bId = m.SubmitInstruction(b, &sb, 1).id;
+            m.Update(StratContext(), 0.1f);
+            StratPrediction pa, pb; ok = ok && m.PredictObjective(aId, pa) && m.PredictObjective(bId, pb);
+            ok = ok && std::fabs(pa.withinHorizon - 0.1f) < 0.01f && pb.withinHorizon > 0.99f && pa.completionTime > pb.completionTime;
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 26. Team: shared sightings, shared blocked routes, duplicate prevention, assignment to the best placed member, fading confidence.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Team coordination";
+        AITeamCoordinator team;
+        AIStrategyManager a(StratGame::Generic), b(StratGame::Generic); a.SetLogging(false); b.SetLogging(false);
+        a.AttachTeam(&team, 1); b.AttachTeam(&team, 2);
+        bool ok = team.MemberCount() == 2;
+        // A sees a hostile; B sees nothing but learns of it (trusted less) and counts it as a threat.
+        StratThreatEntity foe; foe.id = 7; foe.hostility = 3; foe.x = 10.0f; foe.z = 10.0f; foe.distance = 0.3f;
+        a.AssessThreats(&foe, 1, false);
+        const StratThreatReport rb = b.AssessThreats(nullptr, 0, false);
+        ok = ok && rb.hostileCount == 1 && rb.overallLevel >= 2;
+        // Duplicate prevention: one member per piece of work.
+        StratInstruction ins = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); ins.teamKey = 99; StratTaskSpec s = makeStep(1, 20);
+        const StratVerdict va = a.SubmitInstruction(ins, &s, 1);
+        ins.objectiveKind = 2;                                                                 // (a different objective kind: only the team key can make it a duplicate)
+        const StratVerdict vb = b.SubmitInstruction(ins, &s, 1);
+        ok = ok && va.ack != StratAck::Rejected && vb.ack == StratAck::Rejected && vb.reason == StratReject::Duplicate;
+        a.CancelInstruction(va.id);                                                            // the claim is released with the objective
+        ok = ok && b.SubmitInstruction(ins, &s, 1).ack != StratAck::Rejected;
+        // Navigation difficulty reported by A becomes B's route memory.
+        StratContext ca; ca.hasPosition = true; ca.x = 50.0f; ca.z = 60.0f;
+        StratInstruction nav = makeIns(StratPriority::Medium, 5, 0.5f, 0.3f); StratTaskSpec ns = makeStep(5, 20);
+        a.SubmitInstruction(nav, &ns, 1);
+        for (float t = 0; t < 1.0f; t += 0.1f) a.Update(ca, 0.1f);
+        a.ReportEvent(StratEventKind::Unreachable);
+        for (float t = 0; t < 1.5f; t += 0.1f) a.Update(ca, 0.1f);
+        for (float t = 0; t < 2.5f; t += 0.1f) b.Update(StratContext(), 0.1f);               // B reads the team's messages once a second
+        ok = ok && b.IsRouteBlocked(50.0f, 60.0f, 2.0f);
+        // Assignment: the closer member gets it; an overloaded one does not.
+        team.UpdateMember(1, 0.0f, 0.0f, 1.0f, 0.1f, 5.0f); team.UpdateMember(2, 100.0f, 0.0f, 1.0f, 0.1f, 5.0f);
+        TeamTask task; task.key = 500; task.objectiveKind = 3; task.taskKind = 3; task.priority = StratPriority::High; task.hasTarget = true; task.x = 5.0f; task.z = 0.0f;
+        ok = ok && team.Assign(task, 5.0f) == 1 && b.ApplyTeamAssignments() == 0 && a.ApplyTeamAssignments() == 1;
+        TeamTask second = task; second.key = 501;
+        team.UpdateMember(1, 0.0f, 0.0f, 1.0f, 1.0f, 5.0f);                                  // member 1 is now overloaded
+        ok = ok && team.Assign(second, 5.0f) == 2 && team.Assign(second, 5.0f) == 0;         // member 2 takes it; a duplicate assignment is refused
+        // Shared information fades with age.
+        TeamMessage note; note.kind = TeamMessageKind::Observation; note.source = 1; note.time = 0.0f; note.id = 42; note.confidence = 1.0f;
+        team.Share(note);
+        TeamMessage got[4];
+        ok = ok && team.KnownObservations(1.0f, 0.1f, got, 4) >= 1 && team.KnownObservations(100.0f, 0.1f, got, 4) == 0;
+        r.passed = ok; finish(r, a); ++done;
+    }
+    // 27. Space Explorer: work, exploring, jobs, repair and retreat are arbitrated; the focus scales the goal values the pilot's planner sees.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Space Explorer profile";
+        auto spaceRun = [](AISpaceBrain& b, const SpaceFacts& f, float seconds) { SpaceOrder o; for (float t = 0; t < seconds; t += 0.1f) o = b.Step(f, 0.1f); return o; };
+        bool ok = true;
+        { AISpaceBrain b; b.Strategy().SetLogging(false); b.Configure(0, 0, 0);
+          SpaceFacts f; f.wantsWork = true; f.canExplore = true; SpaceOrder o = spaceRun(b, f, 3.0f);
+          ok = ok && o.focus == SpaceFocus::SeekWork && o.workScale > 1.0f && o.exploreScale < 1.0f; }                                   // work first, exploring second
+        { AISpaceBrain b; b.Strategy().SetLogging(false); b.Configure(0, 0, 0);
+          SpaceFacts f; f.canExplore = true; SpaceOrder o = spaceRun(b, f, 3.0f); ok = ok && o.focus == SpaceFocus::Explore && o.exploreScale > 1.0f; }
+        { AISpaceBrain b; b.Strategy().SetLogging(log); b.Configure(0, 0, 0);
+          SpaceFacts f; f.hasJob = true; f.wantsWork = true; f.canExplore = true;
+          SpaceOrder o = spaceRun(b, f, 3.0f); ok = ok && o.focus == SpaceFocus::Job && o.jobScale > 1.0f && o.exploreScale < 0.5f;          // an accepted job outranks work seeking and exploring
+          f.jobWorkHere = true; o = spaceRun(b, f, 1.0f); ok = ok && o.decision.step == 1 && o.focus == SpaceFocus::Job;                       // its work is here: second task
+          f.hasJob = false; f.jobWorkHere = false; f.jobsCompleted = 1; f.wantsWork = false; f.canExplore = false;
+          o = spaceRun(b, f, 2.0f); ok = ok && b.Strategy().GetLearning()->Summary().completed >= 1 && o.focus == SpaceFocus::Free; }      // the job was finished and learned from
+        { AISpaceBrain b; b.Strategy().SetLogging(false); b.Configure(0, 0, 0);
+          SpaceFacts f; f.hasJob = true; f.haveHaven = true; f.hull01 = 0.30f; SpaceOrder o = spaceRun(b, f, 3.0f);
+          ok = ok && o.focus == SpaceFocus::Repair && o.havenScale > 1.0f; }                                                                  // badly damaged: a haven before the job
+        { AISpaceBrain b; b.Strategy().SetLogging(false); b.Configure(1, 0, 0);
+          StratThreatEntity foe[3]; for (int i = 0; i < 3; ++i) { foe[i].id = i; foe[i].hostility = 4; foe[i].engaged = true; foe[i].difficulty = 0.8f; foe[i].distance = 0.2f; }
+          SpaceFacts f; f.hostiles = foe; f.hostileCount = 3; f.hull01 = 0.20f; f.shield01 = 0.20f; f.haveHaven = true; f.holding = true;
+          SpaceOrder o = spaceRun(b, f, 3.0f); ok = ok && o.focus == SpaceFocus::Retreat && o.threatLevel >= 5; }
+        ok = ok && AISpaceBrain::PersonalityFor(1).caution > AISpaceBrain::PersonalityFor(2).caution + 0.3f;
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 28. Neon Arena: the objective class sets the focus, pressure and emergencies break away, bombs follow the crowd and have a cooldown, waves are learned.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Neon Arena profile";
+        auto arenaRun = [](AIArenaBrain& b, const ArenaFacts& f, float seconds, int* bombs = nullptr) { ArenaOrder o; for (float t = 0; t < seconds; t += 0.1f) { o = b.Step(f, 0.1f); if (bombs && o.bomb) ++*bombs; } return o; };
+        AIArenaBrain brain; brain.Strategy().SetLogging(log); brain.Configure(0);
+        ArenaFacts f; f.wave = 1; f.lives = 3; f.bombs = 3; f.objectiveClass = 0;
+        bool ok = arenaRun(brain, f, 2.0f).focus == ArenaFocus::Hunt;
+        f.objectiveClass = 1; ok = ok && arenaRun(brain, f, 2.0f).focus == ArenaFocus::Collect;
+        f.objectiveClass = 2; ok = ok && arenaRun(brain, f, 2.0f).focus == ArenaFocus::Survive;
+        f.crowd = 6; f.closestFoe = 2.5f; int bombs = 0;
+        ArenaOrder o = arenaRun(brain, f, 1.0f, &bombs);
+        ok = ok && o.focus == ArenaFocus::Evade && bombs == 1;                                   // pressure: break away, one bomb (then the cooldown holds)
+        f.crowd = 0; f.closestFoe = 999.0f;
+        ok = ok && arenaRun(brain, f, 3.0f).focus == ArenaFocus::Survive;
+        f.wave = 2; f.objectiveClass = 0;
+        ok = ok && arenaRun(brain, f, 2.0f).focus == ArenaFocus::Hunt && brain.Strategy().GetLearning()->Summary().completed >= 1;     // a new wave finished the last one
+        f.lives = 2;
+        arenaRun(brain, f, 1.5f); ok = ok && brain.Strategy().GetLearning()->Summary().failed >= 1;                                     // a lost life failed the running objective
+        StratThreatEntity foe[3]; for (int i = 0; i < 3; ++i) { foe[i].id = i; foe[i].hostility = 4; foe[i].engaged = true; foe[i].difficulty = 0.8f; foe[i].distance = 0.1f; }
+        f.hostiles = foe; f.hostileCount = 3; f.lives = 1; f.crowd = 5; f.closestFoe = 3.0f; bombs = 0;
+        o = arenaRun(brain, f, 2.0f, &bombs); ok = ok && o.focus == ArenaFocus::Evade && o.threatLevel >= 5 && bombs >= 1;             // an emergency
+        r.passed = ok; finish(r, brain.Strategy()); ++done;
+    }
+    // ---- Phase 7 scenarios: planning, behaviour trees, optimisation, observations, configuration, external instructions, stress ----
+    // 29. GOAP and HTN planning, alternative plans, and replanning of a running objective.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Planning (GOAP / HTN) and replanning";
+        const uint32_t F1 = StratFlag::GameBase << 0, F2 = StratFlag::GameBase << 1, F3 = StratFlag::GameBase << 2, F4 = StratFlag::GameBase << 3;   // key, door open, inside, looted
+        StratAction lib[5];
+        lib[0].id = 10; lib[0].taskKind = 1; lib[0].effectSet = F1; lib[0].cost = 1.0f;                                  // get the key
+        lib[1].id = 11; lib[1].taskKind = 2; lib[1].effectSet = F2; lib[1].cost = 3.0f;                                  // pick the lock
+        lib[2].id = 12; lib[2].taskKind = 3; lib[2].pre.set = F1; lib[2].effectSet = F2; lib[2].cost = 1.0f;             // use the key
+        lib[3].id = 13; lib[3].taskKind = 4; lib[3].pre.set = F2; lib[3].effectSet = F3; lib[3].cost = 1.0f;             // enter
+        lib[4].id = 14; lib[4].taskKind = 5; lib[4].pre.set = F3; lib[4].effectSet = F4; lib[4].cost = 1.0f;             // loot
+        AIStrategicPlanner planner; bool ok = planner.SetActions(lib, 5);
+        StratCondition goal; goal.set = F4;
+        StratPlan p = planner.PlanGoap(0, goal, 0, 6, 96);
+        ok = ok && p.found && p.count == 4 && p.actionId[0] == 10 && p.actionId[1] == 12 && p.actionId[2] == 13 && p.actionId[3] == 14;         // the cheapest way (key route, cost 4)
+        p = planner.PlanGoap(0, goal, 1u << 0, 6, 96);
+        ok = ok && p.found && p.count == 3 && p.actionId[0] == 11;                                                                                // key banned: the lock pick route
+        StratCondition impossible; impossible.set = StratFlag::GameBase << 9;
+        ok = ok && !planner.PlanGoap(0, impossible, 0, 6, 96).found;
+        p = planner.PlanGoap(0, goal, 0, 6, 3); ok = ok && !p.found && p.budgetHit;                                                              // a tiny node budget is respected
+        ok = ok && !planner.PlanGoap(0, goal, 0, 2, 96).found;                                                                                    // and so is the depth limit
+        StratMethod meth[3];
+        meth[0].compound = 1; meth[0].sub[0] = 10; meth[0].sub[1] = 12; meth[0].subCount = 2; meth[0].preference = 1.0f;                          // OpenDoor: key route ...
+        meth[1].compound = 1; meth[1].sub[0] = 11; meth[1].subCount = 1; meth[1].preference = 0.5f;                                               // ... or pick the lock
+        meth[2].compound = 2; meth[2].sub[0] = -1; meth[2].sub[1] = 13; meth[2].sub[2] = 14; meth[2].subCount = 3;                                // Rob: OpenDoor, enter, loot
+        ok = ok && planner.SetMethods(meth, 3);
+        p = planner.Decompose(2, 0, 0, 4); ok = ok && p.found && p.count == 4 && p.actionId[0] == 10;
+        p = planner.Decompose(2, 0, 1u << 0, 4); ok = ok && p.found && p.count == 3 && p.actionId[0] == 11;                                      // first method fails, the alternative is taken
+        ok = ok && !planner.Decompose(2, 0, 0, 1).found;
+        {   // a running objective replans after its task keeps failing
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(log); m.SetPlanner(&planner);
+            StratInstruction ins = makeIns(StratPriority::High, 1, 0.8f, 0.5f);
+            const StratVerdict v = m.SubmitGoal(ins, goal);
+            ok = ok && v.ack != StratAck::Rejected;
+            StratContext c; run(m, c, 1.0f);
+            StratTaskState st; StratEnd e; int step = 0; float pr = 0;
+            for (int attempt = 0; attempt < 4; ++attempt) { m.ReportTaskResult(v.id, false); run(m, c, 2.5f); }    // the retry limit is passed: the objective looks for another way
+            ok = ok && m.GetObjectiveInfo(v.id, st, e, step, pr) && st != StratTaskState::Failed && step == 0;
+            ok = ok && m.GetStats().replans == 1;
+            for (int k = 0; k < 3; ++k) { m.ReportTaskResult(v.id, true); run(m, c, 0.3f); }                       // the three tasks of the lock pick route
+            ok = ok && m.GetObjectiveInfo(v.id, st, e, step, pr) && st == StratTaskState::Completed;
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 30. Behaviour trees: node semantics and monitoring of the running objective.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Behaviour tree";
+        const uint32_t kBtOk = StratFlag::GameBase << 4;
+        auto leaf = [](void* user, int actionId, const StratContext&, const StratDecision&) -> StratBtStatus { ++*static_cast<int*>(user); return actionId == 1 ? StratBtStatus::Succeeded : StratBtStatus::Failure; };
+        // Selector( Sequence( Condition(kBtOk), Action 1 ), Action 2 ): with kBtOk set the sequence succeeds, without it the fallback action fails
+        StratBtNode cond; cond.type = StratBtType::Condition; cond.cond.set = kBtOk;
+        StratBtNode act1; act1.type = StratBtType::Action; act1.actionId = 1;
+        StratBtNode act2; act2.type = StratBtType::Action; act2.actionId = 2;
+        StratBehaviourTree t2;
+        StratBtNode r2; r2.type = StratBtType::Selector; r2.childCount = 2; r2.child[0] = 1; r2.child[1] = 4; t2.AddNode(r2);
+        StratBtNode s2; s2.type = StratBtType::Sequence; s2.childCount = 2; s2.child[0] = 2; s2.child[1] = 3; t2.AddNode(s2);
+        t2.AddNode(cond); t2.AddNode(act1); t2.AddNode(act2);
+        StratContext c; StratDecision d; int calls = 0;
+        c.flags = kBtOk;
+        bool ok = t2.Tick(c, d, leaf, &calls) == StratBtStatus::Succeeded && calls == 1;               // sequence ran: condition true, action 1 succeeded, fallback never ran
+        c.flags = 0; calls = 0;
+        ok = ok && t2.Tick(c, d, leaf, &calls) == StratBtStatus::Failure && calls == 1;              // condition false: the selector falls back to action 2, which fails
+        StratBehaviourTree inv; StratBtNode iv; iv.type = StratBtType::Inverter; iv.childCount = 1; iv.child[0] = 1; inv.AddNode(iv); inv.AddNode(cond);
+        ok = ok && inv.Tick(c, d, leaf, &calls) == StratBtStatus::Succeeded && StratBehaviourTree().Tick(c, d, leaf, &calls) == StratBtStatus::Succeeded;       // inverted failure; empty tree
+        {   // monitoring: while the condition holds nothing happens; when it fails the running objective goes through the normal recovery
+            StratBehaviourTree mon; StratBtNode mc; mc.type = StratBtType::Condition; mc.cond.set = kBtOk; mon.AddNode(mc);
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(log); m.SetBehaviourTree(&mon, leaf, &calls);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.7f, 0.4f); StratTaskSpec sa = makeStep(1, 60);
+            const uint32_t aId = m.SubmitInstruction(a, &sa, 1).id;
+            StratContext ok1; ok1.flags = kBtOk;
+            StratDecision dd = run(m, ok1, 2.0f);
+            ok = ok && dd.objectiveId == aId && dd.failure == StratFailure::None;
+            StratContext bad; bad.flags = 0;
+            bool saw = false; for (int i = 0; i < 20; ++i) { dd = m.Update(bad, 0.1f); if (dd.failure == StratFailure::RepeatedAction) saw = true; }
+            ok = ok && saw;
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 31. Optimisation: level of detail, shared evaluation budget, adaptive worker, memory accounting, debug report.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Optimisation (LOD, budget, worker)";
+        bool ok = true;
+        auto evaluations = [&](StratLod lod) {
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false); m.SetLod(lod);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sa = makeStep(1, 20); m.SubmitInstruction(a, &sa, 1);
+            StratContext c; for (int i = 0; i < 200; ++i) m.Update(c, 0.05f);
+            return m.GetStats().evaluations;
+        };
+        const uint32_t fullEvals = evaluations(StratLod::Full), dormantEvals = evaluations(StratLod::Dormant);
+        ok = ok && dormantEvals * 3 < fullEvals && StratLodForDistance(10.0f) == StratLod::Full && StratLodForDistance(1000.0f) == StratLod::Dormant;
+        {   // a budget with nothing left defers scheduled evaluations but never an event
+            StratEvalBudget b; AIStrategyManager m(StratGame::Generic); m.SetLogging(false); m.SetBudget(&b);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sa = makeStep(1, 20); m.SubmitInstruction(a, &sa, 1);
+            StratContext c; b.BeginFrame(0.0f); m.Update(c, 0.1f);                                   // the first evaluation is an event
+            const uint32_t first = m.GetStats().evaluations;
+            for (int i = 0; i < 30; ++i) { b.BeginFrame(0.0f); m.Update(c, 0.1f); }
+            ok = ok && first == 1 && m.GetStats().evaluations == 1 && m.GetStats().deferred > 0;
+            c.flags = StratFlag::InPursuit; b.BeginFrame(0.0f); m.Update(c, 0.1f);                   // an event evaluates in spite of the empty budget
+            ok = ok && m.GetStats().evaluations == 2;
+        }
+        {   StratEvalBudget b; b.BeginFrame(20.0f); ok = ok && b.TryAcquire(10.0f, false) && !b.TryAcquire(10.0f, false) && b.TryAcquire(10.0f, true) && b.Denied() == 1; }
+        {   // the worker: inline (deterministic) and threaded with coalescing
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+            StratInstruction a = makeIns(StratPriority::Medium, 1, 0.5f, 0.3f); StratTaskSpec sa = makeStep(1, 20); m.SubmitInstruction(a, &sa, 1);
+            AIStrategyWorker inlineWorker(true); inlineWorker.Submit(&m, StratContext(), 0.1f);
+            ok = ok && inlineWorker.Processed() == 1 && m.GetStats().evaluations >= 1;
+            AIStrategyWorker worker; worker.Start();
+            for (int i = 0; i < 5; ++i) worker.Submit(&m, StratContext(), 0.05f);
+            worker.Flush();
+            ok = ok && worker.Processed() + worker.Coalesced() == 5 && worker.Dropped() == 0;
+            worker.Stop();
+            ok = ok && m.MemoryBytes() > 0 && m.DebugReport().find(L"[MasterAI][Debug]") != std::wstring::npos && m.DebugReport().find(L"Memory:") != std::wstring::npos;
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 32. Observations, target selection policies, configuration as JSON, and the external instruction validator.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Observations, policies, config, external validation";
+        bool ok = true;
+        {   AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+            StratObservation o; o.id = 5; o.cls = StratEntityClass::Neutral; o.x = 3.0f; o.z = 4.0f; o.confidence = 0.8f; o.visible = false; o.events = 4u;
+            m.Observe(o); m.Remember(StratMemoryKind::Sound, 1, 0, 0, 0, 0, 1.0f, 1.0f); m.Remember(StratMemoryKind::Hazard, 2, 9.0f, 0, 9.0f, 0, 1.0f, 1.0f);
+            StratMemoryEntry got[2];
+            ok = ok && m.RecallMemory(StratMemoryKind::Observation, got, 2) == 1 && !got[0].visible && got[0].events == 4u && got[0].classification == static_cast<uint8_t>(StratEntityClass::Neutral);
+            ok = ok && m.MemoryCount(StratMemoryKind::Sound) == 1 && m.MemoryCount(StratMemoryKind::Hazard) == 1; }
+        {   // target policies: the same two hostiles, a different choice
+            StratThreatEntity weak, strong, mission, adjacent;
+            weak.id = 1; weak.difficulty = 0.1f; weak.distance = 0.5f; strong.id = 2; strong.difficulty = 0.9f; strong.distance = 0.5f;
+            mission.id = 3; mission.difficulty = 0.1f; mission.distance = 0.5f; mission.missionImportance = 1.0f; adjacent.id = 4; adjacent.difficulty = 0.1f; adjacent.distance = 0.05f;
+            auto pick = [&](uint8_t policy, const StratThreatEntity* list, int n) { StratThreatConfig tc = StratThreatConfig(); tc.targetPolicy = policy; StratThreatAssessment ta; return ta.Assess(list, n, StratThreatAgent(), StratPersonality(), tc, 0.0f).targetId; };
+            const StratThreatEntity two[2] = { weak, strong };
+            ok = ok && pick(0, two, 2) == 2 && pick(1, two, 2) == 1 && pick(2, two, 2) == 2;                  // balanced: the more dangerous; weakest first; strongest first
+            const StratThreatEntity m2[2] = { strong, mission }; ok = ok && pick(4, m2, 2) == 3;               // mission first
+            const StratThreatEntity n2[2] = { strong, adjacent }; ok = ok && pick(3, n2, 2) == 4;                  // closest first
+        }
+        {   // configuration round trip (values are clamped on the way in)
+            AIStrategyManager a(StratGame::Generic), b(StratGame::Generic); a.SetLogging(false); b.SetLogging(false);
+            StratConfig c = a.GetConfig(); c.hysteresis = 0.123f; c.planDepth = 4; c.threat.switchMargin = 0.31f; c.threat.targetPolicy = 2; a.Configure(c);
+            const std::string text = a.ExportConfigJson();
+            ok = ok && b.ImportConfigJson(text) && std::fabs(b.GetConfig().hysteresis - 0.123f) < 0.001f && b.GetConfig().planDepth == 4 && std::fabs(b.GetConfig().threat.switchMargin - 0.31f) < 0.001f && b.GetConfig().threat.targetPolicy == 2;
+            ok = ok && !b.ImportConfigJson("{\"schema\":\"other\"}") && !b.ImportConfigJson("not json");
+            std::string wild = text; const size_t at = wild.find("\"hysteresis\": 0.123");
+            if (at != std::string::npos) { wild.replace(at, 19, "\"hysteresis\": 99.0"); ok = ok && b.ImportConfigJson(wild) && b.GetConfig().hysteresis <= 1.0f; } else ok = false;
+        }
+        {   // external instructions: strict schema, registry, priority cap, forced low-authority source
+            StratActionRegistry reg; reg.objectiveKinds = 1u << 3; reg.taskKinds = 1u << 2; reg.maxPriority = StratPriority::High; reg.maxSteps = 4;
+            StratInstruction out; StratTaskSpec steps[kStratMaxSteps]; int n = 0;
+            const std::string good = "{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"priority\":\"High\",\"importance\":0.8,\"steps\":[{\"kind\":2,\"estTime\":30}]}";
+            ok = ok && AIStrategyManager::ValidateExternalInstruction(good, reg, out, steps, kStratMaxSteps, n) == StratExtResult::Ok && n == 1 && out.source == StratSource::Dialogue && out.priority == StratPriority::High;
+            auto check = [&](const std::string& text, StratExtResult want) { int k = 0; return AIStrategyManager::ValidateExternalInstruction(text, reg, out, steps, kStratMaxSteps, k) == want; };
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"priority\":\"Critical\",\"steps\":[{\"kind\":2}]}", StratExtResult::NotPermitted);       // cannot claim top priority
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":4,\"steps\":[{\"kind\":2}]}", StratExtResult::NotPermitted);                                   // objective kind not in the registry
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"steps\":[{\"kind\":7}]}", StratExtResult::NotPermitted);                                   // task kind not in the registry
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"evil\":1,\"steps\":[{\"kind\":2}]}", StratExtResult::SchemaError);                        // unknown key
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"importance\":5,\"steps\":[{\"kind\":2}]}", StratExtResult::RangeError);                   // out of range
+            ok = ok && check("{\"schema\":\"cpge-sials-instruction/1\",\"kind\":3,\"steps\":[{\"kind\":2},{\"kind\":2},{\"kind\":2},{\"kind\":2},{\"kind\":2}]}", StratExtResult::RangeError);
+            ok = ok && check("{\"schema\":\"wrong\",\"kind\":3,\"steps\":[{\"kind\":2}]}", StratExtResult::SchemaError) && check("{ nope", StratExtResult::ParseError);
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+            StratVerdict v; const StratExtResult sr = m.SubmitExternalInstruction(good, reg, &v);
+#if defined(DEFINE_EXT_CMD_SEQUENCE)
+            StratAuditRecord audit[2];
+            ok = ok && sr == StratExtResult::Ok && v.ack != StratAck::Rejected && m.GetAudit(audit, 2) == 1 && audit[0].objectiveId == v.id;       // dispatched, and audited first
+#else
+            ok = ok && sr == StratExtResult::Disabled && v.ack == StratAck::Rejected;                                                           // external commands are off unless Includes.h enables them
+#endif
+        }
+        r.passed = ok; AIStrategyManager m; finish(r, m); ++done;
+    }
+    // 33. Multithreaded stress: four threads hammer one manager, a team and a learning store at once. Pass = no crash, no deadlock, invariants hold.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Multithreaded stress";
+        AIStrategyManager m(StratGame::Generic); m.SetLogging(false);
+        AITeamCoordinator team; m.AttachTeam(&team, 1);
+        StratScope sc; sc.game = StratGame::Generic; StratLearningStore store(sc); m.AttachLearning(&store);
+        std::atomic<bool> stop(false); std::atomic<uint32_t> ops(0);
+        auto hammer = [&](uint32_t seed) {
+            uint32_t s = seed * 2654435761u + 1u;
+            while (!stop.load()) {
+                MyRandomizer::LcgStep(s);
+                switch ((s >> 16) % 7) {
+                case 0: { StratInstruction i; i.objectiveKind = static_cast<int>((s >> 8) % 12); i.priority = static_cast<StratPriority>((s >> 4) % 5); StratTaskSpec t; t.kind = 1; m.SubmitInstruction(i, &t, 1); break; }
+                case 1: m.CancelInstruction((s >> 8) % 40); break;
+                case 2: m.ReportEvent(StratEventKind::Collision); break;
+                case 3: { StratThreatEntity e; e.id = static_cast<int>((s >> 8) % 8); e.hostility = 3; m.AssessThreats(&e, 1, false); break; }
+                case 4: { StratPrediction p[8]; m.PredictAll(p, 8); break; }
+                case 5: m.GetDecision(); m.Explain(); break;
+                default: m.ReportTaskResult((s >> 8) % 40, (s & 1u) != 0u); break;
+                }
+                ops.fetch_add(1);
+            }
+        };
+        std::thread a(hammer, 1u), b(hammer, 2u), c(hammer, 3u);
+        std::thread updater([&]() { uint32_t k = 0; while (!stop.load()) { StratContext ctx; ctx.flags = (k++ % 30 < 5) ? StratFlag::InPursuit : 0u; ctx.threat = static_cast<float>(k % 7) * 0.1f; m.Update(ctx, 0.02f); ops.fetch_add(1); } });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        stop.store(true);
+        a.join(); b.join(); c.join(); updater.join();
+        r.passed = ops.load() > 100 && m.GetDecision().liveObjectives <= kStratMaxObjectives;
+        finish(r, m); ++done;
+    }
+    // 34. High population and learning effectiveness: a crowd at full detail against the same crowd with level of detail, and learning on against off.
+    if (done < capacity) {
+        AIStrategyScenarioResult& r = results[done]; r = AIStrategyScenarioResult(); r.name = L"Population performance and learning benchmark";
+        AIStrategyBenchmarkResult br;
+        r.passed = GamingAI::RunStrategyBenchmark(br, 64, 4.0f, log) && br.bytesPerAgent > 0;
+        r.avgEvalMicros = br.avgUpdateMicros; ++done;
+    }
+    return done;
+}
+
+//==============================================================================
+// SIALS Phase 2 - personality, threat assessment and failure analysis / recovery
+//==============================================================================
+namespace {
+    // The 13 traits as an array of pointers so Clamp / Varied stay one loop.
+    void StratTraits(StratPersonality& p, float* (&out)[13]) {
+        out[0] = &p.aggression; out[1] = &p.caution; out[2] = &p.confidence; out[3] = &p.patience; out[4] = &p.riskTolerance; out[5] = &p.loyalty; out[6] = &p.persistence;
+        out[7] = &p.curiosity; out[8] = &p.discipline; out[9] = &p.selfPreservation; out[10] = &p.resourceConservation; out[11] = &p.adaptability; out[12] = &p.cooperation;
+    }
+    inline int StratFailureIndex(StratFailure f) { return static_cast<int>(f) - 1; }      // 0..kStratFailureKinds-1 (None is never indexed)
+}
+
+void StratPersonality::Clamp() {
+    float* t[13]; StratTraits(*this, t);
+    for (float* v : t) { if (!std::isfinite(*v)) *v = 0.5f; *v = (std::min)((std::max)(*v, 0.05f), 0.95f); }
+}
+
+StratPersonality StratPersonality::Preset(StratArchetype a) {
+    StratPersonality p;
+    // Order: aggression, caution, confidence, patience, riskTolerance, loyalty, persistence, curiosity, discipline, selfPreservation, resourceConservation, adaptability, cooperation
+    auto set = [&p](float ag, float ca, float co, float pa, float ri, float lo, float pe, float cu, float di, float sp, float rc, float ad, float cp) {
+        p.aggression = ag; p.caution = ca; p.confidence = co; p.patience = pa; p.riskTolerance = ri; p.loyalty = lo; p.persistence = pe;
+        p.curiosity = cu; p.discipline = di; p.selfPreservation = sp; p.resourceConservation = rc; p.adaptability = ad; p.cooperation = cp;
+    };
+    switch (a) {
+    case StratArchetype::Reckless:       set(0.90f, 0.15f, 0.80f, 0.25f, 0.90f, 0.40f, 0.60f, 0.60f, 0.25f, 0.25f, 0.30f, 0.40f, 0.35f); break;
+    case StratArchetype::Cautious:       set(0.25f, 0.90f, 0.40f, 0.70f, 0.25f, 0.50f, 0.50f, 0.30f, 0.60f, 0.85f, 0.70f, 0.50f, 0.60f); break;
+    case StratArchetype::Opportunistic:  set(0.55f, 0.40f, 0.60f, 0.35f, 0.65f, 0.25f, 0.40f, 0.80f, 0.35f, 0.50f, 0.45f, 0.70f, 0.30f); break;
+    case StratArchetype::Disciplined:    set(0.50f, 0.60f, 0.65f, 0.75f, 0.40f, 0.85f, 0.80f, 0.30f, 0.90f, 0.55f, 0.70f, 0.50f, 0.80f); break;
+    case StratArchetype::Defensive:      set(0.30f, 0.75f, 0.50f, 0.70f, 0.30f, 0.70f, 0.65f, 0.30f, 0.70f, 0.70f, 0.65f, 0.50f, 0.70f); break;
+    case StratArchetype::Aggressive:     set(0.85f, 0.30f, 0.70f, 0.40f, 0.70f, 0.60f, 0.70f, 0.40f, 0.50f, 0.35f, 0.40f, 0.50f, 0.50f); break;
+    case StratArchetype::Inexperienced:  set(0.50f, 0.40f, 0.30f, 0.40f, 0.50f, 0.50f, 0.35f, 0.60f, 0.30f, 0.50f, 0.35f, 0.35f, 0.50f); break;
+    case StratArchetype::Adaptive:       set(0.50f, 0.50f, 0.60f, 0.60f, 0.50f, 0.50f, 0.50f, 0.70f, 0.60f, 0.50f, 0.50f, 0.90f, 0.60f); break;
+    default: break;                      // Balanced: every trait 0.5
+    }
+    p.Clamp();
+    return p;
+}
+
+StratPersonality StratPersonality::Varied(StratArchetype a, uint32_t seed, float amount) {
+    StratPersonality p = Preset(a);
+    amount = (std::min)((std::max)(std::isfinite(amount) ? amount : 0.0f, 0.0f), 0.2f);
+    float* t[13]; StratTraits(p, t);
+    uint32_t s = seed * 2654435761u + 12345u;                 // small LCG: deterministic, no <random> cost
+    for (float* v : t) {
+        MyRandomizer::LcgStep(s);
+        const float r = static_cast<float>((s >> 8) & 0xFFFFu) / 65535.0f * 2.0f - 1.0f;   // -1..1
+        *v += r * amount;
+    }
+    p.Clamp();
+    return p;
+}
+
+void AIStrategyManager::SetPersonality(const StratPersonality& in) {
+    StratPersonality p = in; p.Clamp();
+    StratMods m;
+    // Each modifier is bounded so personality shifts preferences without ever producing irrational scoring.
+    m.riskShift = (std::min)((std::max)((p.riskTolerance - 0.5f) * 0.5f + (p.aggression - 0.5f) * 0.2f - (p.caution - 0.5f) * 0.3f, -0.35f), 0.35f);
+    m.survivalMul = 0.7f + 0.6f * p.selfPreservation;
+    m.costMul = 0.7f + 0.6f * p.resourceConservation;
+    m.rewardMul = 0.7f + 0.6f * (0.5f * p.curiosity + 0.5f * (1.0f - p.loyalty));
+    m.commitMul = 0.7f + 0.3f * p.persistence + 0.2f * p.discipline + 0.1f * p.patience;
+    m.retryBonus = static_cast<int>(std::lround((p.persistence - 0.5f) * 2.0f));
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_personality = p; m_mod = m;
+    m_replan.store(true);
+}
+
+StratPersonality AIStrategyManager::GetPersonality() const { std::lock_guard<std::mutex> lock(m_mutex); return m_personality; }
+
+//------------------------------------------------------------------------------
+// Threat assessment
+//------------------------------------------------------------------------------
+void StratThreatAssessment::Reset() {
+    for (int i = 0; i < kStratMaxThreats; ++i) m_records[i] = StratThreatRecord();
+    m_count = 0; m_target = -1; m_lastLevel = 0; m_targetSince = -1000.0f; m_responseSince = -1000.0f; m_response = StratResponse::Monitor;
+}
+
+// Abstract 0..1 threat score from game-defined attributes, scaled by observation confidence. Friendly and neutral
+// entities are protected and always score 0. Distance is only a small factor: the nearest enemy is not automatically the target.
+float StratThreatAssessment::ScoreEntity(const StratThreatEntity& e, const StratThreatConfig& c) {
+    if (e.cls != StratEntityClass::Hostile) return 0.0f;
+    const float total = c.wHostility + c.wEngaged + c.wDifficulty + c.wDamage + c.wElite + c.wMission + c.wVulnerability + c.wProximity;
+    if (total <= 0.0001f) return 0.0f;
+    const float sum = c.wHostility * (static_cast<float>((std::min)(static_cast<int>(e.hostility), 4)) / 4.0f)
+        + c.wEngaged * (e.engaged ? 1.0f : 0.0f) + c.wDifficulty * StratClamp01(StratSane(e.difficulty, 0.3f)) + c.wDamage * StratClamp01(StratSane(e.recentDamage, 0.0f))
+        + c.wElite * (e.elite ? 1.0f : 0.0f) + c.wMission * StratClamp01(StratSane(e.missionImportance, 0.0f)) + c.wVulnerability * StratClamp01(StratSane(e.vulnerability, 0.5f))
+        + c.wProximity * (1.0f - StratClamp01(StratSane(e.distance, 0.5f)));
+    return StratClamp01(sum / total * StratClamp01(StratSane(e.confidence, 1.0f)));
+}
+
+StratThreatReport StratThreatAssessment::Assess(const StratThreatEntity* entities, int count, const StratThreatAgent& agent, const StratPersonality& p, const StratThreatConfig& cfg, float now) {
+    StratThreatReport r; r.valid = true;
+    const int n = (entities && count > 0) ? (std::min)(count, kStratMaxThreats) : 0;
+    m_count = n;
+    float survive = 1.0f; int maxLevel = 0, bestIdx = -1, curIdx = -1;
+    float bestScore = -1.0f; float sel[kStratMaxThreats] = {};                                // sel: the score used to CHOOSE a target (the configured policy), rec.score stays the threat
+    const float health = StratClamp01(StratSane(agent.health, 1.0f)), resources = StratClamp01(StratSane(agent.resources, 1.0f));
+
+    // ---- per entity: score, level, eligibility ----
+    for (int i = 0; i < n; ++i) {
+        const StratThreatEntity& e = entities[i];
+        StratThreatRecord& rec = m_records[i];
+        rec = StratThreatRecord(); rec.id = e.id;
+        rec.score = ScoreEntity(e, cfg);
+        const bool hostile = e.cls == StratEntityClass::Hostile;
+        const bool certain = StratSane(e.confidence, 1.0f) >= cfg.confidenceMin;
+        rec.eligible = hostile && e.eligible && certain && e.hostility >= 1;
+        int level = 0;
+        if (hostile) {
+            const int byHostility = (std::min)(static_cast<int>(e.hostility), 4);
+            const int byScore = rec.score >= cfg.levelCut[3] ? 4 : rec.score >= cfg.levelCut[2] ? 3 : rec.score >= cfg.levelCut[1] ? 2 : rec.score >= cfg.levelCut[0] ? 1 : 0;
+            level = (std::max)(byHostility, byScore);
+            if (e.elite && e.engaged) level = (std::max)(level, 4);          // an engaged boss / elite is always a critical combat threat
+            if (!certain) level = (std::min)(level, 2);                      // an uncertain sighting never raises more than suspicion
+        }
+        rec.level = level;
+        if (level > 0) {
+            ++r.hostileCount; survive *= 1.0f - 0.8f * rec.score; r.anyEngaged = r.anyEngaged || e.engaged;
+            maxLevel = (std::max)(maxLevel, level);
+        }
+        // Target selection policy (configurable): balanced = highest threat; the others add a bounded preference.
+        sel[i] = rec.score;
+        switch (cfg.targetPolicy) {
+        case 1: sel[i] += (1.0f - StratClamp01(StratSane(e.difficulty, 0.3f))) * 0.30f; break;              // weakest first
+        case 2: sel[i] += StratClamp01(StratSane(e.difficulty, 0.3f)) * 0.30f; break;                        // strongest first
+        case 3: sel[i] += (1.0f - StratClamp01(StratSane(e.distance, 0.5f))) * 0.30f; break;                 // closest first
+        case 4: sel[i] += StratClamp01(StratSane(e.missionImportance, 0.0f)) * 0.50f; break;                 // mission first
+        default: break;
+        }
+        if (rec.eligible) {
+            if (sel[i] > bestScore) { bestScore = sel[i]; bestIdx = i; }
+            if (e.id == m_target) curIdx = i;
+        }
+    }
+    r.overallThreat = StratClamp01(1.0f - survive);
+
+    // Level 5: low health with an active threat, or a crowd of critical threats against a weakened agent.
+    const bool emergency = (health < cfg.emergencyHealth && maxLevel >= 3) || (r.hostileCount >= 3 && maxLevel >= 4 && health < 0.5f);
+    r.overallLevel = emergency ? 5 : maxLevel;
+
+    // ---- committed target: keep it unless it became invalid, or a clearly better one has waited out the hold time ----
+    int target = -1;
+    if (curIdx >= 0) {
+        target = m_target;
+        if (bestIdx >= 0 && bestIdx != curIdx && now - m_targetSince >= cfg.targetMinHold && sel[bestIdx] - sel[curIdx] >= cfg.switchMargin)
+            target = entities[bestIdx].id;
+    } else if (bestIdx >= 0) {
+        target = entities[bestIdx].id;                     // no valid current target: take the best one immediately
+    }
+    const bool hadPrevious = m_target != -1;
+    const bool changed = target != m_target;
+    if (changed) m_targetSince = now;
+    m_target = target;
+    r.targetId = target; r.targetChanged = changed && target != -1;
+    int tIdx = -1;
+    for (int i = 0; i < n; ++i) { m_records[i].isTarget = (m_records[i].id == target && target != -1 && m_records[i].eligible); if (m_records[i].isTarget) tIdx = i; }
+    if (tIdx >= 0) { r.targetScore = m_records[tIdx].score; r.targetLevel = m_records[tIdx].level; }
+
+    // ---- response: combat is judged against health, resources, personality and the objective, never just "an enemy exists" ----
+    const float power = 0.5f * health + 0.3f * resources + 0.2f;
+    const float willing = StratClamp01(0.30f * p.aggression + 0.25f * p.confidence + 0.20f * p.riskTolerance + 0.25f * (1.0f - p.caution));
+    const bool tEngaged = tIdx >= 0 && entities[tIdx].engaged;
+    const float danger = 0.5f * r.targetScore + 0.5f * r.overallThreat;
+    const float advantage = power * (0.6f + 0.8f * willing) - danger;
+    const bool justified = advantage >= cfg.engageThreshold && resources >= 0.1f;
+    // Finishing a mission objective matters more than starting a fight nobody forced: do not engage a calm target below critical level.
+    const bool unnecessary = tIdx >= 0 && !tEngaged && agent.objectiveImportance > 0.6f && r.overallLevel < 4;
+    const int level = r.overallLevel;
+    StratResponse resp = StratResponse::Monitor;
+    if (level <= 1) resp = StratResponse::Monitor;
+    else if (level == 2) resp = r.anyEngaged ? StratResponse::Defend : StratResponse::Monitor;
+    else if (level == 5) { resp = StratResponse::Retreat; r.suspendObjective = true; }
+    else if (target != -1 && justified && !unnecessary) resp = StratResponse::Engage;
+    else if (level == 4) {
+        if (agent.alliesNearby && p.cooperation >= 0.4f) resp = StratResponse::RequestAssistance;
+        else if (m_response == StratResponse::Engage && p.caution < 0.5f) resp = StratResponse::Disengage;
+        else if (p.caution >= 0.5f) { resp = StratResponse::Retreat; r.suspendObjective = true; }
+        else resp = StratResponse::Relocate;
+    } else {
+        if (agent.objectiveInterruptible && agent.objectiveImportance < 0.4f && !justified) { resp = StratResponse::SuspendObjective; r.suspendObjective = true; }
+        else resp = StratResponse::Defend;
+    }
+    // Response commitment: do not flip every frame unless the situation escalates.
+    const bool escalating = level > m_lastLevel || level == 5;
+    if (resp != m_response && now - m_responseSince < cfg.responseHold && !escalating) resp = m_response;
+    else if (resp != m_response) { m_response = resp; m_responseSince = now; }
+    m_lastLevel = level;
+    r.suspendObjective = r.suspendObjective && (resp == StratResponse::Retreat || resp == StratResponse::SuspendObjective);
+    r.response = (resp == StratResponse::Engage && r.targetChanged && hadPrevious) ? StratResponse::ChangeTarget : resp;   // presentation only
+    return r;
+}
+
+int StratThreatAssessment::GetRecords(StratThreatRecord* out, int capacity) const {
+    if (!out || capacity <= 0) return 0;
+    const int n = (std::min)(m_count, capacity);
+    for (int i = 0; i < n; ++i) out[i] = m_records[i];
+    return n;
+}
+
+// Assess the entities the agent currently knows about. Health / resources / objective facts come from the manager's
+// own state, so the game only supplies what it perceives. A rising threat level is an event: the strategy is re-evaluated at once.
+StratThreatReport AIStrategyManager::AssessThreats(const StratThreatEntity* entities, int count, bool alliesNearby) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    // Level of detail: a distant agent reuses its last assessment for a while (a stale report simply stops feeding the strategy, as before).
+    if (static_cast<int>(m_lod) >= static_cast<int>(StratLod::Minimal) && m_threatReport.valid && (m_time - m_threatTime) < 0.5f * StratLodGate::Scale(m_lod)) return m_threatReport;
+    StratThreatAgent agent;
+    agent.health = m_ctx.health; agent.resources = m_ctx.resources; agent.alliesNearby = alliesNearby;
+    if (m_active >= 0 && !IsTerminal(m_obj[m_active].state)) { agent.objectiveImportance = m_obj[m_active].ins.importance; agent.objectiveInterruptible = m_obj[m_active].ins.interruptible; }
+    // With a team, what this agent sees is shared, and what the others have seen (not already in the list) joins the assessment
+    // as a suspicious, less trusted sighting. Everything else works on the merged list exactly as before.
+    StratThreatEntity merged[kStratMaxThreats]; const StratThreatEntity* list = entities; int listN = (entities && count > 0) ? (std::min)(count, kStratMaxThreats) : 0;
+    if (m_team) {
+        int mergedN = 0;
+        for (int i = 0; i < listN; ++i) {
+            merged[mergedN++] = entities[i];
+            if (entities[i].cls == StratEntityClass::Hostile && entities[i].hostility > 0)
+                ShareToTeam(TeamMessageKind::Observation, entities[i].id, entities[i].x, entities[i].y, entities[i].z, StratThreatAssessment::ScoreEntity(entities[i], m_cfg.threat), entities[i].confidence);
+        }
+        TeamMessage obs[kTeamMaxObservations];
+        const int on = m_team->KnownObservations(m_time, 0.15f, obs, kTeamMaxObservations);
+        for (int i = 0; i < on && mergedN < kStratMaxThreats; ++i) {
+            if (obs[i].source == m_memberId) continue;
+            bool known = false; for (int k = 0; k < mergedN; ++k) if (merged[k].id == obs[i].id) { known = true; break; }
+            if (known) continue;
+            StratThreatEntity& e = merged[mergedN++]; e = StratThreatEntity();
+            e.id = obs[i].id; e.cls = StratEntityClass::Hostile; e.hostility = 2; e.x = obs[i].x; e.y = obs[i].y; e.z = obs[i].z;
+            e.confidence = StratClamp01(obs[i].confidence * m_cfg.teamTrust); e.distance = 0.5f; e.difficulty = StratClamp01(obs[i].value);
+        }
+        list = merged; listN = mergedN;
+    }
+    const StratThreatReport rep = m_threat.Assess(list, listN, agent, m_personality, m_cfg.threat, m_time);
+    const bool wasValid = m_threatReport.valid && (m_time - m_threatTime) <= m_cfg.threat.staleTime;
+    const int before = wasValid ? m_threatReport.overallLevel : 0;
+    if (rep.overallLevel > before) { Log(L"Threat", L"Threat level increased to " + std::to_wstring(rep.overallLevel)); m_replan.store(true); }
+    else if (rep.overallLevel < before) Log(L"Threat", L"Threat level decreased to " + std::to_wstring(rep.overallLevel));
+    if (m_team && rep.response == StratResponse::RequestAssistance && m_threatReport.response != StratResponse::RequestAssistance)
+        ShareToTeam(TeamMessageKind::Assistance, 0, m_ctx.x, 0, m_ctx.z, rep.overallThreat, 1.0f);                                // the team is asked for help once per request
+    if (rep.response != m_threatReport.response || rep.targetId != m_threatReport.targetId) m_replan.store(true);
+    m_threatReport = rep; m_threatTime = m_time;
+    // Perceived hostiles, damage and target changes become short-term memories.
+    const int seen = (entities && count > 0) ? (std::min)(count, kStratMaxThreats) : 0;
+    for (int i = 0; i < seen; ++i) {
+        const StratThreatEntity& e = entities[i];
+        if (e.cls != StratEntityClass::Hostile || e.hostility == 0) continue;
+        m_mem.Remember(StratMemoryKind::Encounter, e.id, e.x, e.y, e.z, StratThreatAssessment::ScoreEntity(e, m_cfg.threat), e.confidence, 1.0f, m_time);
+        if (e.recentDamage > 0.3f) m_mem.Remember(StratMemoryKind::Damage, e.id, e.x, e.y, e.z, e.recentDamage, 1.0f, 1.0f, m_time);
+    }
+    if (rep.targetChanged) m_mem.Remember(StratMemoryKind::Target, rep.targetId, 0, 0, 0, rep.targetScore, 1.0f, 1.0f, m_time);
+    return rep;
+}
+
+StratThreatReport AIStrategyManager::GetThreatReport() const { std::lock_guard<std::mutex> lock(m_mutex); return m_threatReport; }
+int AIStrategyManager::GetThreatRecords(StratThreatRecord* out, int capacity) const { std::lock_guard<std::mutex> lock(m_mutex); return m_threat.GetRecords(out, capacity); }
+
+//------------------------------------------------------------------------------
+// Failure analysis and recovery
+//------------------------------------------------------------------------------
+const wchar_t* AIStrategyManager::FailureName(StratFailure f) {
+    static const wchar_t* n[] = { L"none", L"no movement", L"repeated navigation", L"repeated collision", L"repeated action", L"objective timeout", L"invalid target", L"unavailable resources", L"conflicting instructions", L"unreachable", L"excessive interruption", L"state loop" };
+    const int i = static_cast<int>(f); return (i >= 0 && i < 12) ? n[i] : L"?";
+}
+const wchar_t* AIStrategyManager::RecoveryName(StratRecovery r) {
+    static const wchar_t* n[] = { L"none", L"repath", L"unstick", L"back off", L"alternative action", L"replan", L"choose new target", L"replenish", L"hold commitment", L"break loop" };
+    const int i = static_cast<int>(r); return (i >= 0 && i < 10) ? n[i] : L"?";
+}
+const wchar_t* AIStrategyManager::ResponseName(StratResponse r) {
+    static const wchar_t* n[] = { L"monitor", L"defend", L"engage", L"request assistance", L"change target", L"disengage", L"relocate", L"retreat", L"suspend objective" };
+    const int i = static_cast<int>(r); return (i >= 0 && i < 9) ? n[i] : L"?";
+}
+
+// Make the failure monitor describe the active objective's current step; counters of another step / objective are dropped.
+void AIStrategyManager::SyncMonitor() {
+    if (m_active < 0) { if (m_fm.objectiveId != 0) m_fm = FailMon(); return; }
+    const StratObjective& o = m_obj[m_active];
+    if (m_fm.objectiveId != o.ins.id || m_fm.step != o.current) { m_fm = FailMon(); m_fm.objectiveId = o.ins.id; m_fm.step = o.current; }
+}
+
+// Game telemetry: navigation requests, collisions, action results, invalid targets and state changes of the active task.
+void AIStrategyManager::ReportEvent(StratEventKind kind, int param) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    SyncMonitor();
+    if (m_active < 0) return;                                 // nothing is executing, nothing to blame
+    switch (kind) {
+    case StratEventKind::NavigationRequest: m_fm.nav += 1.0f; break;
+    case StratEventKind::Collision: m_fm.collide += 1.0f; break;
+    case StratEventKind::ActionFailed: {
+        int slot = -1;
+        for (int i = 0; i < 3; ++i) if (m_fm.actCount[i] > 0.01f && m_fm.actKind[i] == param) { slot = i; break; }
+        if (slot < 0) { slot = 0; for (int i = 0; i < 3; ++i) if (m_fm.actCount[i] < m_fm.actCount[slot]) slot = i; m_fm.actKind[slot] = param; m_fm.actCount[slot] = 0; }
+        m_fm.actCount[slot] += 1.0f;
+        break; }
+    case StratEventKind::ActionSucceeded:
+        for (int i = 0; i < 3; ++i) if (m_fm.actKind[i] == param) m_fm.actCount[i] = 0;
+        m_fm.nav *= 0.5f;
+        break;
+    case StratEventKind::InvalidTarget: m_fm.invalidTarget = true; break;
+    case StratEventKind::ResourceUnavailable: m_fm.noResource = true; break;
+    case StratEventKind::Unreachable: m_fm.unreachable = true; break;
+    case StratEventKind::StateTransition:
+        if (m_fm.stateCount == 0 || m_fm.stateRing[m_fm.stateCount - 1] != param) {
+            if (m_fm.stateCount < 6) m_fm.stateRing[m_fm.stateCount++] = param;
+            else { for (int i = 1; i < 6; ++i) m_fm.stateRing[i - 1] = m_fm.stateRing[i]; m_fm.stateRing[5] = param; }
+        }
+        break;
+    }
+    m_replan.store(true);                                     // evidence arrived: check it on the next Update()
+}
+
+float AIStrategyManager::PenaltyFor(int objectiveKind, int taskKind) const {
+    for (int i = 0; i < kStratPenalties; ++i) if (m_pen[i].value > 0.0f && m_pen[i].objectiveKind == objectiveKind && m_pen[i].taskKind == taskKind) return m_pen[i].value;
+    return 0.0f;
+}
+float AIStrategyManager::GetStrategyPenalty(int objectiveKind, int taskKind) const { std::lock_guard<std::mutex> lock(m_mutex); return PenaltyFor(objectiveKind, taskKind); }
+
+// Temporarily lower the preference for a strategy that just failed; it decays back so the AI may try it again later.
+void AIStrategyManager::AddPenalty(int objectiveKind, int taskKind) {
+    int slot = -1, weakest = 0;
+    for (int i = 0; i < kStratPenalties; ++i) {
+        if (m_pen[i].value > 0.0f && m_pen[i].objectiveKind == objectiveKind && m_pen[i].taskKind == taskKind) { slot = i; break; }
+        if (m_pen[i].value < m_pen[weakest].value) weakest = i;
+    }
+    if (slot < 0) { slot = weakest; m_pen[slot].objectiveKind = objectiveKind; m_pen[slot].taskKind = taskKind; m_pen[slot].value = 0; }
+    m_pen[slot].value = (std::min)(0.6f, m_pen[slot].value + m_cfg.penaltyAmount);
+}
+
+int AIStrategyManager::GetFailureHistory(StratFailureRecord* out, int capacity) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    const int n = (std::min)(m_failCount, capacity);
+    for (int i = 0; i < n; ++i) out[i] = m_failHist[(m_failHead - 1 - i + kStratFailureHistory * 2) % kStratFailureHistory];   // newest first
+    return n;
+}
+
+// Look for a failing strategy on the ACTIVE objective. Hard failures retry (with a penalty and a cooldown during which an
+// alternative runs) until escalation; soft failures only produce a recovery hint. Runs at the start of every evaluation.
+void AIStrategyManager::DetectFailures(const StratContext& ctx) {
+    (void)ctx;
+    SyncMonitor();
+    if (m_active < 0) return;
+    const StratObjective& o = m_obj[m_active];
+    if (o.state != StratTaskState::Executing || !o.stepStarted) return;
+    const StratTaskSpec& s = o.steps[o.current];
+    StratFailure f = StratFailure::None;
+    bool actionFailed = false;                                // the same action kind failed too often in the window
+    for (int i = 0; i < 3; ++i) if (m_fm.actCount[i] >= static_cast<float>(m_cfg.actionFailLimit)) actionFailed = true;
+    bool loop = false;
+    if (m_fm.stateCount >= 6 && m_fm.stateRing[0] != m_fm.stateRing[1]) {              // A,B,A,B,A,B: three full cycles
+        loop = true;
+        for (int i = 2; i < 6; ++i) if (m_fm.stateRing[i] != m_fm.stateRing[i - 2]) loop = false;
+    }
+    if (m_fm.invalidTarget) f = StratFailure::InvalidTarget;
+    else if (m_fm.unreachable) f = StratFailure::Unreachable;
+    else if (m_fm.noResource) f = StratFailure::UnavailableResources;
+    else if (m_fm.collide >= static_cast<float>(m_cfg.collisionLimit)) f = StratFailure::RepeatedCollision;
+    else if (actionFailed) f = StratFailure::RepeatedAction;
+    else if (m_fm.nav >= static_cast<float>(m_cfg.navRequestLimit)) f = StratFailure::RepeatedNavigation;
+    else if (m_fm.still >= m_cfg.noMoveTime) f = StratFailure::NoMovement;
+    else if (loop) f = StratFailure::StateLoop;
+    else if (s.estTime > 0.0f && o.stepExecuted > (std::max)(s.estTime * m_cfg.timeoutFactor, 10.0f) && o.progress < 0.95f) f = StratFailure::ObjectiveTimeout;
+    else if (o.interruptLeaky >= static_cast<float>(m_cfg.interruptLimit)) f = StratFailure::ExcessiveInterruption;
+    else if (m_conflict >= static_cast<float>(m_cfg.conflictLimit)) f = StratFailure::ConflictingInstructions;
+    if (f == StratFailure::None) return;
+    if (m_time < m_catCooldown[StratFailureIndex(f)]) return;      // this category was just handled
+    HandleFailure(m_active, f);
+}
+
+// The nine step recovery of the directive: classify, record the context, penalise the failed strategy, let the scoring pick an
+// alternative, retry or escalate, and publish a recovery hint the adapter can execute with its existing stall solvers.
+void AIStrategyManager::HandleFailure(int index, StratFailure f) {
+    StratObjective& o = m_obj[index];
+    const int fi = StratFailureIndex(f);
+    if (o.failureCount[fi] < 250) ++o.failureCount[fi];
+    StratRecovery rec = StratRecovery::Replan;
+    bool soft = false, hard = false;
+    switch (f) {
+    case StratFailure::NoMovement: rec = StratRecovery::Unstick; break;
+    case StratFailure::RepeatedNavigation: rec = StratRecovery::Repath; break;
+    case StratFailure::RepeatedCollision: rec = StratRecovery::BackOff; break;
+    case StratFailure::RepeatedAction: rec = StratRecovery::AlternativeAction; break;
+    case StratFailure::ObjectiveTimeout: rec = StratRecovery::Replan; break;
+    case StratFailure::InvalidTarget: rec = StratRecovery::ChooseNewTarget; hard = true; break;
+    case StratFailure::Unreachable: rec = StratRecovery::ChooseNewTarget; hard = true; break;
+    case StratFailure::UnavailableResources: rec = StratRecovery::Replenish; break;
+    case StratFailure::StateLoop: rec = StratRecovery::BreakLoop; break;
+    case StratFailure::ExcessiveInterruption: rec = StratRecovery::HoldCommitment; soft = true; break;
+    case StratFailure::ConflictingInstructions: rec = StratRecovery::Replan; soft = true; break;
+    default: break;
+    }
+    // A repeat of the same category on the same objective, or an unrecoverable one, escalates instead of retrying forever.
+    const bool escalate = !soft && (hard || o.failureCount[fi] >= m_cfg.escalationLimit);
+
+    StratFailureRecord& rc = m_failHist[m_failHead];
+    rc = StratFailureRecord();
+    rc.objectiveId = o.ins.id; rc.kind = f; rc.recovery = rec; rc.objectiveKind = o.ins.objectiveKind; rc.taskKind = o.steps[o.current].kind; rc.step = o.current;
+    rc.flags = m_ctx.flags; rc.threat = m_ctx.threat; rc.health = m_ctx.health; rc.time = m_time; rc.escalated = escalate;
+    m_failHead = (m_failHead + 1) % kStratFailureHistory; if (m_failCount < kStratFailureHistory) ++m_failCount;
+    m_lastFailure = f; m_lastRecovery = rec; m_lastFailObj = o.ins.id; m_lastEscalated = escalate; m_failureUntil = m_time + m_cfg.recoveryHold;
+    m_catCooldown[fi] = m_time + m_cfg.categoryCooldown;
+    Log(L"Recovery", std::wstring(L"Failure detected on objective ") + std::to_wstring(o.ins.id) + L": " + FailureName(f) + L" -> " + RecoveryName(rec) + (escalate ? L" (escalated)" : L""));
+    m_fm = FailMon();                                         // fresh evidence for the next attempt
+    // Remember what failed (and where a route proved blocked); the objective's end judges whether the recovery worked.
+    o.lastFailureKind = f; if (!soft) o.recoveryUsed = rec;
+    m_mem.Remember(StratMemoryKind::FailedAction, o.ins.objectiveKind * 1000 + o.steps[o.current].kind, 0, 0, 0, static_cast<float>(fi), 1.0f, 1.0f, m_time);
+    if (m_ctx.hasPosition && (f == StratFailure::Unreachable || f == StratFailure::RepeatedNavigation || f == StratFailure::NoMovement || f == StratFailure::RepeatedCollision)) {
+        m_mem.Remember(StratMemoryKind::BlockedRoute, static_cast<int>(o.ins.id * 16u) + fi, m_ctx.x, 0, m_ctx.z, static_cast<float>(fi), 0.9f, 1.0f, m_time);
+        ShareToTeam(TeamMessageKind::Navigation, static_cast<int>(o.ins.id & 63u), m_ctx.x, 0, m_ctx.z, static_cast<float>(fi), 0.9f);      // the team learns about the obstacle too
+    }
+
+    if (soft) {
+        if (f == StratFailure::ExcessiveInterruption) { o.interruptLeaky = 0; m_commitBoostUntil = m_time + 10.0f; }   // commit harder for a while
+        else m_conflict = 0;
+        return;
+    }
+    AddPenalty(o.ins.objectiveKind, o.steps[o.current].kind);
+    if (escalate) { if (!TryReplan(index)) EndObjective(index, StratTaskState::Failed, StratEnd::Unrecoverable); }       // a planned objective gets an alternative plan first
+    else TaskFailed(index);                                   // cooldown + replanning: scoring now prefers alternatives
+}
+
+//==============================================================================
+// SIALS Phase 3 - short-term memory, learning store, persistence and the manager's learning hooks
+//==============================================================================
+
+//------------------------------------------------------------------------------
+// Short-term memory
+//------------------------------------------------------------------------------
+void StratShortTermMemory::Clear() { for (int i = 0; i < kStratMemoryCapacity; ++i) m_e[i] = StratMemoryEntry(); m_size = 0; }
+
+// How long (seconds) each kind of memory stays relevant. Routes and instructions are worth keeping; raw sightings fade fast.
+float StratShortTermMemory::Lifetime(StratMemoryKind k) {
+    static const float t[static_cast<int>(StratMemoryKind::Count)] = { 8.0f, 60.0f, 12.0f, 45.0f, 90.0f, 15.0f, 30.0f, 120.0f, 40.0f, 5.0f, 60.0f };
+    const int i = static_cast<int>(k);
+    return (i >= 0 && i < static_cast<int>(StratMemoryKind::Count)) ? t[i] : 10.0f;
+}
+
+float StratShortTermMemory::Strength(const StratMemoryEntry& e, float now) {
+    const float age = (std::max)(0.0f, now - e.time);
+    return StratClamp01(e.confidence) * StratClamp01(e.relevance) * std::exp(-age / Lifetime(e.kind));
+}
+
+void StratShortTermMemory::Remember(StratMemoryKind kind, int id, float x, float y, float z, float value, float confidence, float relevance, float now) {
+    if (static_cast<int>(kind) >= static_cast<int>(StratMemoryKind::Count) || !std::isfinite(x + y + z + value + now)) return;
+    StratMemoryEntry e;
+    e.kind = kind; e.id = id; e.x = x; e.y = y; e.z = z; e.value = value;
+    e.confidence = StratClamp01(StratSane(confidence, 1.0f)); e.relevance = StratClamp01(StratSane(relevance, 1.0f)); e.time = now;
+    for (int i = 0; i < m_size; ++i) if (m_e[i].kind == kind && m_e[i].id == id) { m_e[i] = e; return; }      // same thing seen again: refresh it
+    if (m_size < kStratMemoryCapacity) { m_e[m_size++] = e; return; }
+    int weakest = 0; float weakestStrength = Strength(m_e[0], now);
+    for (int i = 1; i < m_size; ++i) { const float s = Strength(m_e[i], now); if (s < weakestStrength) { weakestStrength = s; weakest = i; } }
+    if (Strength(e, now) >= weakestStrength) m_e[weakest] = e;           // a full memory only forgets something weaker than the newcomer
+}
+
+void StratShortTermMemory::Update(float now) {
+    int keep = 0;
+    for (int i = 0; i < m_size; ++i) if (Strength(m_e[i], now) >= 0.05f) m_e[keep++] = m_e[i];
+    for (int i = keep; i < m_size; ++i) m_e[i] = StratMemoryEntry();
+    m_size = keep;
+}
+
+int StratShortTermMemory::Count(StratMemoryKind kind) const {
+    int n = 0; for (int i = 0; i < m_size; ++i) if (m_e[i].kind == kind) ++n;
+    return n;
+}
+
+int StratShortTermMemory::Recall(StratMemoryKind kind, float now, StratMemoryEntry* out, int capacity) const {
+    if (!out || capacity <= 0) return 0;
+    capacity = (std::min)(capacity, kStratMemoryCapacity);
+    int n = 0; float strengths[kStratMemoryCapacity];
+    for (int i = 0; i < m_size; ++i) {
+        if (m_e[i].kind != kind) continue;
+        const float s = Strength(m_e[i], now);
+        int p = n;                                           // insertion sort, strongest first
+        while (p > 0 && strengths[p - 1] < s) { if (p < capacity) { strengths[p] = strengths[p - 1]; out[p] = out[p - 1]; } --p; }
+        if (p < capacity) { strengths[p] = s; out[p] = m_e[i]; if (n < capacity) ++n; }
+    }
+    return n;
+}
+
+bool StratShortTermMemory::Find(StratMemoryKind kind, int id, StratMemoryEntry& out) const {
+    for (int i = 0; i < m_size; ++i) if (m_e[i].kind == kind && m_e[i].id == id) { out = m_e[i]; return true; }
+    return false;
+}
+
+bool StratShortTermMemory::IsBlocked(float x, float z, float radius, float now) const {
+    for (int i = 0; i < m_size; ++i) {
+        if (m_e[i].kind != StratMemoryKind::BlockedRoute || Strength(m_e[i], now) < 0.05f) continue;
+        const float dx = m_e[i].x - x, dz = m_e[i].z - z;
+        if (dx * dx + dz * dz <= radius * radius) return true;
+    }
+    return false;
+}
+
+bool StratShortTermMemory::WasVisited(float x, float z, float radius, float now) const {
+    for (int i = 0; i < m_size; ++i) {
+        if (m_e[i].kind != StratMemoryKind::Visited || Strength(m_e[i], now) < 0.05f) continue;
+        const float dx = m_e[i].x - x, dz = m_e[i].z - z;
+        if (dx * dx + dz * dz <= radius * radius) return true;
+    }
+    return false;
+}
+
+//------------------------------------------------------------------------------
+// Learning store: Q-learning, statistics, experience history
+//------------------------------------------------------------------------------
+void StratLearningStore::Data::Clear() {
+    for (int a = 0; a < kStratQActions; ++a) { kinds[a] = -1; actionVisits[a] = 0; stats[a] = StratActionStats(); }
+    for (int s = 0; s < kStratQStates; ++s) for (int a = 0; a < kStratQActions; ++a) { q[s][a] = 0.0f; visits[s][a] = 0; }
+    for (int i = 0; i < kStratRecoveryKinds; ++i) { recTries[i] = 0; recWins[i] = 0; }
+    for (int i = 0; i < kStratExperienceHistory; ++i) hist[i] = StratExperience();
+    histHead = 0; histCount = 0; updates = 0; completed = 0; failed = 0; cancelled = 0;
+}
+
+StratLearningStore::StratLearningStore(const StratScope& scope) : m_scope(scope), m_cfg(DefaultConfig(scope.game)) {}
+
+StratLearningStore::~StratLearningStore() { if (m_saver.joinable()) m_saver.join(); }       // never destroy a store under a running save
+
+// Per game reward emphasis. The learning rate and discount are shared; only what a game considers good or bad differs.
+StratLearningConfig StratLearningStore::DefaultConfig(StratGame game) {
+    StratLearningConfig c;
+    switch (game) {
+    case StratGame::StreetThug:  c.reward.survivalBonus = 0.20f; c.reward.incapacitated = -2.0f; c.reward.resourcePenalty = 0.10f; break;   // being busted / dropped is the worst outcome
+    case StratGame::SoldierOn:   c.reward.survivalBonus = 0.20f; c.reward.incapacitated = -2.0f; c.reward.resourcePenalty = 0.25f; c.reward.stepComplete = 0.20f; break;   // ammunition matters
+    default: break;
+    }
+    return c;
+}
+
+// Abstract state of a context: threat (4) x health (3) x resources (3) x combat / pursuit flags (4).
+int StratLearningStore::StateIndex(const StratContext& c) {
+    const int t = c.threat < 0.15f ? 0 : c.threat < 0.40f ? 1 : c.threat < 0.70f ? 2 : 3;
+    const int h = c.health < 0.34f ? 0 : c.health < 0.67f ? 1 : 2;
+    const int r = c.resources < 0.34f ? 0 : c.resources < 0.67f ? 1 : 2;
+    const int f = ((c.flags & StratFlag::InCombat) ? 1 : 0) | ((c.flags & StratFlag::InPursuit) ? 2 : 0);
+    return ((t * 3 + h) * 3 + r) * 4 + f;
+}
+
+const wchar_t* StratLearningStore::LoadResultName(StratLoadResult r) {
+    static const wchar_t* n[] = { L"ok", L"file missing", L"parse error", L"bad magic", L"version mismatch", L"scope mismatch", L"checksum mismatch", L"invalid data" };
+    const int i = static_cast<int>(r); return (i >= 0 && i < 8) ? n[i] : L"?";
+}
+
+void StratLearningStore::SetScope(const StratScope& scope) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_scope = scope; m_cfg = DefaultConfig(scope.game); m_d.Clear(); m_dirty.store(false);
+}
+StratScope StratLearningStore::GetScope() const { std::lock_guard<std::mutex> lock(m_mutex); return m_scope; }
+
+void StratLearningStore::Configure(const StratLearningConfig& in) {
+    StratLearningConfig c = in;
+    auto lim = [](float v, float lo, float hi, float fallback) { return std::isfinite(v) ? (std::min)((std::max)(v, lo), hi) : fallback; };
+    c.alpha = lim(c.alpha, 0.0f, 1.0f, 0.1f); c.gamma = lim(c.gamma, 0.0f, 0.99f, 0.9f); c.qLimit = lim(c.qLimit, 0.5f, 100.0f, 5.0f);
+    c.influence = lim(c.influence, 0.0f, 10.0f, 1.0f); c.maxInfluence = lim(c.maxInfluence, 0.0f, 0.24f, 0.15f);      // always below one priority band (0.25)
+    c.confidenceVisits = lim(c.confidenceVisits, 1.0f, 1000.0f, 5.0f); c.exploreBonus = lim(c.exploreBonus, 0.0f, 0.1f, 0.04f);
+    StratRewardConfig& r = c.reward;
+    r.objectiveComplete = lim(r.objectiveComplete, -5.0f, 5.0f, 1.0f); r.stepComplete = lim(r.stepComplete, -5.0f, 5.0f, 0.25f); r.stepFail = lim(r.stepFail, -5.0f, 5.0f, -0.4f);
+    r.timeBonus = lim(r.timeBonus, 0.0f, 5.0f, 0.3f); r.resourcePenalty = lim(r.resourcePenalty, 0.0f, 5.0f, 0.2f); r.survivalBonus = lim(r.survivalBonus, 0.0f, 5.0f, 0.1f);
+    r.failure = lim(r.failure, -5.0f, 5.0f, -0.8f); r.expired = lim(r.expired, -5.0f, 5.0f, -0.5f); r.retryLimit = lim(r.retryLimit, -5.0f, 5.0f, -1.0f);
+    r.unrecoverable = lim(r.unrecoverable, -5.0f, 5.0f, -1.0f); r.incapacitated = lim(r.incapacitated, -5.0f, 5.0f, -1.5f);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_cfg = c;
+}
+StratLearningConfig StratLearningStore::GetConfig() const { std::lock_guard<std::mutex> lock(m_mutex); return m_cfg; }
+void StratLearningStore::SetEnabled(bool enabled) { std::lock_guard<std::mutex> lock(m_mutex); m_cfg.enabled = enabled; }
+bool StratLearningStore::Enabled() const { std::lock_guard<std::mutex> lock(m_mutex); return m_cfg.enabled; }
+
+int StratLearningStore::FindSlot(int kind) const {
+    for (int i = 0; i < kStratQActions; ++i) if (m_d.kinds[i] == kind) return i;
+    return -1;
+}
+
+// Slot of an objective kind. A full table recycles the least used kind (its learned column and statistics are cleared).
+int StratLearningStore::ActionSlot(int kind, bool create) {
+    const int found = FindSlot(kind);
+    if (found >= 0 || !create) return found;
+    int slot = -1;
+    for (int i = 0; i < kStratQActions; ++i) if (m_d.kinds[i] < 0) { slot = i; break; }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < kStratQActions; ++i) if (m_d.actionVisits[i] < m_d.actionVisits[slot]) slot = i;
+        for (int s = 0; s < kStratQStates; ++s) { m_d.q[s][slot] = 0.0f; m_d.visits[s][slot] = 0; }
+        m_d.actionVisits[slot] = 0; m_d.stats[slot] = StratActionStats();
+    }
+    m_d.kinds[slot] = kind; m_d.stats[slot].kind = kind;
+    return slot;
+}
+
+// Q(s,a) += alpha * (R + gamma * max Q(s',a') - Q(s,a)); a terminal transition has no future term. Bounded and ignored while disabled.
+void StratLearningStore::Update(int state, int actionKind, float reward, int nextState, bool terminal) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_cfg.enabled || actionKind < 0 || state < 0 || state >= kStratQStates || nextState < 0 || nextState >= kStratQStates || !std::isfinite(reward)) return;
+    const int slot = ActionSlot(actionKind, true);
+    float best = 0.0f;
+    if (!terminal) {
+        bool any = false;
+        for (int i = 0; i < kStratQActions; ++i) {
+            if (m_d.kinds[i] < 0 || m_d.visits[nextState][i] == 0) continue;
+            if (!any || m_d.q[nextState][i] > best) { best = m_d.q[nextState][i]; any = true; }
+        }
+    }
+    float& q = m_d.q[state][slot];
+    q += m_cfg.alpha * (reward + m_cfg.gamma * best - q);
+    q = (std::min)((std::max)(q, -m_cfg.qLimit), m_cfg.qLimit);
+    if (m_d.visits[state][slot] < 65535) ++m_d.visits[state][slot];
+    ++m_d.actionVisits[slot]; ++m_d.updates;
+    m_dirty.store(true);
+}
+
+bool StratLearningStore::SnapshotRow(int state, StratQRow& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    out.valid = false;
+    if (!m_cfg.enabled || state < 0 || state >= kStratQStates) return false;
+    for (int i = 0; i < kStratQActions; ++i) { out.kinds[i] = m_d.kinds[i]; out.q[i] = m_d.q[state][i]; out.visits[i] = m_d.visits[state][i]; }
+    out.influence = m_cfg.influence; out.maxInfluence = m_cfg.maxInfluence; out.confidenceVisits = m_cfg.confidenceVisits; out.exploreBonus = m_cfg.exploreBonus;
+    for (int i = 0; i < kStratQActions; ++i) {                                   // the track record of each kind (for the prediction)
+        const StratActionStats& st = m_d.stats[i];
+        out.attempts[i] = st.attempts;
+        out.successRate[i] = st.attempts > 0 ? static_cast<float>(st.successes) / static_cast<float>(st.attempts) : 0.0f;
+        out.avgTime[i] = st.attempts > 0 ? st.totalTime / static_cast<float>(st.attempts) : 0.0f;
+        out.avgResource[i] = st.attempts > 0 ? st.totalResource / static_cast<float>(st.attempts) : 0.0f;
+    }
+    out.valid = true;
+    return true;
+}
+
+float StratLearningStore::GetQ(int state, int kind) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int slot = FindSlot(kind);
+    return (slot >= 0 && state >= 0 && state < kStratQStates) ? m_d.q[state][slot] : 0.0f;
+}
+int StratLearningStore::GetVisits(int state, int kind) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int slot = FindSlot(kind);
+    return (slot >= 0 && state >= 0 && state < kStratQStates) ? m_d.visits[state][slot] : 0;
+}
+
+// Statistics, recovery performance and the experience history. Cancelled objectives and objectives that never ran are not
+// the strategy's fault and do not count as attempts.
+void StratLearningStore::RecordOutcome(const StratExperience& e) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_cfg.enabled) return;
+    m_d.hist[m_d.histHead] = e; m_d.histHead = (m_d.histHead + 1) % kStratExperienceHistory;
+    if (m_d.histCount < kStratExperienceHistory) ++m_d.histCount;
+    if (e.end == StratEnd::Cancelled) ++m_d.cancelled;
+    else if (e.success) ++m_d.completed;
+    else ++m_d.failed;
+    if (e.action >= 0 && e.started && e.end != StratEnd::Cancelled) {
+        StratActionStats& st = m_d.stats[ActionSlot(e.action, true)];
+        ++st.attempts; if (e.success) ++st.successes; else ++st.failures;
+        st.totalTime += (std::max)(0.0f, e.actualTime); st.totalResource += (std::max)(0.0f, e.resourcesUsed);
+        if (!e.success && e.failure != StratFailure::None) { uint16_t& c = st.failureByCategory[StratFailureIndex(e.failure)]; if (c < 65535) ++c; }
+    }
+    const int r = static_cast<int>(e.recovery);
+    if (r > 0 && r < kStratRecoveryKinds && e.started && e.end != StratEnd::Cancelled) { ++m_d.recTries[r]; if (e.success) ++m_d.recWins[r]; }
+    m_dirty.store(true);
+}
+
+bool StratLearningStore::GetActionStats(int kind, StratActionStats& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int slot = FindSlot(kind);
+    if (slot < 0) return false;
+    out = m_d.stats[slot]; return true;
+}
+bool StratLearningStore::GetRecoveryStats(StratRecovery rec, uint32_t& tries, uint32_t& wins) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int r = static_cast<int>(rec);
+    if (r <= 0 || r >= kStratRecoveryKinds) return false;
+    tries = m_d.recTries[r]; wins = m_d.recWins[r]; return true;
+}
+int StratLearningStore::GetHistory(StratExperience* out, int capacity) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    const int n = (std::min)(m_d.histCount, capacity);
+    for (int i = 0; i < n; ++i) out[i] = m_d.hist[(m_d.histHead - 1 - i + kStratExperienceHistory * 2) % kStratExperienceHistory];
+    return n;
+}
+
+StratLearningSummary StratLearningStore::Summary() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    StratLearningSummary s;
+    s.enabled = m_cfg.enabled; s.dirty = m_dirty.load(); s.scope = m_scope;
+    s.updates = m_d.updates; s.completed = m_d.completed; s.failed = m_d.failed; s.cancelled = m_d.cancelled; s.experiences = m_d.histCount;
+    bool first = true;
+    for (int a = 0; a < kStratQActions; ++a) if (m_d.kinds[a] >= 0) ++s.actionsKnown;
+    for (int st = 0; st < kStratQStates; ++st) for (int a = 0; a < kStratQActions; ++a) {
+        if (m_d.visits[st][a] == 0) continue;
+        const float v = m_d.q[st][a];
+        if (first || v < s.qMin) s.qMin = v;
+        if (first || v > s.qMax) s.qMax = v;
+        first = false;
+    }
+    return s;
+}
+
+std::wstring StratLearningStore::Describe() const {
+    const StratLearningSummary s = Summary();
+    std::wstring t = std::wstring(L"[MasterAI][Learning] ") + (s.enabled ? L"enabled" : L"disabled") + L", game " + std::to_wstring(static_cast<int>(s.scope.game)) + L" profile " + std::to_wstring(s.scope.profile)
+        + L" map " + std::to_wstring(s.scope.map) + L" difficulty " + std::to_wstring(s.scope.difficulty) + L" model v" + std::to_wstring(s.scope.modelVersion)
+        + L": " + std::to_wstring(s.updates) + L" updates, " + std::to_wstring(s.actionsKnown) + L" objective kinds, " + std::to_wstring(s.completed) + L" completed / " + std::to_wstring(s.failed)
+        + L" failed / " + std::to_wstring(s.cancelled) + L" cancelled, Q " + std::to_wstring(s.qMin) + L" .. " + std::to_wstring(s.qMax) + (s.dirty ? L", unsaved changes" : L"");
+    return t;
+}
+
+void StratLearningStore::Reset() { std::lock_guard<std::mutex> lock(m_mutex); m_d.Clear(); m_dirty.store(true); }
+
+//------------------------------------------------------------------------------
+// Persistence: versioned, scoped, checksummed JSON. Every value is validated before anything is replaced.
+//------------------------------------------------------------------------------
+namespace {
+    constexpr const char* kStratMagic = "CPGE-SIALS";
+    uint32_t StratFnv(const std::string& s) { uint32_t h = 2166136261u; for (unsigned char c : s) { h ^= c; h *= 16777619u; } return h; }
+
+    // Atomic write: a crash or a full disk leaves the previous file intact.
+    bool StratWriteAtomic(const std::string& path, const std::string& text) {
+        std::error_code ec;
+        const std::filesystem::path p(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        const std::filesystem::path tmp = path + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return false;
+            f.write(text.data(), static_cast<std::streamsize>(text.size()));
+            f.flush();
+            if (!f) { f.close(); std::filesystem::remove(tmp, ec); return false; }
+        }
+        std::filesystem::rename(tmp, p, ec);
+        if (ec) { std::filesystem::remove(tmp, ec); return false; }
+        return true;
+    }
+}
+
+std::string StratLearningStore::DefaultFilename() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return "SIALS_g" + std::to_string(static_cast<int>(m_scope.game)) + "_p" + std::to_string(m_scope.profile) + "_m" + std::to_string(m_scope.map)
+        + "_d" + std::to_string(m_scope.difficulty) + "_v" + std::to_string(m_scope.modelVersion) + ".json";
+}
+
+std::string StratLearningStore::ExportJson() const {
+    nlohmann::json payload, scope;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        scope["game"] = static_cast<int>(m_scope.game); scope["profile"] = m_scope.profile; scope["map"] = m_scope.map; scope["difficulty"] = m_scope.difficulty; scope["model"] = m_scope.modelVersion;
+        nlohmann::json actions = nlohmann::json::array(), q = nlohmann::json::array(), recovery = nlohmann::json::array(), history = nlohmann::json::array();
+        for (int a = 0; a < kStratQActions; ++a) {
+            if (m_d.kinds[a] < 0) continue;
+            const StratActionStats& st = m_d.stats[a];
+            nlohmann::json fail = nlohmann::json::array();
+            for (int i = 0; i < kStratFailureKinds; ++i) fail.push_back(st.failureByCategory[i]);
+            nlohmann::json o;
+            o["slot"] = a; o["kind"] = m_d.kinds[a]; o["attempts"] = st.attempts; o["successes"] = st.successes; o["failures"] = st.failures;
+            o["time"] = st.totalTime; o["resource"] = st.totalResource; o["fail"] = fail; o["visits"] = m_d.actionVisits[a];
+            actions.push_back(o);
+        }
+        for (int s = 0; s < kStratQStates; ++s) for (int a = 0; a < kStratQActions; ++a)
+            if (m_d.visits[s][a] > 0) q.push_back(nlohmann::json::array({ s, a, m_d.q[s][a], m_d.visits[s][a] }));          // sparse: only visited cells
+        for (int i = 0; i < kStratRecoveryKinds; ++i) recovery.push_back(nlohmann::json::array({ m_d.recTries[i], m_d.recWins[i] }));
+        for (int i = 0; i < m_d.histCount; ++i) {                                                                            // oldest first, so a reload keeps the order
+            const StratExperience& e = m_d.hist[(m_d.histHead - m_d.histCount + i + kStratExperienceHistory * 2) % kStratExperienceHistory];
+            nlohmann::json h;
+            h["o"] = e.objectiveId; h["s"] = e.state; h["a"] = e.action; h["t"] = e.taskKind; h["es"] = e.expectedSuccess; h["et"] = e.expectedTime;
+            h["st"] = e.started; h["ok"] = e.success; h["end"] = static_cast<int>(e.end); h["f"] = static_cast<int>(e.failure); h["r"] = static_cast<int>(e.recovery);
+            h["at"] = e.actualTime; h["ru"] = e.resourcesUsed; h["rw"] = e.reward; h["tm"] = e.time; h["p"] = e.profile;
+            history.push_back(h);
+        }
+        payload["actions"] = actions; payload["q"] = q; payload["recovery"] = recovery; payload["history"] = history;
+        payload["totals"] = { { "updates", m_d.updates }, { "completed", m_d.completed }, { "failed", m_d.failed }, { "cancelled", m_d.cancelled } };
+    }
+    nlohmann::json root;
+    root["magic"] = kStratMagic; root["version"] = kStratLearningVersion; root["scope"] = scope;
+    root["checksum"] = StratFnv(payload.dump()); root["payload"] = payload;
+    return root.dump();
+}
+
+StratLoadResult StratLearningStore::ImportJson(const std::string& text) {
+    nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return StratLoadResult::ParseError;
+    auto nonNeg = [](const nlohmann::json& v, double hi) { const double d = v.get<double>(); if (!std::isfinite(d) || d < 0.0 || d > hi) throw std::runtime_error("range"); return d; };
+    auto real = [](const nlohmann::json& v, double lim) { const double d = v.get<double>(); if (!std::isfinite(d) || std::fabs(d) > lim) throw std::runtime_error("range"); return d; };
+    auto dst = std::make_unique<Data>();
+    StratScope want;                                         // the scope the file must match (read under the lock; also re-checked before the swap)
+    Data& nd = *dst;
+    try {
+        if (!j.contains("magic") || !j["magic"].is_string() || j["magic"].get<std::string>() != kStratMagic) return StratLoadResult::BadMagic;
+        if (!j.contains("version") || !j["version"].is_number_integer() || j["version"].get<uint32_t>() != kStratLearningVersion) return StratLoadResult::VersionMismatch;
+        const nlohmann::json& sc = j.at("scope");
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            want = m_scope;
+        }
+        if (sc.at("game").get<int>() != static_cast<int>(want.game) || sc.at("profile").get<uint32_t>() != want.profile || sc.at("map").get<uint32_t>() != want.map
+            || sc.at("difficulty").get<int>() != want.difficulty || sc.at("model").get<uint32_t>() != want.modelVersion)
+            return StratLoadResult::ScopeMismatch;                      // learned behaviour is never transferred between scopes
+        const nlohmann::json& payload = j.at("payload");
+        if (!payload.is_object() || j.at("checksum").get<uint32_t>() != StratFnv(payload.dump())) return StratLoadResult::ChecksumMismatch;
+
+        const nlohmann::json& actions = payload.at("actions");
+        if (!actions.is_array() || actions.size() > static_cast<size_t>(kStratQActions)) return StratLoadResult::Invalid;
+        for (const auto& o : actions) {
+            const int slot = o.at("slot").get<int>(), kind = o.at("kind").get<int>();
+            if (slot < 0 || slot >= kStratQActions || kind < 0 || nd.kinds[slot] >= 0) return StratLoadResult::Invalid;
+            for (int i = 0; i < kStratQActions; ++i) if (nd.kinds[i] == kind) return StratLoadResult::Invalid;     // one slot per kind
+            nd.kinds[slot] = kind;
+            StratActionStats& st = nd.stats[slot];
+            st.kind = kind; st.attempts = static_cast<uint32_t>(nonNeg(o.at("attempts"), 4.0e9)); st.successes = static_cast<uint32_t>(nonNeg(o.at("successes"), 4.0e9));
+            st.failures = static_cast<uint32_t>(nonNeg(o.at("failures"), 4.0e9)); st.totalTime = static_cast<float>(nonNeg(o.at("time"), 1.0e12)); st.totalResource = static_cast<float>(nonNeg(o.at("resource"), 1.0e12));
+            nd.actionVisits[slot] = static_cast<uint32_t>(nonNeg(o.at("visits"), 4.0e9));
+            const nlohmann::json& fail = o.at("fail");
+            if (!fail.is_array() || fail.size() != static_cast<size_t>(kStratFailureKinds)) return StratLoadResult::Invalid;
+            for (int i = 0; i < kStratFailureKinds; ++i) st.failureByCategory[i] = static_cast<uint16_t>(nonNeg(fail[i], 65535.0));
+        }
+        const float qLimit = [&]() { std::lock_guard<std::mutex> lock(m_mutex); return m_cfg.qLimit; }();
+        const nlohmann::json& q = payload.at("q");
+        if (!q.is_array() || q.size() > static_cast<size_t>(kStratQStates) * kStratQActions) return StratLoadResult::Invalid;
+        for (const auto& cell : q) {
+            if (!cell.is_array() || cell.size() != 4) return StratLoadResult::Invalid;
+            const int s = cell[0].get<int>(), a = cell[1].get<int>();
+            if (s < 0 || s >= kStratQStates || a < 0 || a >= kStratQActions || nd.kinds[a] < 0) return StratLoadResult::Invalid;
+            nd.q[s][a] = static_cast<float>((std::min)((std::max)(real(cell[2], 1.0e6), -static_cast<double>(qLimit)), static_cast<double>(qLimit)));
+            nd.visits[s][a] = static_cast<uint16_t>(nonNeg(cell[3], 65535.0));
+        }
+        const nlohmann::json& rec = payload.at("recovery");
+        if (!rec.is_array() || rec.size() != static_cast<size_t>(kStratRecoveryKinds)) return StratLoadResult::Invalid;
+        for (int i = 0; i < kStratRecoveryKinds; ++i) { nd.recTries[i] = static_cast<uint32_t>(nonNeg(rec[i].at(0), 4.0e9)); nd.recWins[i] = static_cast<uint32_t>(nonNeg(rec[i].at(1), 4.0e9)); }
+        const nlohmann::json& hist = payload.at("history");
+        if (!hist.is_array() || hist.size() > static_cast<size_t>(kStratExperienceHistory)) return StratLoadResult::Invalid;
+        for (const auto& h : hist) {
+            StratExperience& e = nd.hist[nd.histCount];
+            e.objectiveId = static_cast<uint32_t>(nonNeg(h.at("o"), 4.0e9)); e.state = h.at("s").get<int>(); e.action = h.at("a").get<int>(); e.taskKind = h.at("t").get<int>();
+            if (e.state < 0 || e.state >= kStratQStates) return StratLoadResult::Invalid;
+            e.expectedSuccess = static_cast<float>(real(h.at("es"), 1.0e6)); e.expectedTime = static_cast<float>(real(h.at("et"), 1.0e9));
+            e.started = h.at("st").get<bool>(); e.success = h.at("ok").get<bool>();
+            const int end = h.at("end").get<int>(), fail = h.at("f").get<int>(), rc = h.at("r").get<int>();
+            if (end < 0 || end > static_cast<int>(StratEnd::Unrecoverable) || fail < 0 || fail > kStratFailureKinds || rc < 0 || rc >= kStratRecoveryKinds) return StratLoadResult::Invalid;
+            e.end = static_cast<StratEnd>(end); e.failure = static_cast<StratFailure>(fail); e.recovery = static_cast<StratRecovery>(rc);
+            e.actualTime = static_cast<float>(real(h.at("at"), 1.0e9)); e.resourcesUsed = static_cast<float>(real(h.at("ru"), 1.0e9)); e.reward = static_cast<float>(real(h.at("rw"), 1.0e6));
+            e.time = static_cast<float>(real(h.at("tm"), 1.0e12)); e.profile = static_cast<uint32_t>(nonNeg(h.at("p"), 4.0e9));
+            ++nd.histCount;
+        }
+        nd.histHead = nd.histCount % kStratExperienceHistory;
+        const nlohmann::json& tot = payload.at("totals");
+        nd.updates = static_cast<uint32_t>(nonNeg(tot.at("updates"), 4.0e9)); nd.completed = static_cast<uint32_t>(nonNeg(tot.at("completed"), 4.0e9));
+        nd.failed = static_cast<uint32_t>(nonNeg(tot.at("failed"), 4.0e9)); nd.cancelled = static_cast<uint32_t>(nonNeg(tot.at("cancelled"), 4.0e9));
+    } catch (...) {
+        return StratLoadResult::Invalid;                                // any missing / mistyped / out of range field: the file is rejected whole
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_scope != want) return StratLoadResult::ScopeMismatch;             // the scope was changed while the file was being parsed
+    m_d = nd; m_dirty.store(false);
+    return StratLoadResult::Ok;
+}
+
+bool StratLearningStore::Save(const std::string& path) const {
+    const std::string text = ExportJson();
+    if (!StratWriteAtomic(path, text)) return false;
+    m_dirty.store(false);
+    return true;
+}
+
+StratLoadResult StratLearningStore::Load(const std::string& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return StratLoadResult::FileMissing;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return StratLoadResult::FileMissing;
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return ImportJson(text);
+}
+
+// The snapshot is taken on the calling thread (cheap, fixed size); only the disk write happens on the worker.
+bool StratLearningStore::SaveAsync(const std::string& path) {
+    std::lock_guard<std::mutex> lock(m_saveMutex);
+    if (m_saving.load()) return false;
+    if (m_saver.joinable()) m_saver.join();
+    const std::string text = ExportJson();
+    m_dirty.store(false);                                               // changes made while writing set it again
+    m_saving.store(true);
+    m_saver = std::thread([this, text, path]() {
+        if (!StratWriteAtomic(path, text)) m_dirty.store(true);       // failed write: try again at the next autosave
+        m_saving.store(false);
+    });
+    return true;
+}
+
+bool StratLearningStore::AutosaveIfDue(const std::string& path, float now, float interval) {
+    {
+        std::lock_guard<std::mutex> lock(m_saveMutex);
+        if (!m_dirty.load() || now - m_lastSave < interval) return false;
+        m_lastSave = now;
+    }
+    return SaveAsync(path);
+}
+
+//------------------------------------------------------------------------------
+// Manager side: learning hooks, memory access
+//------------------------------------------------------------------------------
+void AIStrategyManager::AttachLearning(StratLearningStore* store) { std::lock_guard<std::mutex> lock(m_mutex); m_store = store ? store : &m_ownStore; m_replan.store(true); }
+StratLearningStore* AIStrategyManager::GetLearning() const { std::lock_guard<std::mutex> lock(m_mutex); return m_store; }
+void AIStrategyManager::SetLearningScope(uint32_t profile, uint32_t map, int difficulty) {
+    StratScope sc; sc.game = m_game; sc.profile = profile; sc.map = map; sc.difficulty = difficulty;
+    StratLearningStore* store;
+    { std::lock_guard<std::mutex> lock(m_mutex); store = m_store; }
+    store->SetScope(sc);
+}
+
+// Bounded learned preference for the objective kind in the current abstract state. Capped below one priority band, so what has
+// been learned can reorder similar objectives but never overrides priorities, mandatory rules or survival (Critical) work.
+float AIStrategyManager::LearnedBias(const StratObjective& o, const StratContext& ctx) const {
+    if (!m_row.valid || o.ins.objectiveKind < 0) return 0.0f;
+    float q = 0.0f; int visits = 0;
+    for (int i = 0; i < kStratQActions; ++i) if (m_row.kinds[i] == o.ins.objectiveKind) { q = m_row.q[i]; visits = m_row.visits[i]; break; }
+    const float trust = static_cast<float>(visits) / (static_cast<float>(visits) + m_row.confidenceVisits);
+    float bias = (std::min)((std::max)(q * m_row.influence, -m_row.maxInfluence), m_row.maxInfluence) * trust;
+    if (StratRank(EffectivePriority(o)) < StratRank(StratPriority::Critical) && ctx.threat < 0.6f)
+        bias += m_row.exploreBonus / std::sqrt(1.0f + static_cast<float>(visits));          // try rarely used objectives, but never experiment in danger
+    return bias;
+}
+
+// Reinforce the objective's strategy for one non-final event (a finished or failed step).
+void AIStrategyManager::LearnEvent(int index, float reward) {
+    const StratObjective& o = m_obj[index];
+    if (!o.started) return;
+    m_store->Update(o.learnState, o.ins.objectiveKind, reward, StratLearningStore::StateIndex(m_ctx), false);
+}
+
+// The objective ended: build the learning event (plan vs outcome), reinforce on the strategy's own successes and failures,
+// and record statistics. Cancellation, a missing dependency or a never-satisfied precondition are not the strategy's fault.
+void AIStrategyManager::LearnFromEnd(int index, StratTaskState terminal, StratEnd why) {
+    StratObjective& o = m_obj[index];
+    const StratLearningConfig lc = m_store->GetConfig();
+    if (!lc.enabled) return;
+    float expectedTime = 0, expectedSuccess = 0;
+    for (int i = 0; i < o.stepCount; ++i) { expectedTime += o.steps[i].estTime; expectedSuccess += o.steps[i].successProb; }
+    expectedSuccess /= static_cast<float>((std::max)(1, o.stepCount));
+    const float used = o.resourceSet ? (std::max)(0.0f, o.resourceStart - m_ctx.resources) : 0.0f;
+    float reward = 0.0f; bool reinforce = false;
+    if (terminal == StratTaskState::Completed) {
+        reinforce = o.started;
+        reward = lc.reward.objectiveComplete + lc.reward.timeBonus * StratClamp01((expectedTime - o.executed) / (std::max)(expectedTime, 1.0f))
+            - lc.reward.resourcePenalty * StratClamp01(used) + (m_ctx.health > 0.5f ? lc.reward.survivalBonus : 0.0f);
+    } else if (terminal == StratTaskState::Failed) {
+        switch (why) {
+        case StratEnd::Expired: reward = lc.reward.expired; reinforce = o.started; break;
+        case StratEnd::ConditionFailed: reward = (m_ctx.flags & StratFlag::Incapacitated) ? lc.reward.incapacitated : lc.reward.failure; reinforce = o.started; break;
+        case StratEnd::TimedOut: reward = lc.reward.failure; reinforce = o.started; break;
+        case StratEnd::RetryLimit: reward = lc.reward.retryLimit; reinforce = o.started; break;
+        case StratEnd::Unrecoverable: reward = lc.reward.unrecoverable; reinforce = o.started; break;
+        default: break;
+        }
+    }
+    if (reinforce) m_store->Update(o.learnState, o.ins.objectiveKind, reward, StratLearningStore::StateIndex(m_ctx), true);
+    StratExperience e;
+    e.objectiveId = o.ins.id; e.state = o.learnState; e.action = o.ins.objectiveKind; e.taskKind = o.steps[o.current].kind;
+    e.expectedSuccess = expectedSuccess; e.expectedTime = expectedTime; e.started = o.started; e.success = terminal == StratTaskState::Completed;
+    e.end = why; e.failure = o.lastFailureKind; e.recovery = o.recoveryUsed; e.actualTime = o.executed; e.resourcesUsed = used; e.reward = reinforce ? reward : 0.0f;
+    e.time = m_time; e.profile = m_store->GetScope().profile;
+    m_store->RecordOutcome(e);
+    Log(L"Learning", L"Experience recorded for objective " + std::to_wstring(o.ins.id) + (e.success ? L" (success" : L" (failure") + L", reward " + std::to_wstring(e.reward) + L")");
+}
+
+void AIStrategyManager::Remember(StratMemoryKind kind, int id, float x, float y, float z, float value, float confidence, float relevance) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_mem.Remember(kind, id, x, y, z, value, confidence, relevance, m_time);
+}
+int AIStrategyManager::RecallMemory(StratMemoryKind kind, StratMemoryEntry* out, int capacity) const { std::lock_guard<std::mutex> lock(m_mutex); return m_mem.Recall(kind, m_time, out, capacity); }
+int AIStrategyManager::MemoryCount(StratMemoryKind kind) const { std::lock_guard<std::mutex> lock(m_mutex); return m_mem.Count(kind); }
+bool AIStrategyManager::IsRouteBlocked(float x, float z, float radius) const { std::lock_guard<std::mutex> lock(m_mutex); return m_mem.IsBlocked(x, z, radius, m_time); }
+bool AIStrategyManager::WasVisited(float x, float z, float radius) const { std::lock_guard<std::mutex> lock(m_mutex); return m_mem.WasVisited(x, z, radius, m_time); }
+
+//==============================================================================
+// SIALS Phase 4 - Street Thug strategic profile (AIStreetThugBrain)
+//==============================================================================
+AIStreetThugBrain::AIStreetThugBrain() : m_brain(StratGame::StreetThug) {
+    // The thug's own stall solvers (SolveGoalStall, SolveMovementStall) already catch short stalls, so the strategic
+    // no-movement check is deliberately patient: it only reacts to a task that has gone nowhere for a long time.
+    StratConfig cfg = AIStrategyManager::DefaultConfig(StratGame::StreetThug);
+    cfg.noMoveTime = 8.0f; cfg.moveEpsilon = 1.5f; cfg.timeoutFactor = 4.0f;
+    m_brain.Configure(cfg);
+}
+
+AIStreetThugBrain::~AIStreetThugBrain() { Flush(); }
+
+const wchar_t* AIStreetThugBrain::PursuitName(StreetPursuitState s) {
+    static const wchar_t* n[] = { L"Normal", L"Alert", L"PursuitDetected", L"EscapeObjectiveActive", L"SearchState", L"Recovery", L"ResumeJob", L"Surrendered", L"Captured" };
+    const int i = static_cast<int>(s); return (i >= 0 && i < 9) ? n[i] : L"?";
+}
+
+// Thug class -> behavioural archetype (Brawler, Wheelman, Safecracker, Ghost), with a small deterministic variation per class
+// and difficulty so two profiles never behave identically. Bounded by StratPersonality::Clamp.
+StratPersonality AIStreetThugBrain::PersonalityFor(int thugClass, int difficulty) {
+    static const StratArchetype byClass[4] = { StratArchetype::Aggressive, StratArchetype::Opportunistic, StratArchetype::Disciplined, StratArchetype::Cautious };
+    const int c = (std::min)((std::max)(thugClass, 0), 3);
+    return StratPersonality::Varied(byClass[c], static_cast<uint32_t>(c * 13 + (std::max)(difficulty, 0) * 5 + 1), 0.05f);
+}
+
+void AIStreetThugBrain::SetStorageFolder(const std::string& folder) {
+    m_dir = folder;
+    if (!m_dir.empty() && m_dir.back() != '/' && m_dir.back() != '\\') m_dir += '/';
+    m_class = -1;                                            // the next Configure() (re)loads from the new folder
+}
+
+void AIStreetThugBrain::Flush() {
+    StratLearningStore* store = m_brain.GetLearning();
+    if (store && !m_path.empty() && store->IsDirty()) store->Save(m_path);
+}
+
+// Learning is scoped by thug class (profile), game mode (map) and difficulty: a Brawler's experience is never loaded for a Ghost.
+void AIStreetThugBrain::Configure(int thugClass, int difficulty, int mode) {
+    if (thugClass == m_class && difficulty == m_diff && mode == m_mode) return;
+    Flush();                                                 // keep what the previous scope learned
+    m_class = thugClass; m_diff = difficulty; m_mode = mode;
+    m_brain.SetPersonality(PersonalityFor(thugClass, difficulty));
+    m_brain.SetLearningScope(static_cast<uint32_t>(thugClass + 1), static_cast<uint32_t>(mode), difficulty);
+    m_path.clear();
+    if (m_dir.empty()) return;
+    StratLearningStore* store = m_brain.GetLearning();
+    m_path = m_dir + store->DefaultFilename();
+    const StratLoadResult r = store->Load(m_path);
+    if (r == StratLoadResult::Ok) debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[MasterAI][Learning] Street Thug learning loaded");
+    else if (r != StratLoadResult::FileMissing) {
+        // A rejected file changed nothing. Keep it for inspection instead of silently overwriting it with a fresh one.
+        debug.logLevelMessage(LogLevel::LOG_WARNING, std::wstring(L"[MasterAI][Learning] Street Thug learning file rejected: ") + StratLearningStore::LoadResultName(r));
+        std::error_code ec; std::filesystem::rename(m_path, m_path + ".rejected", ec);
+    }
+}
+
+void AIStreetThugBrain::OnNewRun() {
+    m_brain.Reset();
+    for (int i = 0; i < 7; ++i) { m_ids[i] = 0; m_resubmitAt[i] = 0; }
+    m_hadJobKey = false; m_jobFinished = false; m_jobRetryAt = 0; m_lastTask = 0; m_jobsDone = -1;
+    m_pursuit = StreetPursuitState::Normal; m_stateT = 0; m_jobWasSuspended = false; m_seenFailure = StratFailure::None; m_seenFailObj = 0;
+}
+
+bool AIStreetThugBrain::Live(int kind) {
+    StratTaskState st; StratEnd end; int step; float progress;
+    const uint32_t id = m_ids[kind - 1];
+    if (id == 0 || !m_brain.GetObjectiveInfo(id, st, end, step, progress)) return false;
+    return st != StratTaskState::Completed && st != StratTaskState::Failed && st != StratTaskState::Cancelled;
+}
+
+// Keep exactly one live objective of a kind. A finished one is replaced after a short pause so a completed objective that is
+// immediately needed again cannot be re-submitted every frame.
+void AIStreetThugBrain::Ensure(int kind, const StratInstruction& ins, const StratTaskSpec* steps, int stepCount) {
+    if (Live(kind) || m_clock < m_resubmitAt[kind - 1]) return;
+    m_ids[kind - 1] = m_brain.SubmitInstruction(ins, steps, stepCount).id;
+    m_resubmitAt[kind - 1] = m_clock + 0.5f;
+}
+
+StreetThugOrder AIStreetThugBrain::StepFull(const StreetThugFacts& f, float dt) {
+    using namespace StreetThugStrat;
+    m_clock += (dt > 0.0f && dt < 0.5f) ? dt : 0.0f;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+
+    // ---- 1. perception: threats first, so the context below already carries them ----
+    const StratThreatReport rep = m_brain.AssessThreats(f.hostiles, f.hostileCount, f.alliesNearby);
+
+    // ---- 2. the context (blackboard snapshot) ----
+    StratContext c;
+    const bool nearDeath = f.hp01 < 0.30f && f.cash >= 200 && f.safehouseDist < 120.0f && !f.hunted;           // the same rule the original priority policy used
+    const bool mild = f.wanted > 0 && f.policeSeeT < 6.0f && !f.hunted;                                          // police about, but not a serious pursuit
+    const bool emergency = rep.overallLevel >= 5 && !f.inBuilding;                                                // a survival emergency outdoors behaves like a pursuit
+    if (f.hunted || emergency) c.flags |= StratFlag::InPursuit;
+    if (f.inVehicle) c.flags |= StratFlag::InVehicle;
+    if (f.captured) c.flags |= StratFlag::Incapacitated;
+    if (f.needsHeal) c.flags |= kFlagNeedsHeal;
+    if (nearDeath) c.flags |= kFlagNearDeath;
+    if (f.wantsShop) c.flags |= kFlagWantsShop;
+    if (mild) c.flags |= kFlagMildPursuit;
+    if (f.hasJob && f.jobActionable) c.flags |= kFlagJobActionable;
+    if (f.hasJob && f.jobDone) c.flags |= kFlagJobDone;
+    if (f.hasJob && f.jobFailed) c.flags |= kFlagJobFailed;
+    const float policeThreat = f.wanted > 0 ? clamp01(0.15f * static_cast<float>(f.wanted) + (f.hunted ? 0.20f : 0.0f)) : 0.0f;
+    const float proximity = (f.wanted > 0 && f.nearestCopDist < 40.0f) ? 0.8f * (1.0f - f.nearestCopDist / 40.0f) : 0.0f;
+    c.threat = (std::max)(policeThreat, proximity);
+    c.health = clamp01(f.hp01);
+    c.resources = clamp01(0.7f * f.ammo01 + 0.3f * (std::min)(static_cast<float>(f.cash) / 1000.0f, 1.0f));
+    c.hasPosition = true; c.x = f.x; c.z = f.z;
+    // Movement is only expected while a task is travelling; waiting at a door, interacting, hiding or fighting is not a stall.
+    c.expectMoving = !f.interacting && !f.fighting && !f.captured && (m_lastTask == kTaskTravel || m_lastTask == kTaskLeave || m_lastTask == kTaskSafehouse || m_lastTask == kTaskShop);
+
+    // ---- 3. keep the objectives in step with the game ----
+    StratTaskState js = StratTaskState::Pending; StratEnd je = StratEnd::None; int jstep = 0; float jprogress = 0;
+    bool jobLive = false;
+    if (m_ids[kObjJob - 1] != 0 && m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress))
+        jobLive = js != StratTaskState::Completed && js != StratTaskState::Failed && js != StratTaskState::Cancelled;
+    if (f.hasJob) {
+        if (!m_hadJobKey || f.jobKey != m_jobKey) {                                                           // a different job: drop the old one, start fresh
+            if (jobLive) m_brain.CancelInstruction(m_ids[kObjJob - 1]);
+            m_jobKey = f.jobKey; m_hadJobKey = true; m_ids[kObjJob - 1] = 0; m_jobFinished = false; m_jobRetryAt = 0; jobLive = false;
+        }
+        if (!jobLive && m_ids[kObjJob - 1] != 0 && !m_jobFinished) {                                           // it ended: success / game-failure is final, a strategic failure is retried later
+            m_jobFinished = true;
+            if (je != StratEnd::Completed && je != StratEnd::ConditionFailed && je != StratEnd::Cancelled) { m_jobFinished = false; m_jobRetryAt = m_clock + 20.0f; }
+            m_ids[kObjJob - 1] = 0;
+        }
+        if (!jobLive && !m_jobFinished && m_ids[kObjJob - 1] == 0 && m_clock >= m_jobRetryAt) {
+            const float reward01 = static_cast<float>(f.jobReward) / (static_cast<float>(f.jobReward) + 1500.0f);
+            StratInstruction ins; ins.source = StratSource::JobManager; ins.priority = StratPriority::High; ins.objectiveKind = kObjJob;
+            ins.importance = 0.55f + 0.35f * reward01; ins.reward = reward01;
+            ins.urgency = f.jobTimeLeft > 0.0f ? (std::min)((std::max)(1.0f - f.jobTimeLeft / 180.0f, 0.3f), 1.0f) : 0.3f;
+            ins.lifetime = f.jobTimeLeft > 0.0f ? f.jobTimeLeft : 0.0f;                                        // a timed heist expires with its clock
+            ins.pre.set = kFlagJobActionable; ins.blockTimeout = 0.0f;                                          // not actionable (no route / target yet): wait, never fail
+            ins.done.set = kFlagJobDone; ins.fail.set = kFlagJobFailed;
+            StratTaskSpec s[3];
+            s[0].kind = kTaskTravel; s[0].estTime = 90.0f; s[0].exposure = 0.5f; s[0].successProb = 0.85f; s[0].resourceCost = 0.05f;
+            s[1].kind = kTaskWork;   s[1].estTime = 120.0f; s[1].exposure = 0.6f; s[1].successProb = 0.80f; s[1].resourceCost = 0.15f;
+            s[2].kind = kTaskLeave;  s[2].estTime = 60.0f; s[2].exposure = 0.5f; s[2].successProb = 0.90f; s[2].resourceCost = 0.05f;
+            m_ids[kObjJob - 1] = m_brain.SubmitInstruction(ins, s, 3).id; jobLive = m_ids[kObjJob - 1] != 0;
+            js = StratTaskState::Pending; jstep = 0;
+        }
+        // The game's job phase drives the objective's tasks: arriving at the building completes "travel", the escape objective completes "work".
+        for (int guard = 0; jobLive && guard < 2 && jstep < (std::min)(f.jobPhase, 2); ++guard) {
+            m_brain.ReportTaskResult(m_ids[kObjJob - 1], true);
+            if (!m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress)) break;
+        }
+    } else if (jobLive) {
+        // The job left the game's books: finished (the completed count went up, so the objective completes and is learned from)
+        // or dropped for another reason (a time limit, a new level), which is not the strategy's fault, so it is just cancelled.
+        if (m_jobsDone >= 0 && f.jobsCompleted > m_jobsDone) { for (int guard = 0; guard < kStratMaxSteps && jobLive; ++guard) { m_brain.ReportTaskResult(m_ids[kObjJob - 1], true); jobLive = m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress) && js != StratTaskState::Completed; } }
+        else m_brain.CancelInstruction(m_ids[kObjJob - 1]);
+        m_ids[kObjJob - 1] = 0; m_hadJobKey = false; jobLive = false;
+    } else m_hadJobKey = false;
+    m_jobsDone = f.jobsCompleted;
+
+    {   // a serious pursuit: Critical, cannot be interrupted, waits (never fails) until the police are on him
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::Critical; ins.objectiveKind = kObjPursuit;
+        ins.importance = 0.95f; ins.urgency = 1.0f; ins.reward = 0.2f; ins.interruptible = false; ins.blockTimeout = 0.0f;
+        ins.pre.set = StratFlag::InPursuit; ins.done.clear = StratFlag::InPursuit;
+        StratTaskSpec s; s.kind = kTaskEscape; s.estTime = 25.0f; s.exposure = 0.2f; s.survivalBenefit = 1.0f; s.successProb = 0.7f; s.minPriority = StratPriority::Critical;
+        Ensure(kObjPursuit, ins, &s, 1);
+    }
+    {   // police about but no serious pursuit: VeryHigh, but an important, urgent job (or a bold personality) can outweigh it
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjMildPursuit;
+        ins.importance = 0.60f; ins.urgency = 0.60f; ins.reward = 0.2f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagMildPursuit; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagMildPursuit;
+        StratTaskSpec s; s.kind = kTaskEscape; s.estTime = 25.0f; s.exposure = 0.3f; s.survivalBenefit = 0.6f; s.successProb = 0.8f;
+        Ensure(kObjMildPursuit, ins, &s, 1);
+    }
+    {   // near death: a safehouse visit outranks the job (the original policy's "near death" rule)
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjHeal;
+        ins.importance = 0.9f; ins.urgency = 0.9f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagNeedsHeal | kFlagNearDeath; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagNeedsHeal;
+        StratTaskSpec s; s.kind = kTaskSafehouse; s.estTime = 40.0f; s.exposure = 0.3f; s.survivalBenefit = 1.0f; s.successProb = 0.85f;
+        Ensure(kObjHeal, ins, &s, 1);
+    }
+    {   // an ordinary safehouse visit: below the job, above shopping and wandering
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Medium; ins.objectiveKind = kObjSafehouse;
+        ins.importance = 0.6f; ins.urgency = 0.5f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagNeedsHeal; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagNeedsHeal;
+        StratTaskSpec s; s.kind = kTaskSafehouse; s.estTime = 40.0f; s.exposure = 0.3f; s.survivalBenefit = 0.8f; s.successProb = 0.85f;
+        Ensure(kObjSafehouse, ins, &s, 1);
+    }
+    {   // shopping (ammunition / weapons)
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Low; ins.objectiveKind = kObjShopping;
+        ins.importance = 0.5f; ins.urgency = 0.3f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagWantsShop; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagWantsShop;
+        StratTaskSpec s; s.kind = kTaskShop; s.estTime = 40.0f; s.exposure = 0.4f; s.successProb = 0.9f; s.resourceCost = 0.1f;
+        Ensure(kObjShopping, ins, &s, 1);
+    }
+    {   // free roam: nothing else to do. Open ended (no estimate, so it never "times out").
+        StratInstruction ins; ins.source = StratSource::MasterAI; ins.priority = StratPriority::Background; ins.objectiveKind = kObjWander;
+        ins.importance = 0.3f; ins.urgency = 0.1f; ins.reward = 0.2f; ins.blockTimeout = 0.0f;
+        StratTaskSpec s; s.kind = kTaskWander; s.estTime = 0.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjWander, ins, &s, 1);
+    }
+
+    // ---- 4. decide ----
+    const StratDecision d = m_brain.Update(c, dt);
+    m_lastTask = d.objectiveId != 0 ? d.taskKind : 0;
+
+    StreetThugOrder o; o.valid = true; o.decision = d; o.threatLevel = d.threatLevel; o.response = d.response;
+    switch (m_lastTask) {
+    case kTaskTravel: case kTaskWork: case kTaskLeave: o.goal = AIStreetGoal::Objective; break;
+    case kTaskEscape: o.goal = AIStreetGoal::Evade; break;
+    case kTaskSafehouse: o.goal = AIStreetGoal::Safehouse; break;
+    case kTaskShop: o.goal = AIStreetGoal::Shopping; break;
+    default: o.goal = AIStreetGoal::Wander; break;
+    }
+    if (m_ids[kObjJob - 1] != 0 && m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress))
+        o.jobSuspended = js == StratTaskState::Suspended || js == StratTaskState::Interrupted;
+
+    // A newly recognised failure asks the game to forget its route (the game's existing replan hook performs the recovery).
+    if (d.failure == StratFailure::None) { m_seenFailure = StratFailure::None; m_seenFailObj = 0; }
+    else {
+        o.failure = d.failure; o.recovery = d.recovery;
+        if (d.failure != m_seenFailure || d.failureObjectiveId != m_seenFailObj) { o.replan = d.recovery != StratRecovery::HoldCommitment && d.recovery != StratRecovery::None; m_seenFailure = d.failure; m_seenFailObj = d.failureObjectiveId; }
+    }
+
+    // ---- 5. the pursuit behaviour state machine ----
+    m_stateT += dt > 0.0f ? dt : 0.0f;
+    auto enter = [&](StreetPursuitState s) {
+        if (s == m_pursuit) return;
+        debug.logLevelMessage(LogLevel::LOG_DEBUG, std::wstring(L"[MasterAI][Pursuit] ") + PursuitName(m_pursuit) + L" -> " + PursuitName(s));
+        m_pursuit = s; m_stateT = 0;
+    };
+    if (f.captured) enter(StreetPursuitState::Captured);
+    else if (f.bustProgress01 >= 0.5f) enter(StreetPursuitState::Surrendered);
+    else if (f.wanted == 0) {
+        switch (m_pursuit) {
+        case StreetPursuitState::Normal: break;
+        case StreetPursuitState::Recovery:                                                                  // lay low / heal, then go back to the interrupted job
+            if (f.hp01 >= 0.7f || m_stateT > 12.0f) enter(m_jobWasSuspended && jobLive ? StreetPursuitState::ResumeJob : StreetPursuitState::Normal);
+            break;
+        case StreetPursuitState::ResumeJob: if (m_stateT > 3.0f) enter(StreetPursuitState::Normal); break;
+        case StreetPursuitState::Captured: case StreetPursuitState::Surrendered: enter(StreetPursuitState::Normal); break;
+        default: enter(StreetPursuitState::Recovery); break;                                                // a pursuit has just ended
+        }
+    } else if (f.hunted) {
+        if (m_pursuit != StreetPursuitState::PursuitDetected && m_pursuit != StreetPursuitState::EscapeObjectiveActive) {
+            enter(StreetPursuitState::PursuitDetected);
+            m_jobWasSuspended = jobLive;                                                                    // remember whether there is a job to come back to
+        } else if (m_pursuit == StreetPursuitState::PursuitDetected && m_stateT > 1.5f) enter(StreetPursuitState::EscapeObjectiveActive);
+    } else enter(f.policeSeeT >= 2.5f ? StreetPursuitState::SearchState : StreetPursuitState::Alert);
+    o.pursuit = m_pursuit;
+
+    // ---- 6. periodic asynchronous save of what has been learned ----
+    if (!m_path.empty()) m_brain.GetLearning()->AutosaveIfDue(m_path, m_clock, 30.0f);
+    return o;
+}
+
+//==============================================================================
+// SIALS Phase 5 - Soldier On strategic profile (AISoldierBrain)
+//==============================================================================
+AISoldierBrain::AISoldierBrain() : m_brain(StratGame::SoldierOn) {
+    // The soldier's own stall watchdog and loiter watch act first; the strategic no-movement check is deliberately patient.
+    StratConfig cfg = AIStrategyManager::DefaultConfig(StratGame::SoldierOn);
+    cfg.noMoveTime = 10.0f; cfg.moveEpsilon = 1.0f; cfg.timeoutFactor = 4.0f;
+    m_brain.Configure(cfg);
+}
+
+AISoldierBrain::~AISoldierBrain() { Flush(); }
+
+const wchar_t* AISoldierBrain::CombatName(SoldierCombatState s) {
+    static const wchar_t* n[] = { L"Calm", L"Engaged", L"Defending", L"Retreating", L"Extracting" };
+    const int i = static_cast<int>(s); return (i >= 0 && i < 5) ? n[i] : L"?";
+}
+
+// Soldier class (Rifleman, Assault, Heavy, Recon, Medic, Demolition) -> behavioural archetype.
+StratPersonality AISoldierBrain::PersonalityFor(int soldierClass) {
+    static const StratArchetype byClass[6] = { StratArchetype::Disciplined, StratArchetype::Aggressive, StratArchetype::Defensive, StratArchetype::Cautious, StratArchetype::Adaptive, StratArchetype::Reckless };
+    const int c = (std::min)((std::max)(soldierClass, 0), 5);
+    return StratPersonality::Varied(byClass[c], static_cast<uint32_t>(c * 17 + 3), 0.05f);
+}
+
+void AISoldierBrain::SetStorageFolder(const std::string& folder) {
+    m_dir = folder;
+    if (!m_dir.empty() && m_dir.back() != '/' && m_dir.back() != '\\') m_dir += '/';
+    m_class = -1;                                            // the next Configure() (re)loads from the new folder
+}
+
+void AISoldierBrain::Flush() {
+    StratLearningStore* store = m_brain.GetLearning();
+    if (store && !m_path.empty() && store->IsDirty()) store->Save(m_path);
+}
+
+// Learning is scoped by soldier class (profile), game mode (map) and wave band (difficulty): never shared across scopes.
+void AISoldierBrain::Configure(int soldierClass, int mode, int waveBand) {
+    if (soldierClass == m_class && mode == m_mode && waveBand == m_band) return;
+    Flush();
+    m_class = soldierClass; m_mode = mode; m_band = waveBand;
+    m_brain.SetPersonality(PersonalityFor(soldierClass));
+    m_brain.SetLearningScope(static_cast<uint32_t>(soldierClass + 1), static_cast<uint32_t>(mode), waveBand);
+    m_path.clear();
+    if (m_dir.empty()) return;
+    StratLearningStore* store = m_brain.GetLearning();
+    m_path = m_dir + store->DefaultFilename();
+    const StratLoadResult r = store->Load(m_path);
+    if (r == StratLoadResult::Ok) debug.logLevelMessage(LogLevel::LOG_DEBUG, L"[MasterAI][Learning] Soldier On learning loaded");
+    else if (r != StratLoadResult::FileMissing) {
+        debug.logLevelMessage(LogLevel::LOG_WARNING, std::wstring(L"[MasterAI][Learning] Soldier On learning file rejected: ") + StratLearningStore::LoadResultName(r));
+        std::error_code ec; std::filesystem::rename(m_path, m_path + ".rejected", ec);
+    }
+}
+
+void AISoldierBrain::OnNewRun() {
+    m_brain.Reset();
+    for (int i = 0; i < 9; ++i) { m_ids[i] = 0; m_resubmitAt[i] = 0; }
+    m_wave = -1; m_lives = -1; m_lastTask = 0; m_seenFailure = StratFailure::None; m_seenFailObj = 0;
+}
+
+bool AISoldierBrain::Live(int kind) {
+    StratTaskState st; StratEnd end; int step; float progress;
+    const uint32_t id = m_ids[kind - 1];
+    if (id == 0 || !m_brain.GetObjectiveInfo(id, st, end, step, progress)) return false;
+    return st != StratTaskState::Completed && st != StratTaskState::Failed && st != StratTaskState::Cancelled;
+}
+
+void AISoldierBrain::Ensure(int kind, const StratInstruction& ins, const StratTaskSpec* steps, int stepCount) {
+    if (Live(kind) || m_clock < m_resubmitAt[kind - 1]) return;
+    m_ids[kind - 1] = m_brain.SubmitInstruction(ins, steps, stepCount).id;
+    m_resubmitAt[kind - 1] = m_clock + 0.5f;
+}
+
+// Mission orders (script, squad, player, another agent): validated, prioritised and arbitrated exactly like every other objective.
+uint32_t AISoldierBrain::IssueOrder(const SoldierMissionOrder& o) {
+    using namespace SoldierOnStrat;
+    StratInstruction ins; ins.source = o.source; ins.priority = o.priority; ins.objectiveKind = kObjOrder;
+    ins.targetEntity = static_cast<int>(o.kind);                                              // two orders of different kinds are never duplicates of each other
+    ins.hasTarget = o.hasTarget; ins.x = o.x; ins.z = o.z; ins.lifetime = o.lifetime; ins.importance = o.importance; ins.urgency = 0.5f; ins.reward = 0.5f; ins.blockTimeout = 0.0f;
+    StratTaskSpec s; s.hasTarget = o.hasTarget; s.x = o.x; s.z = o.z; s.estTime = 60.0f; s.exposure = 0.5f; s.successProb = 0.8f;
+    switch (o.kind) {
+    case SoldierOrderKind::Assault: s.kind = kTaskAssault; s.estTime = 90.0f; break;
+    case SoldierOrderKind::Collect: s.kind = kTaskCollect; s.estTime = 40.0f; s.exposure = 0.4f; break;
+    case SoldierOrderKind::Extract: s.kind = kTaskAdvance; s.estTime = 60.0f; s.exposure = 0.3f; break;
+    case SoldierOrderKind::Defend: s.kind = kTaskDefend; s.estTime = 60.0f; s.exposure = 0.6f; break;
+    }
+    const StratVerdict v = m_brain.SubmitInstruction(ins, &s, 1);
+    return v.ack == StratAck::Rejected ? 0u : v.id;
+}
+bool AISoldierBrain::CancelOrder(uint32_t id) { return m_brain.CancelInstruction(id); }
+bool AISoldierBrain::CompleteOrder(uint32_t id, bool success) { return m_brain.ReportTaskResult(id, success); }
+
+SoldierOrder AISoldierBrain::StepFull(const SoldierFacts& f, float dt) {
+    using namespace SoldierOnStrat;
+    m_clock += (dt > 0.0f && dt < 0.5f) ? dt : 0.0f;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+
+    // ---- 1. perception first, so the context already carries the threats ----
+    const StratThreatReport rep = m_brain.AssessThreats(f.hostiles, f.hostileCount, f.alliesNearby);
+
+    // ---- 2. the context ----
+    const bool died = m_lives >= 0 && f.lives < m_lives;                                                     // a life was lost since the last step
+    StratContext c;
+    if (rep.overallLevel >= 5) c.flags |= StratFlag::InPursuit;                                              // a survival emergency: retreat (Critical)
+    if (died) c.flags |= StratFlag::Incapacitated;                                                           // fails the mission objective once, which teaches it the cost
+    if (f.healAvailable && f.hp01 < 0.70f) c.flags |= kFlagHealWanted;
+    if (f.healAvailable && f.hp01 < 0.42f) c.flags |= kFlagHealCritical;
+    if (f.resupplyAvailable && (f.dry || f.ammo01 < 0.35f)) c.flags |= kFlagResupplyWanted;
+    if (f.resupplyAvailable && f.dry) c.flags |= kFlagDry;
+    if (f.collectAvailable) c.flags |= kFlagCollectWanted;
+    if (f.missionDone) c.flags |= kFlagMissionDone;
+    c.threat = clamp01(0.10f * static_cast<float>((std::min)(f.visibleEnemies, 6)) + (f.nearestEnemyDist < 15.0f ? 0.20f : 0.0f));
+    c.health = clamp01(f.hp01);
+    c.resources = clamp01(0.7f * f.ammo01 + 0.3f * (std::min)(static_cast<float>(f.medkits) / 3.0f, 1.0f));
+    c.hasPosition = true; c.x = f.x; c.z = f.z;
+    c.expectMoving = !f.holding && (m_lastTask == kTaskAdvance || m_lastTask == kTaskResupply || m_lastTask == kTaskCollect || m_lastTask == kTaskHeal || m_lastTask == kTaskRetreat);
+
+    // ---- 3. the mission (the wave) ----
+    StratTaskState ms = StratTaskState::Pending; StratEnd me = StratEnd::None; int mstep = 0; float mprogress = 0;
+    bool missionLive = Live(kObjMission) && m_brain.GetObjectiveInfo(m_ids[kObjMission - 1], ms, me, mstep, mprogress);
+    if (m_wave != f.wave) {
+        // A higher wave number means the previous mission was finished (completed and learned from); anything else just drops it.
+        if (missionLive) {
+            if (m_wave >= 0 && f.wave > m_wave && !died) { for (int guard = 0; guard < kStratMaxSteps && missionLive; ++guard) { m_brain.ReportTaskResult(m_ids[kObjMission - 1], true); missionLive = m_brain.GetObjectiveInfo(m_ids[kObjMission - 1], ms, me, mstep, mprogress) && ms != StratTaskState::Completed; } }
+            else m_brain.CancelInstruction(m_ids[kObjMission - 1]);
+        }
+        m_ids[kObjMission - 1] = 0; m_resubmitAt[kObjMission - 1] = 0; m_wave = f.wave; missionLive = false;
+    }
+    {
+        StratInstruction ins; ins.source = StratSource::Mission; ins.priority = StratPriority::High; ins.objectiveKind = kObjMission;
+        ins.importance = 0.70f; ins.urgency = 0.40f; ins.reward = 0.60f; ins.blockTimeout = 0.0f;
+        ins.done.set = kFlagMissionDone; ins.fail.set = StratFlag::Incapacitated;
+        StratTaskSpec s[2];
+        s[0].kind = kTaskAssault; s[0].estTime = 150.0f; s[0].exposure = 0.7f; s[0].successProb = 0.80f; s[0].resourceCost = 0.30f;
+        s[1].kind = kTaskAdvance; s[1].estTime = 45.0f; s[1].exposure = 0.3f; s[1].successProb = 0.90f; s[1].resourceCost = 0.05f;
+        Ensure(kObjMission, ins, s, 2);
+    }
+    missionLive = Live(kObjMission) && m_brain.GetObjectiveInfo(m_ids[kObjMission - 1], ms, me, mstep, mprogress);
+    if (missionLive && f.extracting && mstep < 1) m_brain.ReportTaskResult(m_ids[kObjMission - 1], true);     // the objective is met: the way out is the task now
+
+    {   // survival emergency: Critical, cannot be interrupted, waits until the emergency passes
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::Critical; ins.objectiveKind = kObjRetreat;
+        ins.importance = 0.95f; ins.urgency = 1.0f; ins.reward = 0.2f; ins.interruptible = false; ins.blockTimeout = 0.0f;
+        ins.pre.set = StratFlag::InPursuit; ins.done.clear = StratFlag::InPursuit;
+        StratTaskSpec s; s.kind = kTaskRetreat; s.estTime = 25.0f; s.exposure = 0.2f; s.survivalBenefit = 1.0f; s.successProb = 0.7f; s.minPriority = StratPriority::Critical;
+        Ensure(kObjRetreat, ins, &s, 1);
+    }
+    {   // badly hurt: healing outranks the mission
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjHealCritical;
+        ins.importance = 0.9f; ins.urgency = 0.9f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagHealCritical; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagHealCritical;
+        StratTaskSpec s; s.kind = kTaskHeal; s.estTime = 30.0f; s.exposure = 0.4f; s.survivalBenefit = 1.0f; s.successProb = 0.85f;
+        Ensure(kObjHealCritical, ins, &s, 1);
+    }
+    {   // dry: no weapon has ammunition, so supplies come before everything but survival
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjResupplyDry;
+        ins.importance = 0.85f; ins.urgency = 0.85f; ins.reward = 0.4f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagDry; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagDry;
+        StratTaskSpec s; s.kind = kTaskResupply; s.estTime = 40.0f; s.exposure = 0.5f; s.survivalBenefit = 0.7f; s.successProb = 0.8f;
+        Ensure(kObjResupplyDry, ins, &s, 1);
+    }
+    {   // moderately hurt: below the mission, above collecting
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Medium; ins.objectiveKind = kObjHeal;
+        ins.importance = 0.6f; ins.urgency = 0.5f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagHealWanted; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagHealWanted;
+        StratTaskSpec s; s.kind = kTaskHeal; s.estTime = 30.0f; s.exposure = 0.4f; s.survivalBenefit = 0.7f; s.successProb = 0.85f;
+        Ensure(kObjHeal, ins, &s, 1);
+    }
+    {   // running low on ammunition
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Medium; ins.objectiveKind = kObjResupply;
+        ins.importance = 0.55f; ins.urgency = 0.4f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagResupplyWanted; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagResupplyWanted;
+        StratTaskSpec s; s.kind = kTaskResupply; s.estTime = 40.0f; s.exposure = 0.5f; s.successProb = 0.8f;
+        Ensure(kObjResupply, ins, &s, 1);
+    }
+    {   // useful pick-ups (keys, armour, grenades)
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Low; ins.objectiveKind = kObjCollect;
+        ins.importance = 0.5f; ins.urgency = 0.3f; ins.reward = 0.4f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagCollectWanted; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagCollectWanted;
+        StratTaskSpec s; s.kind = kTaskCollect; s.estTime = 40.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjCollect, ins, &s, 1);
+    }
+    {   // nothing else to do: open ended exploration (no estimate, so it never "times out")
+        StratInstruction ins; ins.source = StratSource::MasterAI; ins.priority = StratPriority::Background; ins.objectiveKind = kObjExplore;
+        ins.importance = 0.3f; ins.urgency = 0.1f; ins.reward = 0.2f; ins.blockTimeout = 0.0f;
+        StratTaskSpec s; s.kind = kTaskExplore; s.estTime = 0.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjExplore, ins, &s, 1);
+    }
+
+    // ---- 4. decide ----
+    const StratDecision d = m_brain.Update(c, dt);
+    m_lastTask = d.objectiveId != 0 ? d.taskKind : 0;
+    m_lives = f.lives;
+
+    SoldierOrder o; o.valid = true; o.decision = d; o.threatLevel = d.threatLevel; o.response = d.response;
+    o.missionActive = missionLive;
+    switch (m_lastTask) {
+    case kTaskHeal: o.focus = SoldierFocus::Heal; break;
+    case kTaskResupply: o.focus = SoldierFocus::Resupply; break;
+    case kTaskCollect: o.focus = SoldierFocus::Collect; break;
+    case kTaskRetreat: o.focus = SoldierFocus::Retreat; break;
+    default: o.focus = SoldierFocus::Free; break;                                                            // assault, advance, defend, explore: the game's planner is not restricted
+    }
+    if (m_lastTask == kTaskRetreat) o.combat = SoldierCombatState::Retreating;
+    else if (m_lastTask == kTaskAdvance || f.extracting) o.combat = SoldierCombatState::Extracting;
+    else if (d.response == StratResponse::Defend || m_lastTask == kTaskDefend) o.combat = SoldierCombatState::Defending;
+    else if (f.visibleEnemies > 0 || rep.anyEngaged) o.combat = SoldierCombatState::Engaged;
+
+    // A newly recognised failure asks the game to drop its current goal.
+    if (d.failure == StratFailure::None) { m_seenFailure = StratFailure::None; m_seenFailObj = 0; }
+    else {
+        o.failure = d.failure; o.recovery = d.recovery;
+        if (d.failure != m_seenFailure || d.failureObjectiveId != m_seenFailObj) { o.replan = d.recovery != StratRecovery::HoldCommitment && d.recovery != StratRecovery::None; m_seenFailure = d.failure; m_seenFailObj = d.failureObjectiveId; }
+    }
+    if (!m_path.empty()) m_brain.GetLearning()->AutosaveIfDue(m_path, m_clock, 30.0f);
+    return o;
+}
+
+//==============================================================================
+// SIALS Phase 6 - predictive intelligence
+//==============================================================================
+// What to expect if the agent commits to this objective's current task now. With no learned data and no route memory the success
+// estimate equals the plan's own figure, so prediction only changes decisions when it has something to add.
+StratPrediction AIStrategyManager::Predict(const StratObjective& o, const StratContext& ctx) const {
+    const StratTaskSpec& s = o.steps[o.current];
+    StratPrediction p; p.valid = true; p.objectiveId = o.ins.id; p.objectiveKind = o.ins.objectiveKind;
+    const float rt = StratClamp01(o.ins.riskTolerance + m_mod.riskShift);
+    float success = StratClamp01(s.successProb * (1.0f - 0.5f * ctx.threat * (1.0f - rt)));          // danger lowers the odds unless the agent is bold
+
+    // What this agent has learned about this kind of objective (attempts, wins, average time and resources), trusted by experience.
+    float learnedTime = 0, learnedRes = 0, trust = 0;
+    if (m_row.valid) for (int i = 0; i < kStratQActions; ++i) if (m_row.kinds[i] == o.ins.objectiveKind) {
+        const float attempts = static_cast<float>(m_row.attempts[i]);
+        if (attempts > 0.0f) {
+            trust = attempts / (attempts + 5.0f) * m_cfg.predictionBlend;
+            success = success * (1.0f - trust) + m_row.successRate[i] * trust;
+            learnedTime = m_row.avgTime[i]; learnedRes = m_row.avgResource[i];
+        }
+        break;
+    }
+
+    // Is the target reachable? A remembered blocked route near it, or repeated failed attempts, make success less likely.
+    float tx = 0, tz = 0; bool haveTarget = false;
+    if (s.hasTarget) { tx = s.x; tz = s.z; haveTarget = true; } else if (o.ins.hasTarget) { tx = o.ins.x; tz = o.ins.z; haveTarget = true; }
+    float nav = 1.0f;
+    if (haveTarget && m_mem.IsBlocked(tx, tz, 8.0f, m_time)) nav *= 0.5f;
+    nav *= (std::max)(0.3f, 1.0f - 0.15f * static_cast<float>(o.retries));
+    p.navFeasibility = nav; p.successProb = StratClamp01(success * nav);
+
+    // Time and resources of the rest of the objective, with the learned averages blended in.
+    float later = 0, laterRes = 0;
+    for (int i = o.current + 1; i < o.stepCount; ++i) { later += o.steps[i].estTime; laterRes += o.steps[i].resourceCost; }
+    p.stepTime = s.estTime * (1.0f - o.progress);
+    p.completionTime = p.stepTime + later;
+    p.expectedResource = StratClamp01(s.resourceCost * (1.0f - o.progress) + laterRes);
+    if (learnedTime > 0.0f) p.completionTime = p.completionTime * (1.0f - trust) + learnedTime * trust;
+    if (learnedRes > 0.0f) p.expectedResource = StratClamp01(p.expectedResource * (1.0f - trust) + learnedRes * trust);
+
+    // Damage, interruptions and the cost to everything else that is waiting.
+    p.expectedDamage = StratClamp01(ctx.threat * s.exposure * (1.2f - rt));
+    int higherPending = 0; float others = 0;
+    const int myRank = StratRank(EffectivePriority(o));
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        const StratObjective& q = m_obj[i];
+        if (!q.used || q.ins.id == o.ins.id || q.externalHold || !(IsCandidateState(q.state) || q.state == StratTaskState::Blocked)) continue;
+        if (IsCandidateState(q.state)) {
+            others += q.ins.importance * q.ins.urgency;
+            if (StratRank(EffectivePriority(q)) > myRank) ++higherPending;
+        }
+    }
+    const float interruptRate = StratClamp01(o.interruptLeaky / static_cast<float>((std::max)(1, m_cfg.interruptLimit)));
+    p.interruptProb = StratClamp01(0.4f * interruptRate + 0.4f * ctx.threat + 0.2f * (std::min)(1.0f, static_cast<float>(higherPending) / 3.0f));
+    p.withinHorizon = (std::min)(1.0f, m_cfg.predictionHorizon / (std::max)(1.0f, p.completionTime));
+    p.impactOnOthers = StratClamp01(0.5f * others * (std::min)(1.0f, p.completionTime / (std::max)(1.0f, m_cfg.predictionHorizon)));
+    p.expectedReward = o.ins.reward * p.successProb;
+    p.value = (p.expectedReward - 0.5f * p.expectedDamage - 0.3f * p.expectedResource) * p.withinHorizon;
+    return p;
+}
+
+bool AIStrategyManager::PredictObjective(uint32_t id, StratPrediction& out) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const int i = FindSlot(id);
+    if (i < 0 || IsTerminal(m_obj[i].state)) return false;
+    out = Predict(m_obj[i], m_ctx);
+    return true;
+}
+
+int AIStrategyManager::PredictAll(StratPrediction* out, int capacity) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < kStratMaxObjectives && n < capacity; ++i)
+        if (m_obj[i].used && !IsTerminal(m_obj[i].state)) out[n++] = Predict(m_obj[i], m_ctx);
+    return n;
+}
+
+//==============================================================================
+// SIALS Phase 6 - team coordination
+//==============================================================================
+AITeamCoordinator::AITeamCoordinator() {}
+
+bool AITeamCoordinator::AddMember(uint32_t id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (id == 0) return false;
+    for (const MemberRec& m : m_member) if (m.used && m.id == id) return true;
+    for (MemberRec& m : m_member) if (!m.used) { m = MemberRec(); m.used = true; m.id = id; m.cursor = m_seq; return true; }       // a new member reads only what is shared from now on
+    return false;
+}
+
+void AITeamCoordinator::RemoveMember(uint32_t id) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (MemberRec& m : m_member) if (m.used && m.id == id) m = MemberRec();
+    for (ClaimRec& c : m_claim) if (c.used && c.member == id) c = ClaimRec();                     // its claims and assignments go back to the pool
+    for (AssignRec& a : m_assign) if (a.used && a.member == id) a = AssignRec();
+}
+
+int AITeamCoordinator::MemberCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    int n = 0; for (const MemberRec& m : m_member) if (m.used) ++n;
+    return n;
+}
+
+void AITeamCoordinator::UpdateMember(uint32_t id, float x, float z, float health01, float load01, float now) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (MemberRec& m : m_member) if (m.used && m.id == id) {
+        m.x = x; m.z = z; m.hasPos = std::isfinite(x + z); m.health = StratClamp01(StratSane(health01, 1.0f)); m.load = StratClamp01(StratSane(load01, 0.0f)); m.seen = now;
+        return;
+    }
+}
+
+// How long (seconds) shared information stays useful.
+float AITeamCoordinator::Lifetime(TeamMessageKind k) {
+    static const float t[] = { 8.0f, 15.0f, 60.0f, 30.0f, 10.0f, 30.0f, 30.0f };
+    const int i = static_cast<int>(k); return (i >= 0 && i < 7) ? t[i] : 10.0f;
+}
+
+void AITeamCoordinator::Share(const TeamMessage& message) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!std::isfinite(message.x + message.y + message.z + message.value + message.time)) return;
+    TeamMessage m = message; m.confidence = StratClamp01(StratSane(m.confidence, 1.0f));
+    const int slot = static_cast<int>(m_seq % kTeamMaxMessages);                               // a ring: the oldest message is overwritten
+    m_msg[slot] = m; ++m_seq; m_msgSeq[slot] = m_seq; if (m_msgCount < kTeamMaxMessages) ++m_msgCount;
+    if (m.kind == TeamMessageKind::Observation || m.kind == TeamMessageKind::Threat) {          // the merged picture: one entry per entity, the newest / most confident wins
+        int free = -1, same = -1;
+        for (int i = 0; i < kTeamMaxObservations; ++i) { if (!m_obsUsed[i]) { if (free < 0) free = i; } else if (m_obs[i].id == m.id) { same = i; break; } }
+        if (same >= 0) { if (m.time >= m_obs[same].time || m.confidence >= m_obs[same].confidence) m_obs[same] = m; }
+        else if (free >= 0) { m_obs[free] = m; m_obsUsed[free] = true; }
+        else { int weakest = 0; for (int i = 1; i < kTeamMaxObservations; ++i) if (m_obs[i].time < m_obs[weakest].time) weakest = i; m_obs[weakest] = m; }
+    }
+}
+
+int AITeamCoordinator::Poll(uint32_t member, float now, float minConfidence, TeamMessage* out, int capacity) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    MemberRec* me = nullptr; for (MemberRec& m : m_member) if (m.used && m.id == member) me = &m;
+    if (!me || !out || capacity <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < kTeamMaxMessages && n < capacity; ++i) {                               // slot order is not time order, so pick by sequence
+        if (m_msgSeq[i] == 0 || m_msgSeq[i] <= me->cursor || m_msg[i].source == member) continue;
+        TeamMessage m = m_msg[i];
+        m.confidence *= std::exp(-(std::max)(0.0f, now - m.time) / Lifetime(m.kind));
+        if (m.confidence >= minConfidence) out[n++] = m;
+    }
+    me->cursor = m_seq;
+    return n;
+}
+
+int AITeamCoordinator::KnownObservations(float now, float minConfidence, TeamMessage* out, int capacity) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < kTeamMaxObservations && n < capacity; ++i) {
+        if (!m_obsUsed[i]) continue;
+        TeamMessage m = m_obs[i];
+        m.confidence *= std::exp(-(std::max)(0.0f, now - m.time) / Lifetime(m.kind));
+        if (m.confidence >= minConfidence) out[n++] = m;
+    }
+    return n;
+}
+
+bool AITeamCoordinator::Claim(uint32_t key, uint32_t member, float now, float ttl) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (key == 0) return true;
+    int free = -1;
+    for (int i = 0; i < kTeamMaxClaims; ++i) {
+        ClaimRec& c = m_claim[i];
+        if (c.used && c.key == key) {
+            if (c.until > now && c.member != member) return false;                            // somebody else is already on it
+            c.member = member; c.until = now + ttl; return true;
+        }
+        if (free < 0 && (!c.used || c.until <= now)) free = i;
+    }
+    if (free < 0) return false;
+    m_claim[free].used = true; m_claim[free].key = key; m_claim[free].member = member; m_claim[free].until = now + ttl;
+    return true;
+}
+
+void AITeamCoordinator::Release(uint32_t key, uint32_t member) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (ClaimRec& c : m_claim) if (c.used && c.key == key && c.member == member) c = ClaimRec();
+}
+
+uint32_t AITeamCoordinator::Claimant(uint32_t key, float now) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const ClaimRec& c : m_claim) if (c.used && c.key == key && c.until > now) return c.member;
+    return 0;
+}
+
+// The best placed member: close to the work, healthy and not overloaded. Distance is only known for members that reported a position.
+uint32_t AITeamCoordinator::Assign(const TeamTask& task, float now) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const ClaimRec& c : m_claim) if (c.used && c.key == task.key && c.until > now) return 0;      // already being done
+    const MemberRec* best = nullptr; float bestScore = 1.0e30f;
+    for (const MemberRec& m : m_member) {
+        if (!m.used || m.load >= 0.95f || m.health < 0.2f) continue;
+        const float dist = (task.hasTarget && m.hasPos) ? std::hypot(m.x - task.x, m.z - task.z) : 0.0f;
+        const float score = dist / 100.0f + 1.5f * m.load + 0.5f * (1.0f - m.health);
+        if (score < bestScore) { bestScore = score; best = &m; }
+    }
+    if (!best) return 0;
+    int slot = -1; for (int i = 0; i < kTeamMaxAssignments; ++i) if (!m_assign[i].used) { slot = i; break; }
+    int claim = -1; for (int i = 0; i < kTeamMaxClaims; ++i) if (!m_claim[i].used || m_claim[i].until <= now) { claim = i; break; }
+    if (slot < 0 || (claim < 0 && task.key != 0)) return 0;
+    m_assign[slot].used = true; m_assign[slot].member = best->id; m_assign[slot].task = task;
+    if (task.key != 0) { m_claim[claim].used = true; m_claim[claim].key = task.key; m_claim[claim].member = best->id; m_claim[claim].until = now + 60.0f; }
+    return best->id;
+}
+
+int AITeamCoordinator::PollAssignments(uint32_t member, TeamTask* out, int capacity) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    int n = 0;
+    for (AssignRec& a : m_assign) if (a.used && a.member == member && n < capacity) { out[n++] = a.task; a = AssignRec(); }
+    return n;
+}
+
+void AITeamCoordinator::Tick(float now) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (ClaimRec& c : m_claim) if (c.used && c.until <= now) c = ClaimRec();
+    for (int i = 0; i < kTeamMaxObservations; ++i)
+        if (m_obsUsed[i] && m_obs[i].confidence * std::exp(-(std::max)(0.0f, now - m_obs[i].time) / Lifetime(m_obs[i].kind)) < 0.05f) m_obsUsed[i] = false;
+}
+
+//------------------------------------------------------------------------------
+// Manager side of the team
+//------------------------------------------------------------------------------
+void AIStrategyManager::AttachTeam(AITeamCoordinator* team, uint32_t memberId) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_team = team; m_memberId = memberId;
+    if (m_team) m_team->AddMember(memberId);
+}
+AITeamCoordinator* AIStrategyManager::GetTeam() const { std::lock_guard<std::mutex> lock(m_mutex); return m_team; }
+
+void AIStrategyManager::ShareToTeam(TeamMessageKind kind, int id, float x, float y, float z, float value, float confidence) {
+    if (!m_team) return;
+    TeamMessage m; m.kind = kind; m.source = m_memberId; m.time = m_time; m.confidence = confidence; m.id = id; m.x = x; m.y = y; m.z = z; m.value = value;
+    m_team->Share(m);
+}
+
+// Once a second: report this member's state, read what the others shared and fold it into this agent's own memory.
+// Information from others is trusted less than own perception (teamTrust) and keeps its fading confidence.
+void AIStrategyManager::SyncTeam() {
+    if (!m_team) return;
+    int live = 0; for (const StratObjective& o : m_obj) if (o.used && !IsTerminal(o.state)) ++live;
+    m_team->UpdateMember(m_memberId, m_ctx.x, m_ctx.z, m_ctx.health, static_cast<float>(live) / static_cast<float>(kStratMaxObjectives), m_time);
+    m_team->Tick(m_time);
+    m_resShareT -= 1.0f;
+    if (m_ctx.resources < 0.25f && m_resShareT <= 0.0f) { ShareToTeam(TeamMessageKind::Resource, 0, m_ctx.x, 0, m_ctx.z, m_ctx.resources, 1.0f); m_resShareT = 10.0f; }      // "I am nearly out"
+    TeamMessage in[16];
+    const int n = m_team->Poll(m_memberId, m_time, 0.1f, in, 16);
+    for (int i = 0; i < n; ++i) {
+        const TeamMessage& m = in[i]; const float conf = m.confidence * m_cfg.teamTrust;
+        switch (m.kind) {
+        case TeamMessageKind::Navigation: m_mem.Remember(StratMemoryKind::BlockedRoute, 100000 + static_cast<int>(m.source) * 64 + m.id, m.x, m.y, m.z, m.value, conf, 1.0f, m_time); break;
+        case TeamMessageKind::Observation: case TeamMessageKind::Threat: m_mem.Remember(StratMemoryKind::Encounter, m.id, m.x, m.y, m.z, m.value, conf, 0.8f, m_time); break;
+        case TeamMessageKind::Assistance: m_mem.Remember(StratMemoryKind::Target, 200000 + static_cast<int>(m.source), m.x, m.y, m.z, m.value, conf, 1.0f, m_time); break;
+        default: break;
+        }
+    }
+}
+
+// Turn the tasks the coordinator assigned to this member into ordinary instructions (source Squad): they compete on priority like any
+// other objective, so the agent can still react to what is in front of it. Returns how many were accepted.
+int AIStrategyManager::ApplyTeamAssignments() {
+    AITeamCoordinator* team; uint32_t member;
+    { std::lock_guard<std::mutex> lock(m_mutex); team = m_team; member = m_memberId; }
+    if (!team) return 0;
+    TeamTask tasks[8];
+    const int n = team->PollAssignments(member, tasks, 8);
+    int accepted = 0;
+    for (int i = 0; i < n; ++i) {
+        const TeamTask& t = tasks[i];
+        StratInstruction ins; ins.source = StratSource::Squad; ins.priority = t.priority; ins.objectiveKind = t.objectiveKind; ins.hasTarget = t.hasTarget; ins.x = t.x; ins.z = t.z;
+        ins.lifetime = t.lifetime; ins.importance = t.importance; ins.teamKey = t.key; ins.blockTimeout = 0.0f;
+        StratTaskSpec s; s.kind = t.taskKind; s.hasTarget = t.hasTarget; s.x = t.x; s.z = t.z; s.estTime = 60.0f;
+        if (SubmitInstruction(ins, &s, 1).ack != StratAck::Rejected) ++accepted;
+    }
+    return accepted;
+}
+
+//==============================================================================
+// SIALS Phase 6 - Space Explorer profile (AISpaceBrain)
+//==============================================================================
+AISpaceBrain::AISpaceBrain() : m_brain(StratGame::SpaceExplorer) {
+    // Space is large and ships drift: the no-movement check is very patient and measured in hundreds of metres.
+    StratConfig cfg = AIStrategyManager::DefaultConfig(StratGame::SpaceExplorer);
+    cfg.noMoveTime = 20.0f; cfg.moveEpsilon = 50.0f; cfg.timeoutFactor = 4.0f;
+    m_brain.Configure(cfg);
+}
+AISpaceBrain::~AISpaceBrain() { Flush(); }
+
+StratPersonality AISpaceBrain::PersonalityFor(int shipProfile) {
+    static const StratArchetype byProfile[4] = { StratArchetype::Adaptive, StratArchetype::Cautious, StratArchetype::Aggressive, StratArchetype::Disciplined };
+    const int c = (std::min)((std::max)(shipProfile, 0), 3);
+    return StratPersonality::Varied(byProfile[c], static_cast<uint32_t>(c * 29 + 7), 0.05f);
+}
+void AISpaceBrain::SetStorageFolder(const std::string& folder) {
+    m_dir = folder; if (!m_dir.empty() && m_dir.back() != '/' && m_dir.back() != '\\') m_dir += '/';
+    m_profile = -1;
+}
+void AISpaceBrain::Flush() { StratLearningStore* st = m_brain.GetLearning(); if (st && !m_path.empty() && st->IsDirty()) st->Save(m_path); }
+void AISpaceBrain::Configure(int shipProfile, int faction, int band) {
+    if (shipProfile == m_profile && faction == m_faction && band == m_band) return;
+    Flush();
+    m_profile = shipProfile; m_faction = faction; m_band = band;
+    m_brain.SetPersonality(PersonalityFor(shipProfile));
+    m_brain.SetLearningScope(static_cast<uint32_t>(shipProfile + 1), static_cast<uint32_t>((std::max)(faction, 0)), band);
+    m_path.clear();
+    if (m_dir.empty()) return;
+    StratLearningStore* st = m_brain.GetLearning();
+    m_path = m_dir + st->DefaultFilename();
+    const StratLoadResult r = st->Load(m_path);
+    if (r != StratLoadResult::Ok && r != StratLoadResult::FileMissing) {
+        debug.logLevelMessage(LogLevel::LOG_WARNING, std::wstring(L"[MasterAI][Learning] Space Explorer learning file rejected: ") + StratLearningStore::LoadResultName(r));
+        std::error_code ec; std::filesystem::rename(m_path, m_path + ".rejected", ec);
+    }
+}
+void AISpaceBrain::OnNewRun() {
+    m_brain.Reset();
+    for (int i = 0; i < 6; ++i) { m_ids[i] = 0; m_resubmitAt[i] = 0; }
+    m_jobsDone = -1; m_lastTask = 0; m_seenFailure = StratFailure::None; m_seenFailObj = 0;
+}
+bool AISpaceBrain::Live(int kind) {
+    StratTaskState st; StratEnd end; int step; float progress;
+    const uint32_t id = m_ids[kind - 1];
+    if (id == 0 || !m_brain.GetObjectiveInfo(id, st, end, step, progress)) return false;
+    return st != StratTaskState::Completed && st != StratTaskState::Failed && st != StratTaskState::Cancelled;
+}
+void AISpaceBrain::Ensure(int kind, const StratInstruction& ins, const StratTaskSpec* steps, int stepCount) {
+    if (Live(kind) || m_clock < m_resubmitAt[kind - 1]) return;
+    m_ids[kind - 1] = m_brain.SubmitInstruction(ins, steps, stepCount).id;
+    m_resubmitAt[kind - 1] = m_clock + 0.5f;
+}
+
+SpaceOrder AISpaceBrain::StepFull(const SpaceFacts& f, float dt) {
+    using namespace SpaceStrat;
+    m_clock += (dt > 0.0f && dt < 0.5f) ? dt : 0.0f;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    const StratThreatReport rep = m_brain.AssessThreats(f.hostiles, f.hostileCount, false);
+
+    StratContext c;
+    const float health = clamp01(0.7f * f.hull01 + 0.3f * f.shield01);
+    const bool needsRepair = f.haveHaven && (f.hull01 < 0.40f || (f.hull01 < 0.65f && f.shield01 < 0.15f));
+    if (rep.overallLevel >= 5) c.flags |= StratFlag::InPursuit;                                  // a survival emergency: retreat (Critical)
+    if (f.hasJob) c.flags |= kFlagHasJob;
+    if (f.wantsWork) c.flags |= kFlagWantsWork;
+    if (f.canExplore) c.flags |= kFlagCanExplore;
+    if (needsRepair) c.flags |= kFlagNeedsRepair;
+    c.threat = clamp01(0.12f * static_cast<float>((std::min)(f.hostileCount, 6)) + (f.missileInbound ? 0.3f : 0.0f));
+    c.health = health; c.resources = clamp01(0.5f * f.energy01 + 0.5f * (std::min)(static_cast<float>(f.missiles) / 6.0f, 1.0f));
+    c.hasPosition = true; c.x = f.x; c.z = f.z;
+    c.expectMoving = !f.holding && (m_lastTask == kTaskJob || m_lastTask == kTaskSeekWork || m_lastTask == kTaskExplore || m_lastTask == kTaskRepair || m_lastTask == kTaskRetreat);
+
+    // The accepted job: travel, then work once its work is here. A vanished job whose completed count went up is a finished job.
+    StratTaskState js = StratTaskState::Pending; StratEnd je = StratEnd::None; int jstep = 0; float jprogress = 0;
+    bool jobLive = Live(kObjJob) && m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress);
+    if (f.hasJob) {
+        StratInstruction ins; ins.source = StratSource::Mission; ins.priority = StratPriority::High; ins.objectiveKind = kObjJob;
+        ins.importance = 0.7f; ins.urgency = 0.4f; ins.reward = 0.6f; ins.blockTimeout = 0.0f;
+        StratTaskSpec s[2];
+        s[0].kind = kTaskJob; s[0].estTime = 240.0f; s[0].exposure = 0.5f; s[0].successProb = 0.85f; s[0].resourceCost = 0.10f;
+        s[1].kind = kTaskJob; s[1].estTime = 180.0f; s[1].exposure = 0.6f; s[1].successProb = 0.80f; s[1].resourceCost = 0.20f;
+        Ensure(kObjJob, ins, s, 2);
+        jobLive = Live(kObjJob) && m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress);
+        if (jobLive && f.jobWorkHere && jstep < 1) m_brain.ReportTaskResult(m_ids[kObjJob - 1], true);
+    } else if (jobLive) {
+        if (m_jobsDone >= 0 && f.jobsCompleted > m_jobsDone) { for (int guard = 0; guard < kStratMaxSteps && jobLive; ++guard) { m_brain.ReportTaskResult(m_ids[kObjJob - 1], true); jobLive = m_brain.GetObjectiveInfo(m_ids[kObjJob - 1], js, je, jstep, jprogress) && js != StratTaskState::Completed; } }
+        else m_brain.CancelInstruction(m_ids[kObjJob - 1]);
+        m_ids[kObjJob - 1] = 0; m_resubmitAt[kObjJob - 1] = 0; jobLive = false;
+    }
+    m_jobsDone = f.jobsCompleted;
+
+    {   // survival emergency: Critical, cannot be interrupted
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::Critical; ins.objectiveKind = kObjRetreat;
+        ins.importance = 0.95f; ins.urgency = 1.0f; ins.reward = 0.2f; ins.interruptible = false; ins.blockTimeout = 0.0f;
+        ins.pre.set = StratFlag::InPursuit; ins.done.clear = StratFlag::InPursuit;
+        StratTaskSpec s; s.kind = kTaskRetreat; s.estTime = 40.0f; s.exposure = 0.2f; s.survivalBenefit = 1.0f; s.successProb = 0.7f; s.minPriority = StratPriority::Critical;
+        Ensure(kObjRetreat, ins, &s, 1);
+    }
+    {   // damaged: a haven (station refit) before anything but survival
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjRepair;
+        ins.importance = 0.9f; ins.urgency = 0.8f; ins.reward = 0.3f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagNeedsRepair; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagNeedsRepair;
+        StratTaskSpec s; s.kind = kTaskRepair; s.estTime = 120.0f; s.exposure = 0.4f; s.survivalBenefit = 1.0f; s.successProb = 0.85f;
+        Ensure(kObjRepair, ins, &s, 1);
+    }
+    {   // look for work at a station
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Medium; ins.objectiveKind = kObjSeekWork;
+        ins.importance = 0.55f; ins.urgency = 0.3f; ins.reward = 0.5f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagWantsWork; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagWantsWork;
+        StratTaskSpec s; s.kind = kTaskSeekWork; s.estTime = 180.0f; s.exposure = 0.3f; s.successProb = 0.85f;
+        Ensure(kObjSeekWork, ins, &s, 1);
+    }
+    {   // explore unvisited places
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Low; ins.objectiveKind = kObjExplore;
+        ins.importance = 0.45f; ins.urgency = 0.2f; ins.reward = 0.4f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagCanExplore; ins.pre.clear = StratFlag::InPursuit;
+        StratTaskSpec s; s.kind = kTaskExplore; s.estTime = 0.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjExplore, ins, &s, 1);
+    }
+    {   // nothing else: patrol (open ended)
+        StratInstruction ins; ins.source = StratSource::MasterAI; ins.priority = StratPriority::Background; ins.objectiveKind = kObjPatrol;
+        ins.importance = 0.3f; ins.urgency = 0.1f; ins.reward = 0.2f; ins.blockTimeout = 0.0f;
+        StratTaskSpec s; s.kind = kTaskPatrol; s.estTime = 0.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjPatrol, ins, &s, 1);
+    }
+
+    const StratDecision d = m_brain.Update(c, dt);
+    m_lastTask = d.objectiveId != 0 ? d.taskKind : 0;
+    SpaceOrder o; o.valid = true; o.decision = d; o.threatLevel = d.threatLevel; o.response = d.response;
+    switch (m_lastTask) {
+    case kTaskJob:      o.focus = SpaceFocus::Job; o.jobScale = 1.5f; o.workScale = 0.4f; o.exploreScale = 0.2f; break;       // a job: stay on it, do not go exploring
+    case kTaskSeekWork: o.focus = SpaceFocus::SeekWork; o.jobScale = 1.0f; o.workScale = 1.6f; o.exploreScale = 0.5f; break;
+    case kTaskExplore:  o.focus = SpaceFocus::Explore; o.jobScale = 1.0f; o.workScale = 0.6f; o.exploreScale = 1.6f; break;
+    case kTaskRepair:   o.focus = SpaceFocus::Repair; o.jobScale = 0.5f; o.workScale = 0.3f; o.exploreScale = 0.0f; o.havenScale = 3.0f; break;
+    case kTaskRetreat:  o.focus = SpaceFocus::Retreat; o.jobScale = 0.5f; o.workScale = 0.3f; o.exploreScale = 0.0f; o.havenScale = 3.0f; break;
+    default: break;                                                                                                           // patrol: the pilot's own policy, unscaled
+    }
+    if (d.failure == StratFailure::None) { m_seenFailure = StratFailure::None; m_seenFailObj = 0; }
+    else {
+        o.failure = d.failure; o.recovery = d.recovery;
+        if (d.failure != m_seenFailure || d.failureObjectiveId != m_seenFailObj) { o.replan = d.recovery != StratRecovery::HoldCommitment && d.recovery != StratRecovery::None; m_seenFailure = d.failure; m_seenFailObj = d.failureObjectiveId; }
+    }
+    if (!m_path.empty()) m_brain.GetLearning()->AutosaveIfDue(m_path, m_clock, 30.0f);
+    return o;
+}
+
+//==============================================================================
+// SIALS Phase 6 - Neon Arena profile (AIArenaBrain)
+//==============================================================================
+AIArenaBrain::AIArenaBrain() : m_brain(StratGame::NeonArena) {
+    // The arena ship never stops for long; a long stall means it is pinned against something.
+    StratConfig cfg = AIStrategyManager::DefaultConfig(StratGame::NeonArena);
+    cfg.noMoveTime = 6.0f; cfg.moveEpsilon = 1.0f; cfg.timeoutFactor = 4.0f;
+    m_brain.Configure(cfg);
+    m_brain.SetPersonality(Personality());
+}
+AIArenaBrain::~AIArenaBrain() { Flush(); }
+StratPersonality AIArenaBrain::Personality() { return StratPersonality::Varied(StratArchetype::Adaptive, 5u, 0.03f); }
+void AIArenaBrain::SetStorageFolder(const std::string& folder) {
+    m_dir = folder; if (!m_dir.empty() && m_dir.back() != '/' && m_dir.back() != '\\') m_dir += '/';
+    m_band = -1;
+}
+void AIArenaBrain::Flush() { StratLearningStore* st = m_brain.GetLearning(); if (st && !m_path.empty() && st->IsDirty()) st->Save(m_path); }
+void AIArenaBrain::Configure(int waveBand) {
+    if (waveBand == m_band) return;
+    Flush();
+    m_band = waveBand;
+    m_brain.SetLearningScope(1u, 0u, waveBand);
+    m_path.clear();
+    if (m_dir.empty()) return;
+    StratLearningStore* st = m_brain.GetLearning();
+    m_path = m_dir + st->DefaultFilename();
+    const StratLoadResult r = st->Load(m_path);
+    if (r != StratLoadResult::Ok && r != StratLoadResult::FileMissing) {
+        debug.logLevelMessage(LogLevel::LOG_WARNING, std::wstring(L"[MasterAI][Learning] Neon Arena learning file rejected: ") + StratLearningStore::LoadResultName(r));
+        std::error_code ec; std::filesystem::rename(m_path, m_path + ".rejected", ec);
+    }
+}
+void AIArenaBrain::OnNewRun() {
+    m_brain.Reset();
+    for (int i = 0; i < 6; ++i) { m_ids[i] = 0; m_resubmitAt[i] = 0; }
+    m_waveId = 0; m_wave = -1; m_class = -1; m_lives = -1; m_lastTask = 0; m_bombCool = 0; m_seenFailure = StratFailure::None; m_seenFailObj = 0;
+}
+bool AIArenaBrain::Live(int kind) {
+    StratTaskState st; StratEnd end; int step; float progress;
+    const uint32_t id = m_ids[kind - 1];
+    if (id == 0 || !m_brain.GetObjectiveInfo(id, st, end, step, progress)) return false;
+    return st != StratTaskState::Completed && st != StratTaskState::Failed && st != StratTaskState::Cancelled;
+}
+void AIArenaBrain::Ensure(int kind, const StratInstruction& ins, const StratTaskSpec* steps, int stepCount) {
+    if (Live(kind) || m_clock < m_resubmitAt[kind - 1]) return;
+    m_ids[kind - 1] = m_brain.SubmitInstruction(ins, steps, stepCount).id;
+    m_resubmitAt[kind - 1] = m_clock + 0.5f;
+}
+
+ArenaOrder AIArenaBrain::StepFull(const ArenaFacts& f, float dt) {
+    using namespace ArenaStrat;
+    m_clock += (dt > 0.0f && dt < 0.5f) ? dt : 0.0f;
+    m_bombCool = (std::max)(0.0f, m_bombCool - ((dt > 0.0f && dt < 0.5f) ? dt : 0.0f));
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    const StratThreatReport rep = m_brain.AssessThreats(f.hostiles, f.hostileCount, false);
+    const bool died = m_lives >= 0 && f.lives < m_lives;
+
+    StratContext c;
+    const float health = clamp01(static_cast<float>(f.lives) / 3.0f);                          // lives are the arena ship's hit points
+    const bool pressure = f.crowd >= 3 || f.closestFoe < 3.5f || f.sniperCharging;
+    if (rep.overallLevel >= 5) c.flags |= StratFlag::InPursuit;                               // survival emergency
+    if (died) c.flags |= StratFlag::Incapacitated;                                            // fails the wave objective once, which teaches its cost
+    if (f.geomNear) c.flags |= kFlagGeomNear;
+    if (pressure) c.flags |= kFlagPressure;
+    if (f.objectiveDone) c.flags |= kFlagObjDone;
+    c.threat = clamp01(0.12f * static_cast<float>((std::min)(f.crowd, 6)) + (f.closestFoe < 3.5f ? 0.3f : 0.0f));
+    c.health = health; c.resources = clamp01(static_cast<float>(f.bombs) / 3.0f);
+    c.hasPosition = true; c.x = f.x; c.z = f.z; c.expectMoving = false;                       // the arena ship hovers and circles: movement is not a progress signal here
+
+    // The wave's objective (hunt / collect / survive). A new wave finishes the last one; losing a life fails it; a changed objective class replaces it.
+    StratTaskState ws = StratTaskState::Pending; StratEnd we = StratEnd::None; int wstep = 0; float wprogress = 0;
+    bool waveLive = m_waveId != 0 && m_brain.GetObjectiveInfo(m_waveId, ws, we, wstep, wprogress) && ws != StratTaskState::Completed && ws != StratTaskState::Failed && ws != StratTaskState::Cancelled;
+    if (m_wave != f.wave || m_class != f.objectiveClass) {
+        if (waveLive) {
+            if (m_wave >= 0 && f.wave > m_wave && !died) { m_brain.ReportTaskResult(m_waveId, true); }
+            else m_brain.CancelInstruction(m_waveId);
+        }
+        m_waveId = 0; m_wave = f.wave; m_class = f.objectiveClass; waveLive = false;
+    }
+    if (m_waveId != 0 && !waveLive) m_waveId = 0;                                               // it ended (done flag, a lost life): a fresh one follows
+    if (m_waveId == 0 && !f.objectiveDone && m_clock >= m_resubmitAt[0]) {
+        const int kind = f.objectiveClass == 1 ? kObjCollect : (f.objectiveClass == 2 ? kObjSurvive : kObjHunt);
+        const int task = f.objectiveClass == 1 ? kTaskCollect : (f.objectiveClass == 2 ? kTaskSurvive : kTaskHunt);
+        StratInstruction ins; ins.source = StratSource::Mission; ins.priority = StratPriority::High; ins.objectiveKind = kind;
+        ins.importance = 0.7f; ins.urgency = 0.4f; ins.reward = 0.6f; ins.blockTimeout = 0.0f;
+        ins.done.set = kFlagObjDone; ins.fail.set = StratFlag::Incapacitated;
+        StratTaskSpec s; s.kind = task; s.estTime = 120.0f; s.exposure = f.objectiveClass == 2 ? 0.3f : 0.7f; s.successProb = 0.8f;
+        m_waveId = m_brain.SubmitInstruction(ins, &s, 1).id; m_resubmitAt[0] = m_clock + 0.5f;
+    }
+    if (m_waveId != 0) m_brain.ReportProgress(m_waveId, f.objectiveProgress01);
+
+    {   // grab geoms that are close (always worth it)
+        StratInstruction ins; ins.source = StratSource::Agent; ins.priority = StratPriority::Medium; ins.objectiveKind = kObjGeoms;
+        ins.importance = 0.55f; ins.urgency = 0.4f; ins.reward = 0.4f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagGeomNear; ins.pre.clear = kFlagPressure; ins.done.clear = kFlagGeomNear;
+        StratTaskSpec s; s.kind = kTaskGeoms; s.estTime = 8.0f; s.exposure = 0.4f; s.successProb = 0.9f;
+        Ensure(kObjGeoms, ins, &s, 1);
+    }
+    {   // pressure: break away before anything else but an emergency
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::VeryHigh; ins.objectiveKind = kObjEvade;
+        ins.importance = 0.85f; ins.urgency = 0.9f; ins.reward = 0.2f; ins.blockTimeout = 0.0f;
+        ins.pre.set = kFlagPressure; ins.pre.clear = StratFlag::InPursuit; ins.done.clear = kFlagPressure;
+        StratTaskSpec s; s.kind = kTaskEvade; s.estTime = 6.0f; s.exposure = 0.3f; s.survivalBenefit = 0.8f; s.successProb = 0.8f;
+        Ensure(kObjEvade, ins, &s, 1);
+    }
+    {   // emergency: Critical, cannot be interrupted
+        StratInstruction ins; ins.source = StratSource::Environment; ins.priority = StratPriority::Critical; ins.objectiveKind = kObjRetreat;
+        ins.importance = 0.95f; ins.urgency = 1.0f; ins.reward = 0.2f; ins.interruptible = false; ins.blockTimeout = 0.0f;
+        ins.pre.set = StratFlag::InPursuit; ins.done.clear = StratFlag::InPursuit;
+        StratTaskSpec s; s.kind = kTaskEvade; s.estTime = 8.0f; s.exposure = 0.2f; s.survivalBenefit = 1.0f; s.successProb = 0.7f; s.minPriority = StratPriority::Critical;
+        Ensure(kObjRetreat, ins, &s, 1);
+    }
+
+    const StratDecision d = m_brain.Update(c, dt);
+    m_lastTask = d.objectiveId != 0 ? d.taskKind : 0;
+    m_lives = f.lives;
+    ArenaOrder o; o.valid = true; o.decision = d; o.threatLevel = d.threatLevel; o.response = d.response;
+    switch (m_lastTask) {
+    case kTaskCollect: case kTaskGeoms: o.focus = ArenaFocus::Collect; break;
+    case kTaskSurvive: o.focus = ArenaFocus::Survive; break;
+    case kTaskEvade: o.focus = ArenaFocus::Evade; break;
+    default: o.focus = ArenaFocus::Hunt; break;
+    }
+    // Bombs: when crowded in beyond what this personality tolerates, or when in a survival emergency with enemies on top of it.
+    const StratPersonality p = m_brain.GetPersonality();
+    const int crowdLimit = (std::min)((std::max)(static_cast<int>(std::lround(5.0f + (p.aggression - 0.5f) * 4.0f - (p.caution - 0.5f) * 4.0f)), 3), 7);
+    if (f.bombs > 0 && m_bombCool <= 0.0f && (f.crowd >= crowdLimit || (rep.overallLevel >= 5 && f.closestFoe < 6.0f))) { o.bomb = true; m_bombCool = 1.5f; }
+    if (d.failure == StratFailure::None) { m_seenFailure = StratFailure::None; m_seenFailObj = 0; }
+    else {
+        o.failure = d.failure; o.recovery = d.recovery;
+        if (d.failure != m_seenFailure || d.failureObjectiveId != m_seenFailObj) { o.replan = d.recovery != StratRecovery::HoldCommitment && d.recovery != StratRecovery::None; m_seenFailure = d.failure; m_seenFailObj = d.failureObjectiveId; }
+    }
+    if (!m_path.empty()) m_brain.GetLearning()->AutosaveIfDue(m_path, m_clock, 30.0f);
+    return o;
+}
+
+//==============================================================================
+// SIALS Phase 7 - hybrid planning: GOAP search, HTN decomposition, behaviour trees
+//==============================================================================
+bool AIStrategicPlanner::SetActions(const StratAction* actions, int count) {
+    if (!actions || count < 0 || count > kPlanMaxActions) return false;
+    for (int i = 0; i < count; ++i) for (int j = i + 1; j < count; ++j) if (actions[i].id == actions[j].id) return false;       // ids are unique
+    for (int i = 0; i < count; ++i) m_action[i] = actions[i];
+    m_nActions = count; return true;
+}
+bool AIStrategicPlanner::SetMethods(const StratMethod* methods, int count) {
+    if (!methods || count < 0 || count > kPlanMaxMethods) return false;
+    for (int i = 0; i < count; ++i) if (methods[i].compound < 1 || methods[i].subCount < 0 || methods[i].subCount > kPlanMaxSubtasks) return false;
+    for (int i = 0; i < count; ++i) m_method[i] = methods[i];
+    m_nMethods = count; return true;
+}
+int AIStrategicPlanner::IndexOfId(int actionId) const { for (int i = 0; i < m_nActions; ++i) if (m_action[i].id == actionId) return i; return -1; }
+
+// GOAP: uniform cost search over the 32 bit world state. Each node is (state, cost, depth, parent, action); the open list is a plain scan over at
+// most `nodeBudget` nodes, so the work is bounded and nothing is allocated. Banned actions (by library index) are never used: that is how an
+// alternative plan is found after one has failed.
+StratPlan AIStrategicPlanner::PlanGoap(uint32_t flags, const StratCondition& goal, uint32_t bannedMask, int maxDepth, int nodeBudget) const {
+    StratPlan plan;
+    if (!goal.Defined() || m_nActions == 0) return plan;
+    struct Node { uint32_t state; float g; int depth, parent, action; bool closed; };
+    Node n[kPlanMaxNodes]; int count = 0;
+    maxDepth = (std::min)((std::max)(maxDepth, 1), kPlanMaxDepth); nodeBudget = (std::min)((std::max)(nodeBudget, 1), kPlanMaxNodes);
+    n[count++] = { flags, 0.0f, 0, -1, -1, false };
+    for (;;) {
+        int cur = -1; float best = 1.0e30f;                                                    // the cheapest open node
+        for (int i = 0; i < count; ++i) if (!n[i].closed && n[i].g < best) { best = n[i].g; cur = i; }
+        if (cur < 0) break;
+        n[cur].closed = true;
+        if (goal.Met(n[cur].state)) {
+            plan.found = true; plan.cost = n[cur].g; plan.nodes = count;
+            int chain[kPlanMaxDepth]; int len = 0;
+            for (int i = cur; n[i].parent >= 0 && len < kPlanMaxDepth; i = n[i].parent) chain[len++] = n[i].action;
+            for (int k = 0; k < len; ++k) { plan.actionIdx[k] = chain[len - 1 - k]; plan.actionId[k] = m_action[plan.actionIdx[k]].id; }
+            plan.count = len; return plan;
+        }
+        if (n[cur].depth >= maxDepth) continue;
+        for (int a = 0; a < m_nActions; ++a) {
+            if ((bannedMask & (1u << a)) || !m_action[a].pre.Met(n[cur].state)) continue;
+            const uint32_t next = (n[cur].state | m_action[a].effectSet) & ~m_action[a].effectClear;
+            if (next == n[cur].state) continue;                                                // an action that changes nothing is never useful
+            const float g = n[cur].g + (std::max)(0.01f, m_action[a].cost);
+            bool known = false;
+            for (int i = 0; i < count; ++i) if (n[i].state == next && n[i].g <= g) { known = true; break; }
+            if (known) continue;
+            if (count >= nodeBudget) { plan.budgetHit = true; continue; }
+            n[count++] = { next, g, n[cur].depth + 1, cur, a, false };
+        }
+    }
+    plan.nodes = count;
+    return plan;
+}
+
+// HTN: expand a compound task by trying its applicable methods in order of preference; a method fails when any subtask cannot be expanded
+// (then the next method is tried, restoring the state). Subtasks are primitive actions (id >= 0) or compound tasks (negative).
+bool AIStrategicPlanner::Expand(int task, uint32_t& flags, uint32_t banned, int depth, int maxDepth, StratPlan& out) const {
+    if (task >= 0) {
+        const int a = IndexOfId(task);
+        if (a < 0 || (banned & (1u << a)) || !m_action[a].pre.Met(flags) || out.count >= kPlanMaxDepth) return false;
+        out.actionIdx[out.count] = a; out.actionId[out.count] = m_action[a].id; ++out.count; out.cost += m_action[a].cost;
+        flags = (flags | m_action[a].effectSet) & ~m_action[a].effectClear;
+        return true;
+    }
+    if (depth >= maxDepth) return false;
+    int order[kPlanMaxMethods]; int n = 0;
+    for (int i = 0; i < m_nMethods; ++i) if (m_method[i].compound == -task) {
+        int p = n; while (p > 0 && m_method[order[p - 1]].preference < m_method[i].preference) { order[p] = order[p - 1]; --p; }
+        order[p] = i; ++n;
+    }
+    for (int k = 0; k < n; ++k) {
+        const StratMethod& m = m_method[order[k]];
+        if (!m.when.Met(flags)) continue;
+        const uint32_t savedFlags = flags; const int savedCount = out.count; const float savedCost = out.cost;
+        bool ok = true;
+        for (int s = 0; s < m.subCount && ok; ++s) ok = Expand(m.sub[s], flags, banned, depth + 1, maxDepth, out);
+        if (ok) return true;
+        flags = savedFlags; out.count = savedCount; out.cost = savedCost;                          // back out and try the next method
+    }
+    return false;
+}
+StratPlan AIStrategicPlanner::Decompose(int compound, uint32_t flags, uint32_t bannedMask, int maxDepth) const {
+    StratPlan plan;
+    if (compound < 1) return plan;
+    uint32_t state = flags;
+    plan.found = Expand(-compound, state, bannedMask, 0, (std::max)(maxDepth, 1), plan) && plan.count > 0;
+    if (!plan.found) { plan.count = 0; plan.cost = 0; }
+    return plan;
+}
+int AIStrategicPlanner::BuildSteps(const StratPlan& plan, StratTaskSpec* out, int capacity) const {
+    const int n = (std::min)(plan.count, capacity);
+    for (int i = 0; i < n; ++i) {
+        const StratAction& a = m_action[plan.actionIdx[i]];
+        out[i] = StratTaskSpec(); out[i].kind = a.taskKind; out[i].estTime = a.estTime; out[i].exposure = a.exposure; out[i].successProb = a.successProb; out[i].resourceCost = a.resourceCost;
+    }
+    return n;
+}
+
+int StratBehaviourTree::AddNode(const StratBtNode& node) {
+    if (m_n >= kBtMaxNodes || node.childCount < 0 || node.childCount > kBtMaxChildren) return -1;
+    m_node[m_n] = node; return m_n++;
+}
+StratBtStatus StratBehaviourTree::Tick(const StratContext& c, const StratDecision& d, StratBtAction action, void* user) const {
+    if (m_n == 0) return StratBtStatus::Succeeded;                                                  // an empty tree never objects
+    return Eval(0, c, d, action, user, 0);
+}
+StratBtStatus StratBehaviourTree::Eval(int index, const StratContext& c, const StratDecision& d, StratBtAction a, void* user, int depth) const {
+    if (index < 0 || index >= m_n || depth > 8) return StratBtStatus::Failure;
+    const StratBtNode& nd = m_node[index];
+    switch (nd.type) {
+    case StratBtType::Condition: return nd.cond.Met(c.flags) ? StratBtStatus::Succeeded : StratBtStatus::Failure;
+    case StratBtType::Action: return a ? a(user, nd.actionId, c, d) : StratBtStatus::Succeeded;
+    case StratBtType::Inverter: {
+        if (nd.childCount < 1) return StratBtStatus::Failure;
+        const StratBtStatus s = Eval(nd.child[0], c, d, a, user, depth + 1);
+        return s == StratBtStatus::Running ? s : (s == StratBtStatus::Succeeded ? StratBtStatus::Failure : StratBtStatus::Succeeded);
+    }
+    case StratBtType::Selector:                                                                   // the first child that does not fail
+        for (int i = 0; i < nd.childCount; ++i) { const StratBtStatus s = Eval(nd.child[i], c, d, a, user, depth + 1); if (s != StratBtStatus::Failure) return s; }
+        return StratBtStatus::Failure;
+    default:                                                                                      // Sequence: the first child that does not succeed
+        for (int i = 0; i < nd.childCount; ++i) { const StratBtStatus s = Eval(nd.child[i], c, d, a, user, depth + 1); if (s != StratBtStatus::Succeeded) return s; }
+        return StratBtStatus::Succeeded;
+    }
+}
+
+//==============================================================================
+// SIALS Phase 7 - manager: planning, replanning, optimisation, observations, config, external instructions, diagnostics
+//==============================================================================
+void AIStrategyManager::SetPlanner(const AIStrategicPlanner* planner) { std::lock_guard<std::mutex> lock(m_mutex); m_planner = planner; }
+
+// Plan a goal (GOAP) or a compound task (HTN) from the last known world flags and submit the resulting steps. The objective remembers its plan so
+// that, when its task keeps failing, it can look for ANOTHER way to the same goal (TryReplan) instead of simply failing.
+StratVerdict AIStrategyManager::SubmitGoal(const StratInstruction& in, const StratCondition& goal, int compound, int maxDepth) {
+    StratVerdict v;
+    const AIStrategicPlanner* planner; uint32_t flags; int depth, nodes;
+    { std::lock_guard<std::mutex> lock(m_mutex); planner = m_planner; flags = m_ctx.flags; depth = maxDepth > 0 ? maxDepth : m_cfg.planDepth; nodes = m_cfg.planNodeBudget; }
+    if (!planner) { v.reason = StratReject::Invalid; return v; }
+    const StratPlan plan = compound > 0 ? planner->Decompose(compound, flags, 0, depth) : planner->PlanGoap(flags, goal, 0, depth, nodes);
+    if (!plan.found || plan.count == 0) {
+        std::lock_guard<std::mutex> lock(m_mutex); ++m_stats.rejected; Log(L"Planner", L"No plan reaches the goal"); v.reason = StratReject::Invalid; return v;
+    }
+    StratTaskSpec steps[kPlanMaxDepth]; const int n = planner->BuildSteps(plan, steps, kPlanMaxDepth);
+    StratInstruction ins = in; if (goal.Defined()) ins.done = goal;
+    v = SubmitInstruction(ins, steps, n);
+    if (v.ack != StratAck::Rejected) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const int i = FindSlot(v.id);
+        if (i >= 0) { StratObjective& o = m_obj[i]; o.planned = true; o.compound = compound; o.planCount = n; for (int k = 0; k < n; ++k) o.planIdx[k] = static_cast<int8_t>(plan.actionIdx[k]); }
+        Log(L"Planner", L"Plan of " + std::to_wstring(n) + L" tasks selected for objective " + std::to_wstring(v.id) + L" (cost " + std::to_wstring(plan.cost) + L")");
+    }
+    return v;
+}
+
+// A planned objective whose task keeps failing: exclude the action that failed and look for an alternative plan within the planning budget.
+// A new plan replaces the remaining tasks; no alternative means the objective fails as before.
+bool AIStrategyManager::TryReplan(int index) {
+    StratObjective& o = m_obj[index];
+    if (!o.planned || !m_planner || o.replans >= m_cfg.maxReplans) return false;
+    if (o.current < o.planCount && o.planIdx[o.current] >= 0) o.banned |= 1u << o.planIdx[o.current];
+    Log(L"Planner", L"Evaluating alternative plans for objective " + std::to_wstring(o.ins.id));
+    const StratPlan plan = o.compound > 0 ? m_planner->Decompose(o.compound, m_ctx.flags, o.banned, m_cfg.planDepth)
+                                          : m_planner->PlanGoap(m_ctx.flags, o.ins.done, o.banned, m_cfg.planDepth, m_cfg.planNodeBudget);
+    if (!plan.found || plan.count == 0) { Log(L"Planner", L"No alternative plan"); return false; }
+    StratTaskSpec steps[kPlanMaxDepth]; const int n = m_planner->BuildSteps(plan, steps, kPlanMaxDepth);
+    for (int i = 0; i < n; ++i) { o.steps[i] = steps[i]; o.stepState[i] = StratTaskState::Pending; o.planIdx[i] = static_cast<int8_t>(plan.actionIdx[i]); }
+    o.stepCount = n; o.planCount = n; o.current = 0; o.progress = 0; o.stepExecuted = 0; o.stepStarted = false; o.retries = 0;
+    o.stepState[0] = StratTaskState::Ready; o.state = StratTaskState::Ready; ++o.replans; ++m_stats.replans;
+    for (uint8_t& fc : o.failureCount) fc = 0;
+    Log(L"Planner", L"Selected replacement plan of " + std::to_wstring(n) + L" tasks");
+    m_replan.store(true);
+    return true;
+}
+
+void AIStrategyManager::SetBehaviourTree(const StratBehaviourTree* tree, StratBtAction action, void* user) {
+    std::lock_guard<std::mutex> lock(m_mutex); m_bt = tree; m_btAction = action; m_btUser = user;
+}
+void AIStrategyManager::SetLod(StratLod lod) { std::lock_guard<std::mutex> lock(m_mutex); m_lod = lod; }
+StratLod AIStrategyManager::GetLod() const { std::lock_guard<std::mutex> lock(m_mutex); return m_lod; }
+void AIStrategyManager::SetBudget(StratEvalBudget* budget) { std::lock_guard<std::mutex> lock(m_mutex); m_budget = budget; }
+size_t AIStrategyManager::MemoryBytes() const { return sizeof(*this); }     // everything is fixed size: objectives, memory, the manager's own learning store
+
+// Observations of the environment (what is known, where, when, how sure, visible or not, what happened around it).
+void AIStrategyManager::Observe(const StratObservation& obs) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    StratMemoryEntry e; e.kind = StratMemoryKind::Observation; e.id = obs.id; e.x = obs.x; e.y = obs.y; e.z = obs.z;
+    e.confidence = obs.confidence; e.relevance = 1.0f; e.time = obs.time < 0.0f ? m_time : obs.time;
+    e.classification = static_cast<uint8_t>(obs.cls); e.visible = obs.visible; e.events = obs.events;
+    m_mem.RememberEntry(e, m_time);
+}
+
+//------------------------------------------------------------------------------
+// Configuration as JSON (a profile can be tuned without a rebuild); every value goes through Configure(), which clamps it
+//------------------------------------------------------------------------------
+namespace {
+    template <class F> void StratConfigVisit(StratConfig& c, F&& f) {
+        f("wImportance", c.wImportance); f("wUrgency", c.wUrgency); f("wSuccess", c.wSuccess); f("wReward", c.wReward); f("wSurvival", c.wSurvival);
+        f("wCost", c.wCost); f("wRisk", c.wRisk); f("wTime", c.wTime); f("wAuthority", c.wAuthority); f("bandWeight", c.bandWeight);
+        f("agingRate", c.agingRate); f("agingMax", c.agingMax); f("hysteresis", c.hysteresis); f("minExecute", c.minExecute); f("switchCooldown", c.switchCooldown);
+        f("evalInterval", c.evalInterval); f("retryLimit", c.retryLimit); f("retryCooldown", c.retryCooldown); f("blockedTimeout", c.blockedTimeout); f("timeHorizon", c.timeHorizon);
+        f("logging", c.logging); f("noMoveTime", c.noMoveTime); f("moveEpsilon", c.moveEpsilon); f("failureWindow", c.failureWindow); f("timeoutFactor", c.timeoutFactor);
+        f("navRequestLimit", c.navRequestLimit); f("collisionLimit", c.collisionLimit); f("actionFailLimit", c.actionFailLimit); f("interruptLimit", c.interruptLimit);
+        f("conflictLimit", c.conflictLimit); f("escalationLimit", c.escalationLimit); f("categoryCooldown", c.categoryCooldown); f("recoveryHold", c.recoveryHold);
+        f("penaltyAmount", c.penaltyAmount); f("penaltyDecayTime", c.penaltyDecayTime); f("predictionBlend", c.predictionBlend); f("predictionHorizon", c.predictionHorizon);
+        f("wImpact", c.wImpact); f("wInterrupt", c.wInterrupt); f("teamTrust", c.teamTrust);
+        f("planDepth", c.planDepth); f("planNodeBudget", c.planNodeBudget); f("maxReplans", c.maxReplans); f("evalBudgetMicros", c.evalBudgetMicros); f("throttleMax", c.throttleMax);
+    }
+    template <class F> void StratThreatVisit(StratThreatConfig& t, F&& f) {
+        f("wHostility", t.wHostility); f("wEngaged", t.wEngaged); f("wDifficulty", t.wDifficulty); f("wDamage", t.wDamage); f("wElite", t.wElite); f("wMission", t.wMission);
+        f("wVulnerability", t.wVulnerability); f("wProximity", t.wProximity); f("targetMinHold", t.targetMinHold); f("switchMargin", t.switchMargin);
+        f("emergencyHealth", t.emergencyHealth); f("confidenceMin", t.confidenceMin); f("engageThreshold", t.engageThreshold); f("responseHold", t.responseHold); f("staleTime", t.staleTime);
+    }
+}
+
+std::string AIStrategyManager::ExportConfigJson() const {
+    StratConfig c; { std::lock_guard<std::mutex> lock(m_mutex); c = m_cfg; }
+    nlohmann::json j, t;
+    j["schema"] = "cpge-sials-config/1";
+    StratConfigVisit(c, [&](const char* n, auto& v) { j[n] = v; });
+    StratThreatVisit(c.threat, [&](const char* n, auto& v) { t[n] = v; });
+    t["levelCut"] = nlohmann::json::array({ c.threat.levelCut[0], c.threat.levelCut[1], c.threat.levelCut[2], c.threat.levelCut[3] });
+    t["targetPolicy"] = static_cast<int>(c.threat.targetPolicy);
+    j["threat"] = t;
+    return j.dump(2);
+}
+
+bool AIStrategyManager::ImportConfigJson(const std::string& text) {
+    nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object() || !j.contains("schema") || !j["schema"].is_string() || j["schema"].get<std::string>() != "cpge-sials-config/1") return false;
+    StratConfig c; { std::lock_guard<std::mutex> lock(m_mutex); c = m_cfg; }                  // keys that are absent keep their current value
+    auto apply = [](const nlohmann::json& src, const char* n, auto& v) {
+        const auto it = src.find(n); if (it == src.end()) return;
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, bool>) { if (it->is_boolean()) v = it->template get<bool>(); }
+        else if (it->is_number()) v = static_cast<T>(it->template get<double>());
+    };
+    StratConfigVisit(c, [&](const char* n, auto& v) { apply(j, n, v); });
+    if (j.contains("threat") && j["threat"].is_object()) {
+        const nlohmann::json& t = j["threat"];
+        StratThreatVisit(c.threat, [&](const char* n, auto& v) { apply(t, n, v); });
+        if (t.contains("levelCut") && t["levelCut"].is_array() && t["levelCut"].size() == 4) for (int i = 0; i < 4; ++i) if (t["levelCut"][i].is_number()) c.threat.levelCut[i] = t["levelCut"][i].get<float>();
+        if (t.contains("targetPolicy") && t["targetPolicy"].is_number_integer()) c.threat.targetPolicy = static_cast<uint8_t>((std::min)((std::max)(t["targetPolicy"].get<int>(), 0), 4));
+    }
+    Configure(c);                                                                              // clamps every value
+    return true;
+}
+
+//------------------------------------------------------------------------------
+// External (for example language model) instructions: strict schema, permitted-action registry, audit record before dispatch
+//------------------------------------------------------------------------------
+StratExtResult AIStrategyManager::ValidateExternalInstruction(const std::string& text, const StratActionRegistry& reg, StratInstruction& out, StratTaskSpec* steps, int capacity, int& stepCount) {
+    stepCount = 0;
+    nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return StratExtResult::ParseError;
+    static const char* const kTop[] = { "schema", "kind", "priority", "importance", "urgency", "reward", "riskTolerance", "x", "z", "hasTarget", "lifetime", "steps" };
+    static const char* const kStep[] = { "kind", "estTime", "exposure", "successProb", "resourceCost" };
+    auto known = [](const nlohmann::json& o, const char* const* list, int n) { for (auto it = o.begin(); it != o.end(); ++it) { bool ok = false; for (int i = 0; i < n; ++i) if (it.key() == list[i]) ok = true; if (!ok) return false; } return true; };
+    if (!known(j, kTop, 12)) return StratExtResult::SchemaError;                               // unknown keys are refused, not ignored
+    try {
+        if (j.at("schema").get<std::string>() != "cpge-sials-instruction/1") return StratExtResult::SchemaError;
+        auto number = [](const nlohmann::json& o, const char* key, double fallback, double lo, double hi) -> double {
+            const auto it = o.find(key); if (it == o.end()) return fallback;
+            if (!it->is_number()) throw StratExtResult::SchemaError;
+            const double v = it->get<double>(); if (!std::isfinite(v) || v < lo || v > hi) throw StratExtResult::RangeError;
+            return v;
+        };
+        const int kind = j.at("kind").get<int>();
+        if (kind < 0 || kind > 31) return StratExtResult::RangeError;
+        if (!(reg.objectiveKinds & (1u << (static_cast<uint32_t>(kind) & 31u)))) return StratExtResult::NotPermitted;
+        static const char* const kPrio[] = { "Background", "Low", "Medium", "High", "VeryHigh", "Critical" };
+        int prio = 2;
+        if (j.contains("priority")) {
+            if (!j["priority"].is_string()) return StratExtResult::SchemaError;
+            prio = -1; for (int i = 0; i < 6; ++i) if (j["priority"].get<std::string>() == kPrio[i]) prio = i;
+            if (prio < 0) return StratExtResult::SchemaError;
+        }
+        if (prio > static_cast<int>(reg.maxPriority)) return StratExtResult::NotPermitted;     // an external source can never claim top priority
+        StratInstruction ins;
+        ins.source = StratSource::Dialogue;                                                    // always the lowest-authority source: the sender cannot choose it
+        ins.priority = static_cast<StratPriority>(prio); ins.objectiveKind = kind;
+        ins.importance = static_cast<float>(number(j, "importance", 0.5, 0.0, 1.0)); ins.urgency = static_cast<float>(number(j, "urgency", 0.3, 0.0, 1.0));
+        ins.reward = static_cast<float>(number(j, "reward", 0.5, 0.0, 1.0)); ins.riskTolerance = static_cast<float>(number(j, "riskTolerance", 0.5, 0.0, 1.0));
+        ins.x = static_cast<float>(number(j, "x", 0.0, -1.0e7, 1.0e7)); ins.z = static_cast<float>(number(j, "z", 0.0, -1.0e7, 1.0e7));
+        if (j.contains("hasTarget")) { if (!j["hasTarget"].is_boolean()) return StratExtResult::SchemaError; ins.hasTarget = j["hasTarget"].get<bool>(); }
+        ins.lifetime = static_cast<float>(number(j, "lifetime", 0.0, 0.0, reg.maxLifetime)); ins.blockTimeout = 30.0f;
+        const nlohmann::json& arr = j.at("steps");
+        if (!arr.is_array() || arr.empty() || static_cast<int>(arr.size()) > (std::min)(reg.maxSteps, (std::min)(capacity, kStratMaxSteps))) return StratExtResult::RangeError;
+        int n = 0;
+        for (const auto& s : arr) {
+            if (!s.is_object() || !known(s, kStep, 5)) return StratExtResult::SchemaError;
+            const int sk = s.at("kind").get<int>();
+            if (sk < 0 || sk > 31) return StratExtResult::RangeError;
+            if (!(reg.taskKinds & (1u << (static_cast<uint32_t>(sk) & 31u)))) return StratExtResult::NotPermitted;
+            StratTaskSpec t; t.kind = sk; t.hasTarget = ins.hasTarget; t.x = ins.x; t.z = ins.z;
+            t.estTime = static_cast<float>(number(s, "estTime", 30.0, 0.0, 3600.0)); t.exposure = static_cast<float>(number(s, "exposure", 0.3, 0.0, 1.0));
+            t.successProb = static_cast<float>(number(s, "successProb", 0.8, 0.0, 1.0)); t.resourceCost = static_cast<float>(number(s, "resourceCost", 0.0, 0.0, 1.0));
+            steps[n++] = t;
+        }
+        out = ins; stepCount = n;
+    } catch (StratExtResult r) { return r; } catch (...) { return StratExtResult::SchemaError; }
+    return StratExtResult::Ok;
+}
+
+// Dispatch of a validated external instruction. Only compiled in when DEFINE_EXT_CMD_SEQUENCE is defined in Includes.h; the audit record is
+// written (and logged) BEFORE the instruction is submitted, whatever the validator says.
+StratExtResult AIStrategyManager::SubmitExternalInstruction(const std::string& text, const StratActionRegistry& reg, StratVerdict* verdict) {
+#if defined(DEFINE_EXT_CMD_SEQUENCE)
+    StratInstruction ins; StratTaskSpec steps[kStratMaxSteps]; int n = 0;
+    const StratExtResult r = ValidateExternalInstruction(text, reg, ins, steps, kStratMaxSteps, n);
+    int slot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        slot = m_auditHead; m_audit[slot] = StratAuditRecord(); m_audit[slot].time = m_time; m_audit[slot].hash = StratFnv(text); m_audit[slot].result = r;
+        m_auditHead = (m_auditHead + 1) % 16; if (m_auditCount < 16) ++m_auditCount;
+        Log(L"Audit", std::wstring(L"External instruction ") + (r == StratExtResult::Ok ? L"validated" : L"rejected") + L" (hash " + std::to_wstring(m_audit[slot].hash) + L")");
+    }
+    if (verdict) *verdict = StratVerdict();
+    if (r != StratExtResult::Ok) return r;
+    const StratVerdict v = SubmitInstruction(ins, steps, n);
+    { std::lock_guard<std::mutex> lock(m_mutex); m_audit[slot].objectiveId = v.id; }
+    if (verdict) *verdict = v;
+    return StratExtResult::Ok;
+#else
+    (void)text; (void)reg;
+    if (verdict) *verdict = StratVerdict();
+    return StratExtResult::Disabled;                                                           // external commands are off unless Includes.h enables them
+#endif
+}
+
+int AIStrategyManager::GetAudit(StratAuditRecord* out, int capacity) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!out || capacity <= 0) return 0;
+    const int n = (std::min)(m_auditCount, capacity);
+    for (int i = 0; i < n; ++i) out[i] = m_audit[(m_auditHead - 1 - i + 32) % 16];
+    return n;
+}
+
+//------------------------------------------------------------------------------
+// Diagnostics: the strategic debugging report of the directive (section 23)
+//------------------------------------------------------------------------------
+std::wstring AIStrategyManager::DebugReport() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::wstring s;
+    auto line = [&](const std::wstring& t) { s += t; s += L"\n"; };
+    static const wchar_t* const prio[] = { L"Background", L"Low", L"Medium", L"High", L"VeryHigh", L"Critical" };
+    line(L"[MasterAI][Debug] ---- strategy report (clock " + std::to_wstring(m_time) + L" s) ----");
+    if (m_decision.objectiveId == 0) line(L"Current objective: none");
+    else {
+        line(L"Current objective: " + std::to_wstring(m_decision.objectiveId) + L" kind " + std::to_wstring(m_decision.objectiveKind) + L", priority " + prio[(std::min)(static_cast<int>(m_decision.priority), 5)]
+            + L", state " + StateName(m_decision.state) + L", progress " + std::to_wstring(m_decision.progress));
+        line(L"Current task: step " + std::to_wstring(m_decision.step) + L" (kind " + std::to_wstring(m_decision.taskKind) + L")");
+        line(L"Decision confidence " + std::to_wstring(m_decision.confidence) + L", score " + std::to_wstring(m_decision.score) + L"; reason: " + ReasonName(m_decision.reason) + L"; held back by: " + HoldName(m_decision.hold));
+    }
+    line(L"Pending / live objectives (priority scores, plans, alternatives):");
+    for (int i = 0; i < kStratMaxObjectives; ++i) {
+        const StratObjective& o = m_obj[i]; if (!o.used) continue;
+        std::wstring t = L"  #" + std::to_wstring(o.ins.id) + L" kind " + std::to_wstring(o.ins.objectiveKind) + L" " + prio[(std::min)(static_cast<int>(o.ins.priority), 5)] + L" " + StateName(o.state)
+            + L" task " + std::to_wstring(o.current) + L"/" + std::to_wstring(o.stepCount) + L" score " + std::to_wstring(o.score) + L" retries " + std::to_wstring(o.retries);
+        if (o.planned) { t += L" plan["; for (int k = 0; k < o.planCount; ++k) t += (k ? L"," : L"") + std::to_wstring(o.steps[k].kind); t += L"] replans " + std::to_wstring(static_cast<int>(o.replans)); }
+        if (IsTerminal(o.state)) t += std::wstring(L" (") + EndName(o.end) + L")";
+        line(t);
+    }
+    line(L"Threat level " + std::to_wstring(m_decision.threatLevel) + L", response " + ResponseName(m_decision.response) + L", selected combat target " + std::to_wstring(m_decision.threatTarget));
+    line(L"Personality: aggression " + std::to_wstring(m_personality.aggression) + L", caution " + std::to_wstring(m_personality.caution) + L", risk " + std::to_wstring(m_personality.riskTolerance)
+        + L", persistence " + std::to_wstring(m_personality.persistence) + L", discipline " + std::to_wstring(m_personality.discipline));
+    line(L"Resource state: health " + std::to_wstring(m_ctx.health) + L", resources " + std::to_wstring(m_ctx.resources) + L", threat " + std::to_wstring(m_ctx.threat));
+    line(m_store->Describe());
+    for (int i = 0; i < (std::min)(m_failCount, 3); ++i) {
+        const StratFailureRecord& f = m_failHist[(m_failHead - 1 - i + kStratFailureHistory * 2) % kStratFailureHistory];
+        line(L"Previous failure: objective " + std::to_wstring(f.objectiveId) + L" " + FailureName(f.kind) + L" -> " + RecoveryName(f.recovery) + (f.escalated ? L" (escalated)" : L""));
+    }
+    line(L"Processing: last " + std::to_wstring(m_stats.lastEvalMicros) + L" us, average " + std::to_wstring(m_stats.avgEvalMicros) + L" us, maximum " + std::to_wstring(m_stats.maxEvalMicros)
+        + L" us, " + std::to_wstring(m_stats.evaluations) + L" evaluations, " + std::to_wstring(m_stats.deferred) + L" deferred, throttle x" + std::to_wstring(m_throttle) + L", LOD " + std::to_wstring(static_cast<int>(m_lod)));
+    line(L"Memory: manager " + std::to_wstring(sizeof(*this)) + L" bytes, short-term memory " + std::to_wstring(m_mem.Size()) + L"/" + std::to_wstring(kStratMemoryCapacity) + L" entries");
+    return s;
+}
+void AIStrategyManager::LogReport() const { debug.logLevelMessage(LogLevel::LOG_INFO, DebugReport()); }
+
+//==============================================================================
+// SIALS Phase 7 - worker thread
+//==============================================================================
+void AIStrategyWorker::Start() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_deterministic || m_thread.joinable()) return;
+    m_stop = false;
+    m_thread = std::thread([this]() { Run(); });
+}
+void AIStrategyWorker::Stop() {
+    { std::lock_guard<std::mutex> lock(m_mutex); m_stop = true; }
+    m_wake.notify_all();
+    if (m_thread.joinable()) m_thread.join();                                                   // pending jobs are finished first
+}
+void AIStrategyWorker::Run() {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    for (;;) {
+        m_wake.wait(lock, [this]() { return m_stop || m_count > 0; });
+        if (m_count == 0) break;                                                                // stopping and nothing left
+        const Job job = m_job[0];
+        for (int i = 1; i < m_count; ++i) m_job[i - 1] = m_job[i];
+        --m_count; m_busy = true;
+        lock.unlock();
+        if (job.manager) job.manager->Update(job.context, job.dt);                              // the heavy part runs without the queue lock
+        m_processed.fetch_add(1);
+        lock.lock();
+        m_busy = false;
+        if (m_count == 0) m_idle.notify_all();
+    }
+    m_idle.notify_all();
+}
+bool AIStrategyWorker::Submit(AIStrategyManager* manager, const StratContext& snapshot, float dt) {
+    if (!manager) return false;
+    if (m_deterministic || !m_thread.joinable()) { manager->Update(snapshot, dt); m_processed.fetch_add(1); return true; }       // inline: repeatable tests, or not started
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (int i = 0; i < m_count; ++i) if (m_job[i].manager == manager) {                    // a newer snapshot replaces the older one; the time steps add up
+            m_job[i].context = snapshot; m_job[i].dt += dt; m_coalesced.fetch_add(1); m_wake.notify_one(); return true;
+        }
+        if (m_count >= kCapacity) { m_dropped.fetch_add(1); return false; }
+        m_job[m_count].manager = manager; m_job[m_count].context = snapshot; m_job[m_count].dt = dt; ++m_count;
+    }
+    m_wake.notify_one();
+    return true;
+}
+void AIStrategyWorker::Flush() {
+    if (!m_thread.joinable()) return;
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_idle.wait(lock, [this]() { return m_count == 0 && !m_busy; });
+}
+
+//==============================================================================
+// SIALS Phase 7 - level of detail for the profiles. Far agents run their strategic step less often (the skipped time is passed on, capped, so
+// their strategic clock runs a little slower) and return their last order in between. Events inside the manager are unaffected.
+//==============================================================================
+void AIStreetThugBrain::SetLod(StratLod lod) { m_lod = lod; m_brain.SetLod(lod); }
+StreetThugOrder AIStreetThugBrain::Step(const StreetThugFacts& f, float dt) {
+    m_lodDt += dt;
+    if (m_lod != StratLod::Full && m_hasCached && !m_gate.Due(dt, m_lod, 0.1f)) { StreetThugOrder o = m_cached; o.replan = false; return o; }
+    const float use = (std::min)(m_lodDt, 0.45f); m_lodDt = 0.0f;
+    m_cached = StepFull(f, use); m_hasCached = true;
+    return m_cached;
+}
+void AISoldierBrain::SetLod(StratLod lod) { m_lod = lod; m_brain.SetLod(lod); }
+SoldierOrder AISoldierBrain::Step(const SoldierFacts& f, float dt) {
+    m_lodDt += dt;
+    if (m_lod != StratLod::Full && m_hasCached && !m_gate.Due(dt, m_lod, 0.1f)) { SoldierOrder o = m_cached; o.replan = false; return o; }
+    const float use = (std::min)(m_lodDt, 0.45f); m_lodDt = 0.0f;
+    m_cached = StepFull(f, use); m_hasCached = true;
+    return m_cached;
+}
+void AISpaceBrain::SetLod(StratLod lod) { m_lod = lod; m_brain.SetLod(lod); }
+SpaceOrder AISpaceBrain::Step(const SpaceFacts& f, float dt) {
+    m_lodDt += dt;
+    if (m_lod != StratLod::Full && m_hasCached && !m_gate.Due(dt, m_lod, 0.1f)) { SpaceOrder o = m_cached; o.replan = false; return o; }
+    const float use = (std::min)(m_lodDt, 0.45f); m_lodDt = 0.0f;
+    m_cached = StepFull(f, use); m_hasCached = true;
+    return m_cached;
+}
+void AIArenaBrain::SetLod(StratLod lod) { m_lod = lod; m_brain.SetLod(lod); }
+ArenaOrder AIArenaBrain::Step(const ArenaFacts& f, float dt) {
+    m_lodDt += dt;
+    if (m_lod != StratLod::Full && m_hasCached && !m_gate.Due(dt, m_lod, 0.1f)) { ArenaOrder o = m_cached; o.replan = false; o.bomb = false; return o; }
+    const float use = (std::min)(m_lodDt, 0.45f); m_lodDt = 0.0f;
+    m_cached = StepFull(f, use); m_hasCached = true;
+    return m_cached;
+}
+
+//==============================================================================
+// SIALS Phase 7 - benchmark and self test
+//==============================================================================
+bool GamingAI::RunStrategyBenchmark(AIStrategyBenchmarkResult& r, int agents, float simSeconds, bool log) {
+    r = AIStrategyBenchmarkResult();
+    agents = (std::min)((std::max)(agents, 1), 1024); simSeconds = (std::min)((std::max)(simSeconds, 1.0f), 120.0f);
+    r.agents = agents; r.simSeconds = simSeconds;
+
+    // ---- 1. a crowd of agents, once at full detail and once with level of detail and a shared budget ----
+    struct Pass { uint32_t evals = 0; double micros = 0, maxMicros = 0; long calls = 0; };
+    auto crowd = [&](bool lod) {
+        std::vector<std::unique_ptr<AIStrategyManager>> pop;
+        StratEvalBudget budget;
+        for (int i = 0; i < agents; ++i) {
+            pop.emplace_back(new AIStrategyManager(StratGame::Generic));
+            AIStrategyManager& m = *pop.back(); m.SetLogging(false);
+            if (lod) { m.SetLod(static_cast<StratLod>(i % 4)); m.SetBudget(&budget); }
+            for (int k = 1; k <= 4; ++k) {
+                StratInstruction ins; ins.objectiveKind = k; ins.priority = static_cast<StratPriority>(1 + (k % 3)); ins.importance = 0.4f + 0.1f * static_cast<float>(k);
+                StratTaskSpec s; s.kind = k; s.estTime = 20.0f + 10.0f * static_cast<float>(k);
+                m.SubmitInstruction(ins, &s, 1);
+            }
+        }
+        Pass p; const float dt = 0.05f; const int steps = static_cast<int>(simSeconds / dt);
+        for (int step = 0; step < steps; ++step) {
+            budget.BeginFrame(4000.0f);
+            for (int i = 0; i < agents; ++i) {
+                StratContext c; c.threat = static_cast<float>(((step / 20) + i) % 5) * 0.15f;
+                if (((step + i * 7) % 160) < 20) c.flags |= StratFlag::InPursuit;
+                const auto t0 = std::chrono::steady_clock::now();
+                pop[i]->Update(c, dt);
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                p.micros += us; if (us > p.maxMicros) p.maxMicros = us; ++p.calls;
+            }
+        }
+        for (const auto& m : pop) p.evals += m->GetStats().evaluations;
+        r.bytesPerAgent = pop.front()->MemoryBytes();
+        return p;
+    };
+    const Pass full = crowd(false), reduced = crowd(true);
+    r.evaluationsFull = full.evals; r.evaluationsLod = reduced.evals;
+    r.avgUpdateMicros = static_cast<float>(full.micros / static_cast<double>((std::max)(1L, full.calls))); r.maxUpdateMicros = static_cast<float>(full.maxMicros);
+
+    // ---- 2. learning effectiveness: the same two objective kinds, one rarely succeeds (20 %) and one usually does (80 %) ----
+    auto episodes = [&](bool learning) {
+        StratScope sc; sc.game = StratGame::Generic; StratLearningStore store(sc); store.SetEnabled(learning);
+        uint32_t seed = 12345u; int wins = 0; const int total = 60;
+        for (int ep = 0; ep < total; ++ep) {
+            AIStrategyManager m(StratGame::Generic); m.SetLogging(false); m.AttachLearning(&store);
+            for (int k = 1; k <= 2; ++k) { StratInstruction ins; ins.objectiveKind = k; StratTaskSpec s; s.kind = k; s.estTime = 20.0f; m.SubmitInstruction(ins, &s, 1); }
+            const StratDecision d = m.Update(StratContext(), 0.1f);
+            MyRandomizer::LcgStep(seed); const float roll = static_cast<float>((seed >> 8) & 0xFFFF) / 65535.0f;
+            const bool win = roll < (d.objectiveKind == 2 ? 0.8f : 0.2f);
+            if (win) ++wins;
+            m.ReportTaskResult(d.objectiveId, win);
+        }
+        return static_cast<float>(wins) / static_cast<float>(total);
+    };
+    r.learnedSuccessRate = episodes(true); r.plainSuccessRate = episodes(false);
+
+    r.passed = r.evaluationsLod < static_cast<uint32_t>(0.8f * static_cast<float>(r.evaluationsFull)) && r.learnedSuccessRate > r.plainSuccessRate + 0.1f && r.avgUpdateMicros < 500.0f;
+    if (log) debug.logLevelMessage(LogLevel::LOG_INFO, std::wstring(L"[StrategyAI benchmark] ") + (r.passed ? L"PASS" : L"FAIL") + L" agents=" + std::to_wstring(r.agents) + L" avgUpdate=" + std::to_wstring(r.avgUpdateMicros)
+        + L"us maxUpdate=" + std::to_wstring(r.maxUpdateMicros) + L"us evalsFull=" + std::to_wstring(r.evaluationsFull) + L" evalsLod=" + std::to_wstring(r.evaluationsLod)
+        + L" bytesPerAgent=" + std::to_wstring(r.bytesPerAgent) + L" learned=" + std::to_wstring(r.learnedSuccessRate) + L" plain=" + std::to_wstring(r.plainSuccessRate));
+    return r.passed;
+}
+
+// Everything in one call: all scenarios plus the benchmark. Returns the number of failures (0 = healthy). Enable the automatic start-up run
+// with DEFINE_SIALS_SELFTEST in Includes.h.
+int GamingAI::RunStrategySelfTest(bool log) {
+    static AIStrategyScenarioResult results[64];
+    const int n = RunStrategyScenarios(results, 64, log);
+    int failed = 0;
+    for (int i = 0; i < n; ++i) if (!results[i].passed) { ++failed; debug.logLevelMessage(LogLevel::LOG_WARNING, std::wstring(L"[StrategyAI self-test] FAILED: ") + results[i].name); }
+    AIStrategyBenchmarkResult b;
+    if (!RunStrategyBenchmark(b, 128, 8.0f, log)) { ++failed; debug.logLevelMessage(LogLevel::LOG_WARNING, L"[StrategyAI self-test] FAILED: benchmark"); }
+    debug.logLevelMessage(failed == 0 ? LogLevel::LOG_INFO : LogLevel::LOG_WARNING, L"[StrategyAI self-test] " + std::to_wstring(n + 1 - failed) + L" of " + std::to_wstring(n + 1) + L" checks passed");
+    return failed;
+}
+
+// ---- SPACE INVADERS 2026 policy (see AIInvaderFacts in GamingAI.h) ----
+// Every wave is faster, fires more often with quicker shots and dives more; the difficulty setting scales all of it.  Limits keep the late game fast but dodgeable.
+// THE LONG CLIMB.  The early ramp in each pace function reaches its limits within a few dozen levels; this keeps every level harder than those before it right up to level 1000
+// (square root: most noticeable early, never flat).  The start window's difficulty sets how far each limit is pushed.
+float GamingAI::LevelPressure(int level)
+{
+    const float t = (std::clamp)(static_cast<float>(level - 1) / 999.0f, 0.0f, 1.0f);
+    return std::sqrt(t);
+}
+// ENEMY ARMOUR: grows with EVERY level (EASY .. INSANE climb 0.12 .. 0.25 hit points a level up to three), then keeps creeping with the long campaign pressure.  A fraction is not
+// rounded away: that share of the enemies carries one more hit point, so each level is a little tougher than the last.
+float GamingAI::PlanEnemyArmour(int level, int difficulty)
+{
+    static const float kRate[4] = { 0.12f, 0.15f, 0.20f, 0.25f };
+    const int d = (difficulty < 0) ? 0 : ((difficulty > 3) ? 3 : difficulty);
+    return (std::min)(3.0f, kRate[d] * static_cast<float>((std::max)(0, level - 1))) + LevelPressure(level) * static_cast<float>(d + 1);
+}
+
+int GamingAI::ArmourShare(float armour, int slot)
+{
+    if (armour <= 0.0f) return 0;
+    const int whole = static_cast<int>(armour);
+    // Golden-ratio spacing scatters the tougher enemies evenly through the formation; it is repeatable, with no random numbers.
+    const float place = static_cast<float>(slot) * 0.6180340f;
+    return whole + ((place - static_cast<float>(static_cast<int>(place)) < armour - static_cast<float>(whole)) ? 1 : 0);
+}
+
+AIInvaderPace GamingAI::PlanInvaderPace(int wave, int difficulty, int mods)
+{
+    static const float kScale[4] = { 0.72f, 1.0f, 1.25f, 1.55f };
+    const int level = (difficulty < 0) ? 0 : ((difficulty > 3) ? 3 : difficulty);
+    // 500+ levels: the pressure climbs fully to wave 24, then only creeps, so very late waves stay playable.
+    const float k = kScale[level], w = (wave <= 1) ? 0.0f : ((wave <= 24) ? static_cast<float>(wave - 1) : 23.0f + 0.03f * static_cast<float>(wave - 24));
+    AIInvaderPace p;
+    p.speedMul = (std::min)(2.8f, (1.0f + 0.09f * w) * (0.85f + 0.15f * k) * ((level == 0) ? 0.9f : 1.0f));
+    p.fireInterval = (std::max)(0.18f, 1.35f / ((1.0f + 0.14f * w) * k));
+    p.shotSpeed = (std::min)(15.5f, (6.2f + 0.45f * w) * (0.8f + 0.2f * k));
+    p.diveInterval = (std::max)(0.9f, (6.5f - 0.4f * w) / k);
+    p.maxShots = static_cast<int>((std::min)(32.0f, (4.0f + w) * k));
+    if (p.maxShots < 2) p.maxShots = 2;
+    p.armour = PlanEnemyArmour(wave, level);
+    // THE ADVANCE: formations come down only at the sides; the difficulty sets how far each of those steps goes.
+    static const float kEdge[4] = { 0.8f, 1.0f, 1.2f, 1.45f };
+    p.edgeStep = kEdge[level];
+    static const float kClimb[4] = { 0.20f, 0.35f, 0.50f, 0.70f };                      // EASY .. INSANE: the extra pressure reached at level 1000
+    const float v = LevelPressure(wave), climb = 1.0f + v * kClimb[level];
+    p.speedMul *= 1.0f + 0.5f * v * kClimb[level];
+    p.shotSpeed *= 1.0f + 0.4f * v * kClimb[level];
+    p.fireInterval /= climb; p.diveInterval /= climb;
+    p.maxShots = (std::min)(40, p.maxShots + static_cast<int>(v * 4.0f * static_cast<float>(level + 1)));
+    p.maxDivers = 1 + (std::min)(5, (std::max)(0, wave) / 4) + static_cast<int>(v * static_cast<float>(level + 1));
+    if (mods & kAiIvBlitz)     p.speedMul *= 1.3f;
+    if (mods & kAiIvArmoured)  p.armour += 1.0f;
+    if (mods & kAiIvFrenzy)    { p.fireInterval *= 0.65f; p.maxShots += 6; }
+    if (mods & kAiIvDiveStorm) p.diveInterval *= 0.4f;
+    if (mods & kAiIvHotShots)  p.shotSpeed = (std::min)(17.5f, p.shotSpeed * 1.25f);
+    return p;
+}
+
+// Galaxian / Galaga 2026: each stage dives more often, in greater numbers, faster and with more fire; the difficulty scales all of it.  Limits keep late stages dodgeable.
+AIGalaxyPace GamingAI::PlanGalaxyPace(bool galaga, int stage, int difficulty)
+{
+    static const float kScale[4] = { 0.75f, 1.0f, 1.22f, 1.5f };
+    const int level = (difficulty < 0) ? 0 : ((difficulty > 3) ? 3 : difficulty);
+    // as for the invaders: full growth to stage 24, then a slow creep
+    const float k = kScale[level], s = (stage <= 1) ? 0.0f : ((stage <= 24) ? static_cast<float>(stage - 1) : 23.0f + 0.03f * static_cast<float>(stage - 24));
+    AIGalaxyPace p;
+    // GALAGA keeps its flying and shot speed gentle up to stage 29 (a slow, even climb) and turns really fast from stage 30: full path speed by about stage 40.
+    // Galaxian keeps the shared curve.  Dive timing, numbers and fire rate follow the shared curve in both.
+    const float late = static_cast<float>((std::max)(0, stage - 29)), early = static_cast<float>((std::max)(0, (std::min)(stage, 29) - 1));
+    const float speedBase = galaga ? 1.0f + 0.0125f * early + 0.05f * late : 1.0f + 0.045f * s;
+    const float shotStep = galaga ? (std::min)(s, 0.5f * early + 0.9f * late) : s;
+    p.speedMul = (std::min)(1.9f, speedBase * (0.8f + 0.2f * k));
+    p.diveInterval = (std::max)(0.7f, (galaga ? 2.9f : 2.5f) / ((1.0f + 0.09f * s) * k));
+    p.maxDivers = (std::min)(8, 1 + level + static_cast<int>(s / 3.0f) + (galaga ? 1 : 0));
+    p.fireInterval = (std::max)(0.28f, 1.15f / ((1.0f + 0.1f * s) * k));
+    p.shotSpeed = (std::min)(14.5f, (6.4f + 0.35f * shotStep) * (0.82f + 0.18f * k));
+    p.maxShots = static_cast<int>((std::min)(28.0f, (3.0f + s * 0.8f) * k + 1.0f));
+    p.beamChance = (std::min)(0.85f, 0.35f + 0.12f * static_cast<float>(level));
+    p.armour = PlanEnemyArmour(stage, level);
+    static const float kClimb[4] = { 0.20f, 0.35f, 0.50f, 0.70f };                      // the long climb to level 1000 (see LevelPressure)
+    const float v = LevelPressure(stage), climb = 1.0f + v * kClimb[level];
+    p.speedMul *= 1.0f + 0.35f * v * kClimb[level];
+    p.shotSpeed *= 1.0f + 0.35f * v * kClimb[level];
+    p.diveInterval /= climb; p.fireInterval /= climb;
+    p.maxDivers += static_cast<int>(v * static_cast<float>(level + 1));
+    p.maxShots = (std::min)(40, p.maxShots + static_cast<int>(v * 4.0f * static_cast<float>(level + 1)));
+    p.beamChance = (std::min)(0.95f, p.beamChance + 0.1f * v);
+    return p;
+}
+
+// Each mothership draws a deck of four attacks from eight; the first boss keeps the original four.  Fixed by boss number, so a boss can be learned.
+int GamingAI::ChooseBossAttack(int boss, int turn)
+{
+    const int n = (boss > 1) ? boss - 1 : 0, step = 1 + 2 * ((n / 8) % 4);              // an odd step: four different attacks in every deck
+    return (n + ((turn & 3) * step)) % 8;
+}
+
+// None for the first waves (EASY waits longest, INSANE starts almost at once); then every other wave, later every wave, and finally two at a time.  The sequence is fixed, so a
+// given wave always brings the same challenge and can be learned.
+int GamingAI::PlanInvaderMods(int round, int difficulty)
+{
+    static const int kStart[4] = { 10, 6, 4, 2 };
+    const int level = (difficulty < 0) ? 0 : ((difficulty > 3) ? 3 : difficulty), past = round - kStart[level];
+    if (past < 0 || (past < 14 && (past & 1))) return 0;
+    const int first = (past * 3 + past / 8) % kAiIvModCount;
+    int mods = 1 << first;
+    if (past >= 28) mods |= 1 << ((first + 3 + past % 3) % kAiIvModCount);
+    return mods;
+}
+
+// Looks at seven places the ship could be a moment from now and takes the safest, preferring the one nearest the target's column; fires whenever roughly lined up.
+AIInvaderOrder GamingAI::PilotInvader(const AIInvaderFacts& f)
+{
+    float bestX = f.shipX, bestCost = 1.0e9f;
+    int imminent = 0;
+    bool aboutToHit = false;                                              // something is a moment from the ship: the cue to raise the shield
+    for (int i = 0; i < f.threatCount; ++i) {
+        const AIInvaderThreat& t = f.threats[i];
+        if (t.vy < -0.1f) { const float eta = (t.y - f.shipY) / -t.vy; if (eta > 0.0f && eta < 0.2f && std::fabs(t.x + t.vx * eta - f.shipX) < 1.1f) aboutToHit = true; }
+        if (t.vy < -0.1f && t.y > f.shipY && (t.y - f.shipY) / -t.vy < 0.45f && std::fabs(t.x - f.shipX) < 3.0f) ++imminent;
+    }
+    for (int k = -3; k <= 3; ++k) {
+        const float x = std::clamp(f.shipX + 1.25f * static_cast<float>(k), -f.halfWidth, f.halfWidth);
+        float cost = f.haveTarget ? 0.12f * std::fabs(x - f.targetX) : 0.03f * std::fabs(x);
+        for (int i = 0; i < f.threatCount; ++i) {
+            const AIInvaderThreat& t = f.threats[i];
+            if (t.vy > -0.1f) continue;
+            const float eta = (t.y - f.shipY) / -t.vy;                    // seconds until it reaches the ship's height
+            if (eta < -0.05f || eta > 1.2f) continue;
+            // where the ship will have got to by then, and where the threat will be
+            const float reach = f.shipSpeed * (std::max)(0.0f, eta);
+            const float at = f.shipX + std::clamp(x - f.shipX, -reach, reach);
+            if (std::fabs(t.x + t.vx * eta - at) < 1.6f) cost += 10.0f * (1.3f - eta);
+        }
+        if (cost < bestCost) { bestCost = cost; bestX = x; }
+    }
+    AIInvaderOrder o;
+    o.move = std::clamp((bestX - f.shipX) / 0.8f, -1.0f, 1.0f);
+    o.fire = f.haveTarget && std::fabs(f.targetX - f.shipX) < 1.8f;
+    o.bomb = f.bombs > 0 && imminent >= 4;
+    o.shield = f.shieldReady && aboutToHit;
+    return o;
+}
+
+// ---- INERTIAL ARENA SHOOTER (Scoptiliptic) ---------------------------------------------------------------------------------------------------------------------------------------
+// Three questions every frame, in this order:
+//   1. TARGET  - which shootable thing matters most?  Anything on a collision course (mines included) outranks everything else; then objective targets, dangerous kinds, nearness and how
+//                little the ship must turn.  Aim is led (the shot inherits part of the ship's velocity) and a target behind a solid lane is passed over.
+//   2. MOVE    - holding the aim is SIMULATED against every nearby danger.  If that is safe the pilot stays and fights (closing in, braking or leaving a wall only when those are safe
+//                too).  If not, sixteen escape burns, a retro burn and a coast are simulated with the ship's real turn rate, inertia, wall / lane bounces and gravity wells, and the
+//                safest one is flown, preferring the one that keeps the guns nearest the target.
+//   3. FIRE    - independent of the movement: whenever ANY worthwhile thing is lined up along the nose, unless that shot would set off a blast that reaches the ship.
+// Cost: at most 19 simulations x 12 steps x 48 bodies a frame; everything is on the stack.
+namespace {
+    constexpr float kAsDeg = 57.29578f, kAsStep = 0.1f;
+    constexpr int kAsSteps = 12, kAsNear = 48;
+    constexpr float kAsHorizon = kAsStep * static_cast<float>(kAsSteps);
+    float AsTurnTo(float to, float from) { float d = std::fmod(to - from, 360.0f); if (d > 180.0f) d -= 360.0f; else if (d < -180.0f) d += 360.0f; return d; }
+    float AsHeading(float x, float z) { return std::atan2(x, z) * kAsDeg; }
+    // Distance from (px, pz) to the segment a-b.
+    float AsSegmentDistance(float px, float pz, float ax, float az, float bx, float bz)
+    {
+        const float dx = bx - ax, dz = bz - az, len2 = dx * dx + dz * dz;
+        const float u = len2 > 1.0e-6f ? (std::clamp)(((px - ax) * dx + (pz - az) * dz) / len2, 0.0f, 1.0f) : 0.0f;
+        return std::hypot(px - ax - dx * u, pz - az - dz * u);
+    }
+    // True when the straight line from the ship to (x, z) crosses a solid lane (slab test).
+    bool AsBlocked(const AIArenaShipFacts& f, float x, float z)
+    {
+        for (int i = 0; i < f.blockCount; ++i)
+        {
+            const AIArenaShipBlock& b = f.blocks[i];
+            float lo = 0.0f, hi = 1.0f; bool hit = true;
+            const float d[2] = { x, z }, mn[2] = { b.x0, b.z0 }, mx[2] = { b.x1, b.z1 };
+            for (int a = 0; a < 2 && hit; ++a)
+            {
+                if (std::fabs(d[a]) < 1.0e-5f) { hit = mn[a] <= 0.0f && mx[a] >= 0.0f; continue; }
+                float t0 = mn[a] / d[a], t1 = mx[a] / d[a];
+                if (t0 > t1) std::swap(t0, t1);
+                lo = (std::max)(lo, t0); hi = (std::min)(hi, t1); hit = lo <= hi;
+            }
+            if (hit) return true;
+        }
+        return false;
+    }
+    struct AsOutcome { float danger = 0.0f, endMargin = 100.0f, endSpeed = 0.0f; };
+    // Flies one manoeuvre (turn toward `want`, burning or not) for the horizon and scores how close it comes to each nearby body.
+    AsOutcome AsSimulate(const AIArenaShipFacts& f, const int* nearIndex, int nearCount, float want, bool burn)
+    {
+        float bx[kAsNear], bz[kAsNear], vx[kAsNear], vz[kAsNear], worst[kAsNear], firstHit = kAsHorizon;
+        for (int i = 0; i < nearCount; ++i) { const AIArenaShipBody& b = f.bodies[nearIndex[i]]; bx[i] = b.x; bz[i] = b.z; vx[i] = b.vx; vz[i] = b.vz; worst[i] = 0.0f; }
+        float px = 0.0f, pz = 0.0f, sx = f.vx, sz = f.vz, heading = f.heading;
+        const float soft = 0.9f + 1.2f * f.caution, margin = 0.1f + 0.35f * f.caution, maxTurn = f.turnRate * kAsStep;
+        for (int step = 1; step <= kAsSteps; ++step)
+        {
+            const float t = kAsStep * static_cast<float>(step);
+            // The ship: turn, burn (only once roughly facing the way asked), drag, speed limit, wells, move, bounce.
+            const float turn = (std::clamp)(AsTurnTo(want, heading), -maxTurn, maxTurn);
+            heading += turn;
+            if (burn && std::fabs(AsTurnTo(want, heading)) < 75.0f)
+            { sx += std::sin(heading / kAsDeg) * f.thrust * kAsStep; sz += std::cos(heading / kAsDeg) * f.thrust * kAsStep; }
+            sx *= 1.0f - f.drag * kAsStep; sz *= 1.0f - f.drag * kAsStep;
+            const float speed = std::hypot(sx, sz);
+            if (speed > f.maxSpeed) { sx *= f.maxSpeed / speed; sz *= f.maxSpeed / speed; }
+            px += sx * kAsStep; pz += sz * kAsStep;
+            for (int i = 0; i < nearCount; ++i)
+            {
+                const AIArenaShipBody& b = f.bodies[nearIndex[i]];
+                if (b.pull <= 0.0f || t < b.armTime) continue;
+                const float dx = bx[i] - px, dz = bz[i] - pz, d = std::hypot(dx, dz);
+                if (d < b.pullRange && d > 0.01f) { const float k = b.pull / (d + 1.2f) * kAsStep / d; px += dx * k; pz += dz * k; }
+            }
+            if (px < f.wallLeft)   { px = f.wallLeft;   sx = std::fabs(sx); }
+            if (px > f.wallRight)  { px = f.wallRight;  sx = -std::fabs(sx); }
+            if (pz < f.wallBottom) { pz = f.wallBottom; sz = std::fabs(sz); }
+            if (pz > f.wallTop)    { pz = f.wallTop;    sz = -std::fabs(sz); }
+            for (int i = 0; i < f.blockCount; ++i)
+            {
+                const AIArenaShipBlock& b = f.blocks[i];
+                const float l = px - (b.x0 - f.shipRadius), r = (b.x1 + f.shipRadius) - px, d = pz - (b.z0 - f.shipRadius), u = (b.z1 + f.shipRadius) - pz;
+                if (l <= 0.0f || r <= 0.0f || d <= 0.0f || u <= 0.0f) continue;
+                const float m = (std::min)((std::min)(l, r), (std::min)(d, u));
+                if (m == l)      { px -= l; sx = -std::fabs(sx); }
+                else if (m == r) { px += r; sx = std::fabs(sx); }
+                else if (m == d) { pz -= d; sz = -std::fabs(sz); }
+                else             { pz += u; sz = std::fabs(sz); }
+            }
+            // The bodies.
+            for (int i = 0; i < nearCount; ++i)
+            {
+                const AIArenaShipBody& b = f.bodies[nearIndex[i]];
+                if (t < b.armTime) continue;                                     // still arriving
+                const float moved = (std::min)(kAsStep, t - b.armTime);
+                if (b.homing > 0.0f)
+                {   // swing its velocity toward where the ship now is, keeping its speed
+                    const float dx = px - bx[i], dz = pz - bz[i], d = std::hypot(dx, dz), v = std::hypot(vx[i], vz[i]);
+                    if (d > 0.01f) { const float k = (std::min)(1.0f, b.homing * kAsStep); vx[i] += (dx / d * v - vx[i]) * k; vz[i] += (dz / d * v - vz[i]) * k; }
+                }
+                if (b.strikeTime < 0.0f) { bx[i] += vx[i] * moved; bz[i] += vz[i] * moved; }
+                if (t < f.invulnerable - kAsStep) continue;                      // nothing can hurt yet
+                if (b.strikeTime >= 0.0f && std::fabs(t - b.strikeTime) > 0.15f) continue;
+                float clear;
+                if (b.segment) clear = AsSegmentDistance(px, pz, bx[i], bz[i], bx[i] + (b.x2 - b.x), bz[i] + (b.z2 - b.z)) - b.killRadius;
+                else if (b.ringSpeed > 0.0f)
+                {
+                    const float d = std::hypot(px - bx[i], pz - bz[i]), radius = b.killRadius + b.ringSpeed * t;
+                    if (b.blastRadius > 0.0f) { if (b.killRadius + b.ringSpeed * (t - kAsStep) >= b.blastRadius) continue; clear = d - (std::min)(radius, b.blastRadius); }
+                    else clear = std::fabs(d - radius) - 0.7f;
+                }
+                else clear = std::hypot(px - bx[i], pz - bz[i]) - b.killRadius;
+                const float decay = 1.0f - 0.6f * t / kAsHorizon;                // sooner is worse
+                float score = 0.0f;
+                if (clear < margin) { score = decay; firstHit = (std::min)(firstHit, t); }
+                else if (clear < margin + soft) { const float u = 1.0f - (clear - margin) / soft; score = 0.18f * u * u * decay; }
+                worst[i] = (std::max)(worst[i], score);
+            }
+        }
+        AsOutcome out;
+        for (int i = 0; i < nearCount; ++i) out.danger += worst[i];
+        if (firstHit < kAsHorizon) out.danger += 1.5f * (1.0f - firstHit / kAsHorizon);   // a collision that cannot be avoided should at least come as late as possible
+        out.endMargin = (std::min)((std::min)(px - f.wallLeft, f.wallRight - px), (std::min)(pz - f.wallBottom, f.wallTop - pz));
+        out.endSpeed = std::hypot(sx, sz);
+        return out;
+    }
+}
+AIArenaShipOrder GamingAI::PilotArenaShip(AIArenaShipMemory& m, const AIArenaShipFacts& f)
+{
+    const int bodies = (std::clamp)(f.bodyCount, 0, AIArenaShipFacts::kMaxBodies);
+    const float speed = std::hypot(f.vx, f.vz);
+
+    // ---- which bodies can matter within the look-ahead (the nearest kAsNear of them) ----
+    int nearIndex[kAsNear]; float nearKey[kAsNear]; int nearCount = 0;
+    for (int i = 0; i < bodies; ++i)
+    {
+        const AIArenaShipBody& b = f.bodies[i];
+        float gap = b.segment ? AsSegmentDistance(0.0f, 0.0f, b.x, b.z, b.x2, b.z2) - b.killRadius : std::hypot(b.x, b.z) - b.killRadius;
+        if (b.ringSpeed > 0.0f) gap = b.blastRadius > 0.0f ? std::hypot(b.x, b.z) - b.blastRadius : std::fabs(std::hypot(b.x, b.z) - b.killRadius);
+        const float reach = (std::hypot(b.vx, b.vz) + b.ringSpeed + speed + 6.0f) * kAsHorizon + 2.0f;
+        if (gap > reach) continue;
+        int slot = nearCount < kAsNear ? nearCount : kAsNear - 1;
+        if (nearCount == kAsNear && gap >= nearKey[slot]) continue;
+        while (slot > 0 && nearKey[slot - 1] > gap) { nearKey[slot] = nearKey[slot - 1]; nearIndex[slot] = nearIndex[slot - 1]; --slot; }
+        nearKey[slot] = gap; nearIndex[slot] = i;
+        if (nearCount < kAsNear) ++nearCount;
+    }
+
+    // ---- 1 + 3: targets.  Pick the most important one, and see whether anything is lined up along the nose right now. ----
+    float bestScore = -1.0e9f, aim = f.heading, targetDistance = 1.0e9f, huntScore = -1.0e9f, huntHeading = f.heading;
+    int target = -1; bool haveTarget = false, haveHunt = false;
+    float linedDistance = 1.0e9f, volatileDistance = 1.0e9f;
+    for (int i = 0; i < bodies; ++i)
+    {
+        const AIArenaShipBody& b = f.bodies[i];
+        if (!b.shootable && !b.volatileShot) continue;
+        const float dist = std::hypot(b.x, b.z);
+        // Lead: solve |r + w t| = muzzle + shotSpeed t, with w the target's motion as the shot sees it.
+        const float wx = b.vx - f.shotCarry * f.vx, wz = b.vz - f.shotCarry * f.vz;
+        const float qa = wx * wx + wz * wz - f.shotSpeed * f.shotSpeed, qb = 2.0f * (b.x * wx + b.z * wz - f.shotSpeed * f.muzzle), qc = dist * dist - f.muzzle * f.muzzle;
+        float t = (std::max)(0.0f, dist - f.muzzle) / f.shotSpeed;
+        const float disc = qb * qb - 4.0f * qa * qc;
+        if (qc > 0.0f && std::fabs(qa) > 1.0e-4f && disc >= 0.0f)
+        {
+            const float sq = std::sqrt(disc), t1 = (-qb - sq) / (2.0f * qa), t2 = (-qb + sq) / (2.0f * qa);
+            const float first = (t1 > 0.0f && t2 > 0.0f) ? (std::min)(t1, t2) : (std::max)(t1, t2);
+            if (first > 0.0f) t = first;
+        }
+        const float ax = b.x + wx * t, az = b.z + wz * t, aimDistance = std::hypot(ax, az), angle = AsHeading(ax, az);
+        const float off = AsTurnTo(angle, f.heading), tolerance = std::atan2(b.hitRadius * 0.85f, (std::max)(aimDistance, 0.6f)) * kAsDeg + 0.8f;
+        const bool lined = std::fabs(off) < tolerance;
+        if (b.volatileShot) { if (lined) volatileDistance = (std::min)(volatileDistance, dist); continue; }
+        // How soon this body would reach the ship if both carried on (homing bodies are always coming).
+        const float rvx = b.vx - f.vx, rvz = b.vz - f.vz, vv = rvx * rvx + rvz * rvz;
+        const float tc = vv > 1.0e-4f ? (std::clamp)(-(b.x * rvx + b.z * rvz) / vv, 0.0f, 2.0f) : 0.0f;
+        const float miss = std::hypot(b.x + rvx * tc, b.z + rvz * tc) - b.killRadius;
+        float urgency = miss < 2.5f ? (1.0f - tc / 2.5f) * (1.0f - (std::max)(0.0f, miss) / 2.5f) : 0.0f;
+        urgency = (std::max)(urgency, (std::clamp)(1.0f - (dist - b.killRadius) / 5.0f, 0.0f, 1.0f));
+        if (b.homing > 0.0f) urgency = (std::max)(urgency, 0.6f * (std::clamp)(1.0f - dist / 18.0f, 0.0f, 1.0f));
+        const float score = b.value * 0.6f + 8.0f * urgency + (b.objective ? 3.0f : 0.0f) - std::fabs(off) / 90.0f - 0.08f * dist + (b.id == m.target ? 0.6f : 0.0f);
+        const bool reachable = t <= f.shotLife * 0.95f && b.armTime <= t && !AsBlocked(f, ax, az);
+        if (!reachable)
+        {   // out of range, behind a lane or still arriving: somewhere to head for when nothing can be shot
+            if (score > huntScore) { huntScore = score; huntHeading = AsHeading(b.x, b.z); haveHunt = true; }
+            continue;
+        }
+        if (lined) linedDistance = (std::min)(linedDistance, dist);
+        if (score > bestScore) { bestScore = score; aim = angle; targetDistance = dist; target = b.id; haveTarget = true; }
+    }
+    m.target = target;
+
+    // ---- 2: movement ----
+    const float aimWant = haveTarget ? aim : (haveHunt ? huntHeading : f.heading);
+    const float safe = 0.05f + 0.15f * (1.0f - f.caution);
+    m.evadeHold = (std::max)(0.0f, m.evadeHold - f.dt);
+    const AsOutcome hold = AsSimulate(f, nearIndex, nearCount, aimWant, false);
+    float want = aimWant; bool burn = false;
+    const bool evade = hold.danger > safe || (m.evadeHold > 0.0f && hold.danger > safe * 0.5f);
+    const float retro = speed > 0.5f ? AsHeading(-f.vx, -f.vz) : aimWant;
+    if (!evade)
+    {   // Safe where we are: fight, and only spend a burn that is safe too.
+        const float centre = AsHeading((std::isfinite(f.wallLeft + f.wallRight) && f.wallRight < 1.0e5f) ? (f.wallLeft + f.wallRight) * 0.5f : 0.0f, (f.wallBottom + f.wallTop) * 0.5f);
+        const float wallNow = (std::min)((std::min)(-f.wallLeft, f.wallRight), (std::min)(-f.wallBottom, f.wallTop));
+        auto tryBurn = [&](float heading) {
+            const AsOutcome o = AsSimulate(f, nearIndex, nearCount, heading, true);
+            if (o.danger <= safe) { want = heading; burn = true; }
+        };
+        if (speed > (haveTarget ? 5.0f : 4.0f)) tryBurn(retro);                                   // little drag: spare speed is burnt off before it carries the ship into trouble
+        else if (wallNow < 2.2f && std::fabs(AsTurnTo(f.heading, aim)) > 20.0f) tryBurn(centre);  // between shots, come off the wall
+        else if ((!haveTarget || targetDistance > 13.0f) && speed < 3.5f && (haveTarget || haveHunt)) tryBurn(aimWant);
+        else if (speed < 0.8f && !haveTarget) tryBurn(centre);
+    }
+    else
+    {
+        float bestCost = 1.0e9f;
+        auto consider = [&](float heading, bool thrust, const AsOutcome& o) {
+            float cost = 10.0f * o.danger + 0.3f * std::fabs(AsTurnTo(heading, aimWant)) / 180.0f;
+            if (m.evading) cost += 0.2f * std::fabs(AsTurnTo(heading, m.heading)) / 180.0f + (thrust != m.thrust ? 0.05f : 0.0f);      // do not dither between equal escapes
+            cost += 0.5f * (std::max)(0.0f, 1.0f - o.endMargin / 3.0f) + 0.04f * (std::max)(0.0f, o.endSpeed - 6.0f);                    // not into a corner, not out of control
+            if (cost < bestCost) { bestCost = cost; want = heading; burn = thrust; }
+        };
+        consider(aimWant, false, hold);
+        consider(retro, true, AsSimulate(f, nearIndex, nearCount, retro, true));
+        for (int k = 0; k < 16; ++k)
+        {
+            const float heading = 22.5f * static_cast<float>(k);
+            consider(heading, true, AsSimulate(f, nearIndex, nearCount, heading, true));
+        }
+        if (hold.danger > safe) m.evadeHold = 0.15f;
+    }
+    m.evading = evade; m.heading = want; m.thrust = burn;
+
+    AIArenaShipOrder o;
+    const float diff = AsTurnTo(want, f.heading);
+    o.turn = (std::clamp)(diff / 9.0f, -1.0f, 1.0f);
+    o.thrust = burn && std::fabs(diff) < 75.0f;
+    o.fire = linedDistance < 1.0e8f && !(volatileDistance < linedDistance);
+    o.evading = evade; o.target = target;
+    return o;
+}
+
+// Toadster 2026: a level's pressure.  It climbs without pause over all 2000 levels, quickly at first and ever more gently, so late levels stay playable.
+AIToadPace GamingAI::PlanToadPace(int level, int difficulty)
+{
+    const int lv = level < 1 ? 1 : (level > 2000 ? 2000 : level);
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    const float climb = static_cast<float>(lv - 1);
+    const float p = climb / (climb + 160.0f);                          // 0 at level 1, 0.5 at level 161, 0.93 at level 2000
+    static const float kSpeed[4] = { 0.78f, 1.0f, 1.18f, 1.34f };
+    static const float kTime[4]  = { 60.0f, 45.0f, 36.0f, 30.0f };
+    AIToadPace out;
+    out.speedMul = kSpeed[d] * (1.0f + 0.75f * p);
+    out.crowding = (std::min)(1.0f, 0.12f * static_cast<float>(d) + 0.75f * p);
+    out.timeLimit = (std::max)(22.0f, kTime[d] - 10.0f * p);
+    out.diveShare = (lv < 3) ? 0.0f : (std::min)(0.66f, 0.18f + 0.08f * static_cast<float>(d) + 0.35f * p);
+    out.crocodiles = (lv < 4) ? 0 : ((lv < 30) ? 1 : ((lv < 250) ? 1 + (d >= 2 ? 1 : 0) : 2));
+    out.snake = lv >= ((d >= 2) ? 2 : 3);
+    out.homeCroc = lv >= ((d >= 2) ? 4 : 6);
+    return out;
+}
+
+// The attract-mode toad: go forward when the next spot is safe and will stay so; otherwise step sideways toward the wanted bay or wait; flee when
+// the spot underfoot is about to become deadly.
+int GamingAI::PilotToad(const AIToadFacts& f)
+{
+    int best = 0;
+    float bestScore = -1.0e9f;
+    const bool leaving = !f.safe[0] || f.lasts[0] < 0.35f;              // staying put is about to fail
+    for (int m = 0; m < kAiToadMoves; ++m)
+    {
+        if (!f.safe[m]) continue;
+        float score = (std::min)(f.lasts[m], 2.0f) * 2.0f - f.offTarget[m] * ((f.row >= f.goalRow - 2) ? 1.6f : 0.35f);
+        if (m == 1) score += 6.0f;                                      // progress
+        if (m == 2) score -= 5.0f;
+        if (m == 0) score += (f.idle < 0.25f) ? 1.5f : 0.0f;            // a short pause looks natural
+        if (leaving && m == 0) score -= 20.0f;
+        if (f.lasts[m] < 0.3f) score -= 12.0f;
+        if (score > bestScore) { bestScore = score; best = m; }
+    }
+    return best;
+}
+
+// Squadron Fighter: an area's pressure.  Like Toadster it climbs without pause over all 2000 areas, quickly at first and ever more gently (p = climb / (climb + 180)),
+// so area 2000 is fierce but still survivable.  New attacker kinds join every couple of areas until all 20 are in play (about area 32 on NORMAL).
+AICrestaPace GamingAI::PlanCrestaPace(int level, int difficulty)
+{
+    const int lv = level < 1 ? 1 : (level > 2000 ? 2000 : level);
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    const float climb = static_cast<float>(lv - 1);
+    const float p = climb / (climb + 180.0f);                          // 0 at area 1, 0.5 at area 181, 0.92 at area 2000
+    static const float kSpeed[4] = { 0.80f, 1.0f, 1.15f, 1.30f };
+    static const float kFire[4]  = { 2.4f, 1.9f, 1.5f, 1.2f };
+    static const float kShot[4]  = { 4.6f, 5.4f, 6.2f, 7.0f };
+    static const float kWave[4]  = { 3.2f, 2.7f, 2.3f, 2.0f };
+    static const float kArmour[4] = { 0.6f, 1.0f, 1.4f, 1.8f };
+    // Fortress hit points by difficulty (2026-12-04: raised - Normal was far too easy; Easy is only a little tougher than before).
+    static const float kBoss[4]  = { 1.2f, 2.4f, 3.2f, 4.2f };
+    AICrestaPace out;
+    out.scrollSpeed = 2.2f + 0.6f * p;
+    out.enemySpeed = kSpeed[d] * (1.0f + 0.6f * p);
+    out.fireInterval = (std::max)(0.55f, kFire[d] * (1.0f - 0.45f * p));
+    out.shotSpeed = (std::min)(11.0f, kShot[d] * (1.0f + 0.4f * p));
+    out.maxShots = (std::min)(200, 18 + 6 * d + static_cast<int>(120.0f * p));
+    out.waveGap = (std::max)(0.9f, kWave[d] * (1.0f - 0.45f * p));
+    out.waveSize = (std::min)(10, 3 + d + static_cast<int>(6.0f * p));
+    out.variety = (std::min)(kAiCrestaAirKinds, 4 + (lv - 1) + d);         // a new attacker kind joins EVERY area: all 36 are flying by about area 33
+    out.armour = (std::min)(12.0f, climb * 0.012f * kArmour[d]);
+    out.groundDensity = (std::min)(1.0f, 0.35f + 0.1f * static_cast<float>(d) + 0.5f * p);
+    // Fortress hit points GROW FAST with the areas (2026-12-04): 1 + 0.12 per area + a gentle square term - about 2.2x at area 10, 5.7x at
+    // area 30, 13x at area 60 - capped at 60x (around area 165), on top of the difficulty's kBoss.  So every fortress takes many more hits than the last.
+    out.bossArmour = (std::min)(60.0f, 1.0f + 0.12f * climb + 0.0015f * climb * climb) * kBoss[d];
+    out.aimedShare = (std::min)(0.9f, 0.3f + 0.12f * static_cast<float>(d) + 0.4f * p);
+    out.levelLength = 150.0f + 0.8f * static_cast<float>((std::min)(lv, 100));
+    // FASTER AND FASTER after wave 10: from area 10 every area adds speed on top of the gentle curve above (+5 % an area at first, easing to a
+    // steady +1.5 % an area: area 50 flies at about 2.6 x, area 110 at 3.5 x, levelling off at 4 x from area 140 so it stays humanly playable);
+    // shots speed up with it (to 16 units a second).  Within an area every air wave after the 10th adds 4 - 7 % more (by difficulty), up to double.
+    if (lv > 10)
+    {
+        const float past = static_cast<float>(lv - 10);
+        const float rush = (std::min)(4.0f, 1.0f + 0.05f * (std::min)(past, 30.0f) + 0.015f * (std::max)(0.0f, past - 30.0f));
+        out.enemySpeed *= rush;
+        out.shotSpeed = (std::min)(16.0f, out.shotSpeed * (1.0f + 0.5f * (rush - 1.0f)));
+    }
+    out.waveRush = 0.04f + 0.01f * static_cast<float>(d);
+    out.waveRushCap = 1.0f;
+    // THE FORTRESSES by difficulty: they attack more often and fire their bursts faster (bossFire), and their bullets fly faster (bossShot), on top of
+    // the area's own shot speed.  Later areas tighten the fire a little more (down to 85 % of the difficulty's figure by area 2000).
+    // (2026-12-04: raised for Normal and up - Normal now attacks about a third more often with faster bullets; later areas tighten to 75 %.)
+    static const float kBossFire[4] = { 1.10f, 0.75f, 0.58f, 0.45f };
+    static const float kBossShot[4] = { 0.95f, 1.20f, 1.38f, 1.55f };
+    // ...and they get FIERCER with the areas: the gaps between attacks shrink by 0.8 % an area for the first 50 areas (plus the slow p term), never
+    // below half the difficulty's figure; their bullets speed up by 1 % an area for the first 40 areas (up to 1.4x).
+    out.bossFire = kBossFire[d] * (std::max)(0.5f, 1.0f - 0.008f * (std::min)(climb, 50.0f) - 0.2f * p);
+    out.bossShot = kBossShot[d] * (1.0f + 0.01f * (std::min)(climb, 40.0f));
+    return out;
+}
+
+// A boss's firing order.  Its patterns are dealt so that every one appears exactly once in each cycle of `slots` turns (an odd stride through the
+// slots that shares no factor with the count), starting from a slot and using a stride chosen by the seed, and each new cycle begins one slot further
+// on, so the order keeps changing while every pattern is still used.  Pure and deterministic: the same boss in the same level always fights alike.
+int GamingAI::ChooseBossPattern(int seed, int turn, int slots)
+{
+    if (slots <= 1) return 0;
+    const unsigned h = static_cast<unsigned>(seed) * 2654435761u ^ 0x9E3779B9u;
+    int stride = 1 + static_cast<int>((h >> 8) % static_cast<unsigned>(slots - 1));
+    auto gcd = [](int a, int b) { while (b) { const int t = a % b; a = b; b = t; } return a; };
+    while (gcd(stride, slots) != 1) stride = stride % (slots - 1) + 1;                 // (slots - 1 >= 1, so this always reaches stride 1 at worst)
+    const int t = (turn < 0) ? 0 : turn;
+    const int start = static_cast<int>((h >> 20) % static_cast<unsigned>(slots));
+    return (start + (t % slots) * stride + t / slots) % slots;
+}
+
+// The attract-mode ship.  It tries nine stick directions (and holding still), predicts where every reported danger will be over the next 0.6 s, and keeps
+// the move whose closest approach stays widest; among safe moves it prefers lining up under the target (to shoot it), collecting a waiting part, and
+// staying in the lower half of the screen where there is time to react.  It splits into FORMATION when parts are docked, the formation is charged and
+// danger is close (or a fortress is up).  Fire is held throughout (the game's auto-fire paces it).
+AICrestaOrder GamingAI::PilotCresta(const AICrestaFacts& f)
+{
+    AICrestaOrder out;
+    static const float kDX[9] = { 0.0f, 0.0f, 0.0f, -1.0f, 1.0f, -0.7071f, 0.7071f, -0.7071f, 0.7071f };
+    static const float kDY[9] = { 0.0f, 1.0f, -1.0f, 0.0f, 0.0f, 0.7071f, 0.7071f, -0.7071f, -0.7071f };
+    float best = -1.0e9f; int pick = 0;
+    float nearest = 1.0e9f;                                             // the closest danger now (formation trigger)
+    for (int m = 0; m < 9; ++m)
+    {
+        float worst = 1.0e9f;                                           // the tightest predicted clearance along this move
+        for (int s = 1; s <= 6; ++s)
+        {
+            const float t = 0.1f * static_cast<float>(s);
+            float x = f.px + kDX[m] * f.speed * t, y = f.py + kDY[m] * f.speed * t;
+            x = x < -f.halfW ? -f.halfW : (x > f.halfW ? f.halfW : x);
+            y = y < f.minY ? f.minY : (y > f.maxY ? f.maxY : y);
+            for (int i = 0; i < f.threats && i < kAiCrestaThreats; ++i)
+            {
+                const float dx = f.tx[i] + f.tvx[i] * t - x, dy = f.ty[i] + f.tvy[i] * t - y;
+                const float clear = std::sqrt(dx * dx + dy * dy) - f.tr[i];
+                if (clear < worst) worst = clear;
+                if (s == 1 && m == 0 && clear < nearest) nearest = clear;
+            }
+            if (f.beamW > 0.0f) { const float c = std::fabs(x - f.beamX) - 0.5f * f.beamW - 0.4f; if (c < worst) worst = c; }
+        }
+        const float ex = f.px + kDX[m] * f.speed * 0.3f, ey = f.py + kDY[m] * f.speed * 0.3f;
+        float score = (std::min)(worst, 3.0f) * 6.0f;                   // clearance matters most, up to three units
+        if (worst < 0.45f) score -= 40.0f;                              // a predicted hit
+        if (f.phoenix) score = 10.0f;                                   // the firebird cannot be hurt: hunt instead
+        if (f.hasPod) score -= 0.9f * (std::fabs(ex - f.podX) + 0.6f * std::fabs(ey - f.podY));
+        else if (f.hasTarget) score -= 0.7f * std::fabs(ex - f.targetX) + ((f.targetY - ey < 2.5f) ? 2.0f : 0.0f);   // under the target, not on top of it
+        score -= 0.35f * std::fabs(ey - (f.bossActive ? 2.6f : 3.4f));  // the comfortable height
+        if (m == 0) score += 0.4f;                                      // a little calm
+        if (score > best) { best = score; pick = m; }
+    }
+    out.mx = kDX[pick]; out.my = kDY[pick];
+    out.fire = true;
+    out.formation = f.formationReady && f.parts >= 1 && !f.phoenix && (nearest < 1.6f || f.bossActive);
+    return out;
+}
+
+// ================================================================================================
+//  TIME AGENT (Alt+F2)
+// ================================================================================================
+// A level's pressure.  It climbs without pause over all 2000 levels, quickly at first and ever more gently (p = climb / (climb + 150): 0 at level 1,
+// 0.5 at level 151, 0.93 at level 2000), so level 2000 is ferocious but still flyable.  Difficulty sets the starting point of every figure.
+AITimePace GamingAI::PlanTimePace(int level, int difficulty)
+{
+    const int lv = level < 1 ? 1 : (level > 2000 ? 2000 : level);
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    const float climb = static_cast<float>(lv - 1);
+    const float p = climb / (climb + 150.0f);
+    static const float kSpeed[4] = { 4.4f, 5.4f, 6.1f, 6.8f };
+    static const float kTurn[4]  = { 52.0f, 66.0f, 80.0f, 96.0f };
+    static const float kFire[4]  = { 3.1f, 2.4f, 1.9f, 1.5f };
+    static const float kShot[4]  = { 8.0f, 9.5f, 11.0f, 12.5f };
+    static const float kGap[4]   = { 1.45f, 1.1f, 0.9f, 0.7f };
+    static const int   kQuota[4] = { 36, 48, 56, 64 };
+    static const float kBoss[4]  = { 0.7f, 1.0f, 1.35f, 1.7f };
+    static const float kBossFire[4] = { 1.30f, 1.0f, 0.78f, 0.60f };
+    static const float kBossShot[4] = { 0.85f, 1.0f, 1.18f, 1.36f };
+    AITimePace out;
+    out.foeSpeed = (std::min)(9.5f, kSpeed[d] * (1.0f + 0.55f * p));
+    out.turnRate = kTurn[d] * (1.0f + 0.6f * p);
+    out.fireInterval = (std::max)(0.45f, kFire[d] * (1.0f - 0.5f * p));
+    out.shotSpeed = (std::min)(17.0f, kShot[d] * (1.0f + 0.5f * p));
+    out.lead = (std::min)(0.9f, 0.1f + 0.15f * static_cast<float>(d) + 0.3f * p);
+    out.maxFoes = (std::min)(28, 8 + 2 * d + static_cast<int>(16.0f * p));
+    out.foeSpeed = (std::min)(out.foeSpeed, 8.5f);                    // fighters never out-run the player's 9.5 cruise (aces fly 1.22 x: the afterburner leaves them too)
+    out.maxShots = (std::min)(180, 30 + 10 * d + static_cast<int>(110.0f * p));
+    out.spawnGap = (std::max)(0.22f, kGap[d] * (1.0f - 0.5f * p));
+    out.killQuota = kQuota[d] + (std::min)(24, (lv - 1) / 10);
+    out.armour = (std::min)(6, static_cast<int>(climb * 0.006f * (1.0f + 0.5f * static_cast<float>(d))));
+    out.aceShare = (std::min)(0.40f, 0.08f + 0.04f * static_cast<float>(d) + 0.30f * p);
+    out.heavyShare = (std::min)(0.25f, 0.06f + 0.02f * static_cast<float>(d) + 0.15f * p);
+    out.formationChance = 0.22f + 0.05f * static_cast<float>(d);
+    out.missileShare = (std::min)(0.7f, 0.25f + 0.1f * static_cast<float>(d) + 0.2f * p);
+    out.bossArmour = (std::min)(30.0f, 1.0f + 0.03f * climb) * kBoss[d];
+    out.bossFire = kBossFire[d] * (1.0f - 0.2f * p);
+    out.bossShot = kBossShot[d] * (1.0f + 0.25f * p);
+    out.bossSpeed = 4.4f + 0.3f * static_cast<float>(d) + 1.5f * p;
+    return out;
+}
+
+// The attract-mode plane.  It tries sixteen headings.  For each it flies a short path (first along its present heading while it turns, at the plane's
+// turn rate, then straight on) and measures, over the next second, how close every reported danger comes; the heading whose closest approach stays
+// widest wins, and among safe headings it prefers the one that points the nose at a parachutist, the boss or the nearest enemy (to shoot it).  Fire is
+// held throughout.  It drops a time bomb when it is boxed in: no heading keeps it clear, or six dangers are within three units.
+AITimeOrder GamingAI::PilotTimeAgent(const AITimeFacts& f)
+{
+    AITimeOrder out;
+    out.heading = f.heading;
+    auto wrap = [](float a) { while (a > 180.0f) a -= 360.0f; while (a < -180.0f) a += 360.0f; return a; };
+    // the bearing it would like to point at: a parachutist (no danger near), the boss, else the nearest enemy
+    bool haveGoal = false; float goalX = 0.0f, goalZ = 0.0f;
+    if (f.hasBoss) { haveGoal = true; goalX = f.bossX; goalZ = f.bossZ; }
+    else if (f.targets > 0) { haveGoal = true; goalX = f.gx[0]; goalZ = f.gz[0]; }
+    if (f.hasChute)
+    {
+        const float cx = f.chuteX - f.px, cz = f.chuteZ - f.pz;
+        if (cx * cx + cz * cz < 15.0f * 15.0f) { haveGoal = true; goalX = f.chuteX; goalZ = f.chuteZ; }
+    }
+    const float goalBearing = haveGoal ? std::atan2(goalX - f.px, goalZ - f.pz) * 57.29578f : f.heading;
+    float bestCost = 1.0e9f, bestH = f.heading, bestClear = 0.0f;
+    int crowd = 0;
+    for (int i = 0; i < f.threats; ++i) { const float dx = f.tx[i] - f.px, dz = f.tz[i] - f.pz; if (dx * dx + dz * dz < 9.0f) ++crowd; }
+    for (int c = 0; c < 16; ++c)
+    {
+        const float h = 22.5f * static_cast<float>(c);
+        const float turn = std::fabs(wrap(h - f.heading));
+        const float turnT = turn / (std::max)(1.0f, f.turnRate);
+        const float hr = h * 0.0174533f, h0 = f.heading * 0.0174533f;
+        float clear = 1.0e9f, danger = 0.0f;
+        for (int s = 1; s <= 8; ++s)
+        {
+            const float t = 0.125f * static_cast<float>(s);
+            const float t0 = (std::min)(t, turnT), t1 = t - t0;                                 // on the old heading while turning (half way round on average), then the new one
+            const float ox = f.px + f.speed * (std::sin(h0) * t0 * 0.5f + std::sin(hr) * (t0 * 0.5f + t1));
+            const float oz = f.pz + f.speed * (std::cos(h0) * t0 * 0.5f + std::cos(hr) * (t0 * 0.5f + t1));
+            for (int i = 0; i < f.threats; ++i)
+            {
+                const float dx = f.tx[i] + f.tvx[i] * t - ox, dz = f.tz[i] + f.tvz[i] * t - oz;
+                const float d = std::sqrt(dx * dx + dz * dz) - f.tr[i];
+                if (d < clear) clear = d;
+                if (d < 1.0f) danger += (1.0f - d) * (1.0f - d) * (1.3f - t);                 // near and soon is worst
+            }
+        }
+        float cost = danger * 40.0f + (clear < 0.6f ? 30.0f : 0.0f);
+        cost += 0.8f * std::fabs(wrap(h - goalBearing)) / 180.0f;                                 // nose toward the goal
+        cost += 0.15f * turn / 180.0f;                                                            // and no needless turning
+        if (cost < bestCost) { bestCost = cost; bestH = h; bestClear = clear; }
+    }
+    out.heading = bestH;
+    out.fire = true;
+    out.bomb = f.bombs > 0 && (crowd >= 6 || (bestClear < 0.1f && f.threats > 0));
+    // the AFTERBURNER: light it when something is closing from behind within six units, or the best heading still passes close
+    int chasers = 0;
+    const float hx = std::sin(f.heading * 0.0174533f), hz = std::cos(f.heading * 0.0174533f);
+    for (int i = 0; i < f.threats; ++i)
+    {
+        const float dx = f.tx[i] - f.px, dz = f.tz[i] - f.pz;
+        if (dx * dx + dz * dz < 36.0f && dx * hx + dz * hz < 0.0f && (f.tvx[i] * hx + f.tvz[i] * hz) > 0.0f) ++chasers;
+    }
+    out.boost = f.boostGauge > 0.25f && (chasers > 0 || bestClear < 0.5f);
+    return out;
+}
+
+// ================================================================================================
+//  HIGH RISE AGENT 2027 (Alt+F3)
+// ================================================================================================
+// A building's pressure.  It climbs without pause through all 2000 buildings (p = climb / (climb + 100): 0 at building 1, 0.5 at 101, 0.95 at 2000),
+// so EVERY new building's enemies walk a little faster, aim a little quicker and fire a little more often than the last - and difficulty sets where
+// each figure starts.  The new enemy kinds join over the first 25 buildings.
+AIRisePace GamingAI::PlanRisePace(int level, int difficulty)
+{
+    const int lv = level < 1 ? 1 : (level > 2000 ? 2000 : level);
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    const float climb = static_cast<float>(lv - 1);
+    const float p = climb / (climb + 100.0f);
+    static const float kSpeed[4] = { 1.7f, 2.1f, 2.5f, 2.9f };
+    static const float kGap[4]   = { 2.6f, 2.0f, 1.6f, 1.3f };
+    static const float kAim[4]   = { 0.85f, 0.65f, 0.50f, 0.40f };
+    static const float kShot[4]  = { 7.5f, 9.0f, 10.5f, 12.0f };
+    static const float kSpawn[4] = { 4.2f, 3.4f, 2.8f, 2.3f };
+    AIRisePace out;
+    out.foeSpeed  = (std::min)(4.0f, kSpeed[d] * (1.0f + 1.1f * p));          // faster and faster (never quite the agent's 4.2: he can always break away)
+    out.fireGap   = (std::max)(0.3f, kGap[d] * (1.0f - 0.7f * p));
+    out.aimTime   = (std::max)(0.16f, kAim[d] * (1.0f - 0.6f * p));
+    out.shotSpeed = (std::min)(22.0f, kShot[d] * (1.0f + 0.8f * p));
+    out.duckShare = (std::min)(0.5f, 0.12f + 0.06f * static_cast<float>(d) + 0.25f * p);
+    out.dodge     = (std::min)(0.6f, 0.10f + 0.08f * static_cast<float>(d) + 0.30f * p);
+    out.maxFoes   = (std::min)(11, 3 + d + static_cast<int>(7.0f * p));     // more of them in the building at once
+    out.spawnGap  = (std::max)(0.6f, kSpawn[d] * (1.0f - 0.7f * p));       // popping out of the doors ever more often
+    out.armour    = (std::min)(4, static_cast<int>(climb * 0.002f * (1.0f + 0.5f * static_cast<float>(d))));      // (extra hits from building 501 on EASY, 334 on NORMAL)
+    out.kinds     = (lv >= 25) ? 6 : ((lv >= 15) ? 5 : ((lv >= 10) ? 4 : ((lv >= 6) ? 3 : ((lv >= 3) ? 2 : 1))));
+    out.alarmSecs = (std::max)(45.0f, 150.0f - 15.0f * static_cast<float>(d) - 60.0f * p);
+    out.squatTime = (std::max)(0.14f, 0.34f - 0.04f * static_cast<float>(d) - 0.12f * p);   // the squat before a low shot: slower early, quicker later (never instant)
+    return out;
+}
+
+// A repeatable 0 .. 1 "dice roll" for one enemy: it changes twice a second, so a choice (dodge or not, crouch or not) holds for half a second
+// instead of flickering every frame, and two enemies never roll alike.  No state, no allocation.
+static float RiseRoll(int id, float time, int salt)
+{
+    uint32_t h = static_cast<uint32_t>(id) * 2654435761u ^ (static_cast<uint32_t>(time * 2.0f) + static_cast<uint32_t>(salt) * 40503u) * 2246822519u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
+    return static_cast<float>(h & 0xFFFFu) / 65535.0f;
+}
+
+// One security agent's choice this frame.  THE HUNT: on another floor he heads for the stairs that lead toward the player's floor; on the player's
+// floor he turns to face him, closes to (or backs off to) the distance his kind likes, raises his gun, and fires once he has held the player in his
+// sights for the aim time (longer in the dark).  He fires LOW from a crouch at a ducking player (and sometimes anyway, so standing still is never
+// safe), HIGH at a jumping one, and he ducks / jumps the player's bullets he sees coming with the pace's dodge chance.
+AIRiseFoeOrder GamingAI::ChooseRiseFoe(const AIRiseFoeFacts& f, const AIRisePace& pace)
+{
+    AIRiseFoeOrder o;
+    o.face = f.face;
+    const float dx = f.playerX - f.x, adx = std::fabs(dx);
+    // ---- RIDING A LIFT: he sends the car to the agent's floor (as near as its span allows) and steps out when it stands level there
+    if (f.inCar)
+    {
+        o.rideTo = (std::clamp)(f.playerFloor, f.carLo0, f.carHi0);
+        const float level = std::round(f.carFloor);
+        if (std::fabs(f.carFloor - level) < 0.03f && static_cast<int>(level) == o.rideTo) { o.exitCar = true; o.move = (dx >= 0.0f) ? 1 : -1; o.face = o.move; }
+        return o;
+    }
+    const bool sameFloor = f.floor == f.playerFloor && !f.playerHidden;
+    if (sameFloor)
+    {
+        o.face = (dx >= 0.0f) ? 1 : -1;
+        // dodging the agent's bullets (a choice held for half a second by RiseRoll)
+        if (f.incomingHigh && RiseRoll(f.id, f.time, 1) < pace.dodge) o.duck = true;
+        else if (f.incomingLow && RiseRoll(f.id, f.time, 2) < pace.dodge) o.jump = true;
+        // in the dark (light under 0.3) he only sees the agent within four units
+        const bool sees = f.light > 0.3f || adx < 4.0f;
+        // keep his kind's favourite distance: close in when far, back off when the agent is in his face
+        const float want = f.range;
+        if (adx > want + 1.5f) o.move = o.face;
+        else if (adx < (std::min)(2.5f, want * 0.6f)) o.move = -o.face;
+        if (!sees) { o.move = o.face; return o; }                                   // unseen: walk toward the noise
+        o.aiming = adx < 17.0f && f.onScreen;                                       // (never a shot from off screen: he must be in the player's view first)
+        const float aimNeed = pace.aimTime * ((f.light < 0.5f) ? 1.6f : 1.0f);
+        if (o.aiming && f.aimed >= aimNeed && f.gunReady <= 0.0f && !o.jump)
+        {
+            o.move = 0;                                                              // a shooter plants his feet
+            const bool low = !f.playerAirborne && (f.playerDucking || RiseRoll(f.id, f.time, 3) < pace.duckShare);
+            if (low)
+            {
+                // A LOW SHOT comes from a squat: he drops into it first and may fire only once he has been down pace.squatTime - the
+                // visible squat is the agent's warning to jump.
+                o.duck = true;
+                if (f.crouchedFor >= pace.squatTime) { o.fire = true; o.fireLow = true; }
+            }
+            else o.fire = true;
+        }
+        return o;
+    }
+    // ---- another floor: hunt him down by the stairs OR a lift, whichever gets there sooner
+    if (f.playerHidden && f.floor == f.playerFloor) { o.move = (RiseRoll(f.id, f.time * 0.25f, 4) < 0.5f) ? -1 : 1; o.face = o.move; return o; }   // lost him: patrol
+    const float sx = (f.playerFloor < f.floor) ? f.stairDownX : f.stairUpX;
+    {
+        // the cost in seconds: the stairs (walk to the flight, then about 2.4 s a flight plus the walk to the next) against each lift that runs
+        // toward his floor (walk to it, wait for the car, ride, then any flights left).  Each enemy weighs the lifts a little differently
+        // (a hashed preference held for five seconds), so a squad splits between the stairs and the lifts instead of moving as one.
+        const int dirF = (f.playerFloor < f.floor) ? -1 : 1, left = (f.playerFloor > f.floor) ? f.playerFloor - f.floor : f.floor - f.playerFloor;
+        const float spd = (std::max)(0.5f, f.walkSpeed), perFlight = 2.4f + 9.0f / spd;
+        float best = (sx > 1.0e8f) ? 1.0e9f : std::fabs(sx - f.x) / spd + perFlight * static_cast<float>(left);
+        int use = -1, useTo = -1;
+        const float liking = 0.75f + 0.5f * RiseRoll(f.id, f.time * 0.2f, 5);
+        for (int c = 0; c < f.cars; ++c)
+        {
+            const int reach = (std::clamp)(f.playerFloor, f.carLo[c], f.carHi[c]);
+            const int gain = (reach > f.floor) ? reach - f.floor : f.floor - reach;
+            if (gain == 0 || ((reach - f.floor) > 0) != (dirF > 0)) continue;
+            const float cost = (std::fabs(f.carX[c] - f.x) / spd + std::fabs(f.carPos[c] - static_cast<float>(f.floor)) * 1.0f + static_cast<float>(gain) * 0.9f + 1.2f) * liking
+                             + perFlight * static_cast<float>(left - gain);
+            if (cost < best) { best = cost; use = c; useTo = reach; }
+        }
+        if (use >= 0)
+        {
+            const float d = f.carX[use] - f.x;
+            if (std::fabs(d) > 0.3f) { o.move = (d > 0.0f) ? 1 : -1; o.face = o.move; }
+            else if (f.carHere[use]) { o.car = use; o.rideTo = useTo; }                 // the car is here, open: board it
+            else o.face = (dx >= 0.0f) ? 1 : -1;                                        // wait for it, watching the agent's side
+            return o;
+        }
+    }
+    if (sx > 1.0e8f) { o.move = (dx >= 0.0f) ? 1 : -1; o.face = o.move; return o; }
+    const float ds = sx - f.x;
+    if (std::fabs(ds) < 0.35f) o.climb = (f.playerFloor < f.floor) ? -1 : 1;
+    else { o.move = (ds > 0.0f) ? 1 : -1; o.face = o.move; }
+    return o;
+}
+
+// The attract-mode agent.  Priorities, highest first:
+//   1. DODGE: an enemy bullet reaching him within 0.45 s - duck under a high one, jump over a low one.
+//   2. FIGHT: an enemy on his floor within 13 units - turn to face him, DUCK (a crouched shot hits a standing or crouching enemy, and the enemies'
+//      high shots pass over) and FIRE; when the enemy stands under a ceiling lamp, jump and shoot the lamp down on him instead.
+//   3. OBJECTIVE: walk to the goal the adapter picked (the next secret door, then the getaway car) and press UP to use it; on another floor take the
+//      cheaper way there - the stairs, or an elevator whose shaft reaches toward the goal (walk + wait + ride, compared in seconds).
+AIRiseOrder GamingAI::PilotRise(const AIRiseFacts& f)
+{
+    AIRiseOrder o;
+    if (f.busy) return o;
+    const float walk = (std::max)(0.5f, f.walkSpeed);
+    auto sgn = [](float v) { return (v >= 0.0f) ? 1.0f : -1.0f; };
+    const bool atStairTop = std::fabs(f.x - f.stairDownX) < 1.25f;                   // (the game takes DOWN within 1.1 of a stair head as "go down")
+    // ---- 1. dodge
+    float soonest = 1.0e9f; float soonY = 0.0f;
+    for (int i = 0; i < f.shots; ++i)
+    {
+        if (f.shotV[i] <= 0.0f) continue;                                             // flying away from him
+        const float t = std::fabs(f.shotDx[i]) / f.shotV[i];
+        if (t < soonest) { soonest = t; soonY = f.shotY[i]; }
+    }
+    bool duck = false;
+    if (!f.inCar && soonest < 0.45f)
+    {
+        if (soonY > 1.3f) duck = true;                                                // a high (standing-height) shot: get under it - the game's shots fly at about 1.56 standing, 1.05 crouched
+        else if (!f.airborne) o.jump = true;                                          // a knee-height shot: hop over it
+    }
+    // ---- 2. fight
+    int best = -1; float bestD = 13.0f;
+    for (int i = 0; i < f.foes; ++i) if (std::fabs(f.foeDx[i]) < bestD) { bestD = std::fabs(f.foeDx[i]); best = i; }
+    if (best >= 0 && !f.inCar)
+    {
+        const float dir = sgn(f.foeDx[best]);
+        if (static_cast<int>(dir) != f.face) { o.mx = dir * 0.5f; o.down = duck && !atStairTop; o.jump = o.jump && !duck; return o; }   // turn to face him first
+        if (f.foeUnderLamp[best] && bestD < 7.0f && !f.foeAiming[best] && !duck && !f.airborne) { o.jump = true; o.fire = true; return o; }   // drop the lamp on him
+        if (!o.jump) duck = true;                                                     // fight from a crouch
+        if (atStairTop) { duck = false; o.mx = -sgn(f.stairDownX - f.x) * 0.6f; }   // (down on the stair head would take the stairs: step off it first)
+        o.down = duck; o.fire = true;
+        return o;
+    }
+    if (duck && !atStairTop) { o.down = true; return o; }
+    if (o.jump) return o;
+    // ---- 3. objective: riding an elevator (the adapter lists the ridden car first)
+    if (f.inCar)
+    {
+        const int lo = (f.cars > 0) ? f.carLo[0] : 0, hi = (f.cars > 0) ? f.carHi[0] : f.floors;
+        const int target = (std::clamp)(f.goalFloor, lo, hi);
+        const float diff = static_cast<float>(target) - f.carFloor;
+        if (std::fabs(diff) > 0.45f) { if (diff > 0.0f) o.up = true; else o.down = true; return o; }   // hold the button until the car nears the floor (it stops at the next one)
+        if (std::fabs(f.carFloor - std::round(f.carFloor)) < 0.03f)                   // level with the floor: step out toward the goal (or the stairs onward)
+        {
+            float tx = f.goalX;
+            if (f.goalFloor != f.floor) tx = (f.goalFloor < f.floor) ? f.stairDownX : f.stairUpX;
+            o.mx = (tx > 1.0e8f) ? 1.0f : sgn(tx - f.x);
+        }
+        return o;
+    }
+    if (f.goalFloor == f.floor)
+    {
+        const float d = f.goalX - f.x;
+        if (std::fabs(d) < 0.3f) o.up = true; else o.mx = sgn(d) * ((std::fabs(d) < 1.0f) ? 0.5f : 1.0f);
+        return o;
+    }
+    // another floor: stairs or an elevator, whichever gets him there sooner
+    const int dirF = (f.goalFloor < f.floor) ? -1 : 1, floorsLeft = (f.goalFloor > f.floor) ? f.goalFloor - f.floor : f.floor - f.goalFloor;
+    const float perFloorStairs = 2.2f + 9.0f / walk;                                  // a flight of stairs plus the walk to the next flight
+    const float sx = (dirF < 0) ? f.stairDownX : f.stairUpX;
+    float bestCost = (sx > 1.0e8f) ? 1.0e9f : std::fabs(sx - f.x) / walk + perFloorStairs * static_cast<float>(floorsLeft);
+    int useCar = -1;
+    for (int c = 0; c < f.cars; ++c)
+    {
+        const int reach = (std::clamp)(f.goalFloor, f.carLo[c], f.carHi[c]);
+        const int gain = (reach > f.floor) ? reach - f.floor : f.floor - reach;
+        if (gain == 0 || ((reach - f.floor) > 0) != (dirF > 0)) continue;
+        const float cost = std::fabs(f.carX[c] - f.x) / walk + std::fabs(f.carPos[c] - static_cast<float>(f.floor)) * 1.2f + static_cast<float>(gain) * 1.2f + 1.5f
+                         + perFloorStairs * static_cast<float>(floorsLeft - gain);
+        if (cost < bestCost) { bestCost = cost; useCar = c; }
+    }
+    if (useCar >= 0)
+    {
+        const float d = f.carX[useCar] - f.x;
+        if (std::fabs(d) > 0.25f) { o.mx = sgn(d) * ((std::fabs(d) < 1.0f) ? 0.5f : 1.0f); return o; }
+        if (f.carHere[useCar]) { if (dirF > 0) o.up = true; else o.down = true; }  // the car is here with its doors open: step in
+        return o;                                                                    // else wait for it
+    }
+    if (sx > 1.0e8f) { o.mx = (f.goalX > f.x) ? 1.0f : -1.0f; return o; }
+    const float d = sx - f.x;
+    if (std::fabs(d) < 0.3f) { if (dirF < 0) o.down = true; else o.up = true; }
+    else o.mx = sgn(d) * ((std::fabs(d) < 1.0f) ? 0.5f : 1.0f);
+    return o;
 }

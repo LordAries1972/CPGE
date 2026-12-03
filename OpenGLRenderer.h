@@ -336,6 +336,7 @@ public:
     // Helper Functions
     bool SetFullScreen(void) override;                                          // Set display to fullscreen mode
     bool SetFullExclusive(uint32_t width, uint32_t height) override;            // Set exclusive fullscreen with specific resolution
+    bool SetFullExclusive(uint32_t width, uint32_t height, int refreshHz);
     bool SetWindowedScreen(void) override;                                      // Set display to windowed mode
     bool SetDisplayMode(DisplayMode mode, int width, int height, int refreshHz) override;
     bool SetDisplayMode() override;
@@ -346,6 +347,11 @@ public:
     void DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
                     const MyColor& color, float thickness = 2.0f, bool is2D = true) override;
     void DrawFilledPolygon(const Vector2* points, int count, const MyColor& color) override;
+    // BATCHED 2D (see "Batched 2D stream" below): these queue their triangles instead of drawing one at a time.
+    void DrawFilledPolygonBatch(const Vector2* const* polys, const int* counts, int n, const MyColor& color) override;
+    void DrawLine(float startX, float startY, float endX, float endY, const MyColor& color, float thickness = 2.0f, bool is2D = true) override;
+    void DrawCornerCut(float startX, float startY, float endX, float endY, const MyColor& color, float thickness = 2.0f, bool is2D = true) override;
+    void Flush2D() override;                                                    // draw everything queued and leave 2D state (see Renderer::Flush2D)
     void DrawMyText(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize) override; // Render text string
     void DrawMyText(const std::wstring& text, const Vector2& position, const Vector2& size, const MyColor& color, const float FontSize) override; // Render text in bounds
     void DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, const std::wstring& fontName); // Render text with specific font
@@ -567,6 +573,23 @@ private:
     bool CreatePlanarResourcesGL();                                             // Render (GL context) thread
     void PlanarPlanGL();                                                        // Registers reflector planes + decides active (BEFORE RenderShadowPassGL / b6)
     void ReleasePlanarResourcesGL();                                            // Called from Cleanup()
+
+    // ---- Render Angle (RenderAngle.h).  Nothing here exists at angle 0 (frame draws to framebuffer 0 as before). ----
+    // While an angle is latched the whole frame draws into m_angleFBO (canvas = window size, axes swapped at 90 / 270)
+    // and PresentRenderAngleGL() rotates it into framebuffer 0 before capture + swap.  iOrigWidth / iOrigHeight report
+    // the canvas; m_anglePhysW / H keep the real drawable size.
+    int             m_angle         = 0;                                        // latched in Initialize(): 0..3
+    GLuint          m_angleFBO      = 0;
+    GLuint          m_angleTex      = 0;                                        // RGBA8 canvas colour
+    GLuint          m_angleDepthRB  = 0;                                        // DEPTH24_STENCIL8 canvas depth
+    GLuint          m_angleProg     = 0;                                        // rotate copy (angle baked in)
+    GLuint          m_angleVAO      = 0;                                        // empty VAO (core profile needs one bound)
+    int             m_angleCanvasW  = 0, m_angleCanvasH = 0;
+    int             m_anglePhysW    = 0, m_anglePhysH   = 0;
+    GLuint MainFramebufferGL() const { return m_angleFBO; }                   // "framebuffer 0" of the main pass (0 at angle 0)
+    void   SyncRenderAngleGL();                                                // top of frame: canvas size / FBO / iOrig / camera
+    void   PresentRenderAngleGL();                                             // canvas -> framebuffer 0, rotated
+    void   ReleaseRenderAngleGL();                                             // Called from Cleanup()
     GLuint          m_planarFBO   = 0;
     GLuint          m_planarTex   = 0;                                          // GL_TEXTURE_2D_ARRAY RGBA8, MAX_PLANAR_PLANES layers
     GLuint          m_planarDepthRB = 0;                                        // DEPTH_COMPONENT24 renderbuffer
@@ -613,10 +636,55 @@ private:
     // 2D rendering helpers
     void Render2DQuad(GLuint textureID, int x, int y, int w, int h,
                       int srcX, int srcY, int srcW, int srcH,
-                      const MyColor& tint, bool wrap);                          // Internal 2D textured quad renderer
+                      const MyColor& tint, bool wrap,
+                      int texW = 0, int texH = 0);                              // Internal 2D textured quad renderer; texW / texH = the texture's size when the caller knows it (skips a driver query), 0 = ask GL
     void Render2DQuadUV(GLuint textureID, int x, int y, int w, int h,
                         float u0, float v0, float u1, float v1,
-                        const MyColor& tint);                                   // Internal 2D textured quad renderer (sub-pixel float UV)
+                        const MyColor& tint, bool wrap = false);                // Internal 2D textured quad renderer (sub-pixel float UV)
+
+    // ---- BATCHED 2D STREAM (critical OpenGL optimisation, 3 Dec 2026) -------------------------------------------------------------------------------------
+    // The vector games draw tens of thousands of polygons, lines and rectangles a frame.  Drawn one GL call each (with the program, the uniforms and five
+    // state changes re-issued every time, and a line rasterised as up to 256 one-quad draws) OpenGL spent 50-130 ms a frame on 2D alone.  Now every 2D
+    // primitive - solid or textured - is appended to ONE CPU vertex stream (position, UV and an RGBA colour per vertex, so changing colour costs nothing)
+    // and the stream is drawn with a single glDrawArrays when something forces it out:
+    //   * the texture or its wrap mode changes (the key of the current run: texture 0 = solid colour),
+    //   * a clip rect is pushed / popped, the 3D pass starts, FXManager draws a full-screen quad (Flush2D), the frame is captured / presented,
+    //   * a queued texture is about to be deleted, re-uploaded or re-filtered, or the stream is full (kBatch2DMaxVerts).
+    // Painter's order is exact: the stream is one ordered list and every break flushes what came before.  The 2D state (program, blend on, depth and
+    // culling off) is entered once and kept until Leave2DState(), instead of being set and restored around every quad.
+    // Anti-aliasing with AA on and MSAA off keeps its smoothed one-pixel polygon outlines: they are queued as GL_LINES and drawn right after the fills of
+    // the same polygon call (same colour, so the order inside one call does not matter).
+    struct Batch2DVertex { float x, y, u, v; uint32_t rgba; };                  // 20 bytes; rgba bytes in memory: R, G, B, A (normalised GL_UNSIGNED_BYTE x 4)
+    static constexpr size_t kBatch2DMaxVerts = size_t(1) << 16;                 // 65,536 vertices (1.25 MB) per upload; a full stream flushes itself
+    std::vector<Batch2DVertex> m_b2dTris;                                       // GL_TRIANGLES of the current run
+    std::vector<Batch2DVertex> m_b2dLines;                                      // GL_LINES (AA polygon outlines) of the current run, drawn after the triangles
+    GLuint   m_b2dProgram = 0, m_b2dVAO = 0, m_b2dVBO = 0;                      // the batch shader (k_b2dVertGLSL / k_b2dFragGLSL) and its vertex layout
+    GLint    m_b2dLocOrtho = -1, m_b2dLocUseTex = -1, m_b2dLocTex = -1;
+    bool     m_b2dReady = false;                                                // false: shader failed to link - every call falls back to the immediate paths
+    GLuint   m_b2dTex = 0;                                                      // key of the current run: texture (0 = solid)...
+    bool     m_b2dWrap = false;                                                 // ...and its wrap mode (GL_REPEAT when true)
+    int      m_b2dUseTexUploaded = -1;                                          // last uUseTex value sent (-1 = unknown)
+    uint32_t m_orthoVersion = 1;                                                // bumped whenever m_cachedOrtho is rebuilt...
+    uint32_t m_b2dOrthoUploaded = 0, m_2dOrthoUploaded = 0;                     // ...so each program uploads the matrix only after a resize
+    bool     m_2dStateActive = false;                                           // 2D state entered (depth / cull off, blend on)
+    GLuint   m_2dBoundProgram = 0, m_2dBoundVAO = 0;                            // what Enter2DState / the draws last bound while in 2D state
+
+    bool CreateBatch2DResources();                                              // compile the batch shader + VAO / VBO (LoadShaders); false = fall back
+    void ReleaseBatch2DResources();
+    bool UpdateCachedOrtho();                                                   // (re)build m_cachedOrtho for the render target; false when it has no size
+    void Enter2DState(GLuint program);                                          // depth / cull off, blend on, program bound - only what is not already set
+    void Leave2DState();                                                        // back to the 3D defaults (depth / cull on, program / VAO / texture 0)
+    void FlushBatch2D();                                                        // draw the queued run (stays in 2D state)
+    void Reset2DFrameState();                                                   // frame start: drop anything left from an aborted frame, forget bound state
+    void Batch2DKey(GLuint tex, bool wrap);                                     // start (or continue) a run with this texture / wrap mode
+    void Batch2DReserve(size_t verts);                                          // flush first if `verts` more would not fit
+    void Batch2DTri(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t rgba);                    // one solid triangle
+    void Batch2DQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, uint32_t rgba); // axis-aligned rect as two triangles
+    void Batch2DFan(const Vector2* p, int n, uint32_t rgba);                    // convex polygon as a triangle fan (n - 2 triangles)
+    void Batch2DOutline(const Vector2* p, int n, uint32_t rgba);                // closed outline as GL_LINES pairs (AA)
+    void Batch2DThickSegment(float x0, float y0, float x1, float y1, float width, uint32_t rgba);                  // oriented quad, square caps (joins close)
+    void DrawFilledPolygonImmediate(const Vector2* points, int count, const MyColor& color);                       // the old one-call path (shader fallback)
+    static uint32_t PackRGBA(const MyColor& c) { return uint32_t(c.r) | (uint32_t(c.g) << 8) | (uint32_t(c.b) << 16) | (uint32_t(c.a) << 24); }
 
     // Text rendering (GDI-to-texture on Windows)
     GLuint RenderTextToTexture(const std::wstring& text, const std::wstring& fontName,

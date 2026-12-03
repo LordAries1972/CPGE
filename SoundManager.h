@@ -131,9 +131,12 @@ namespace SoundSystem {
         //   StopBankSound / StopAllBankSounds : silence one slot / everything.
         bool RegisterBankSound(int slot, const std::wstring& file, int voices = 1, unsigned minGapMs = 0, unsigned maxPlayMs = 0, float gain = 1.0f);
         bool IsBankSoundLoaded(int slot);
-        void PlayBankSound(int slot, float volume = 1.0f);
+        // `rate` = playback-rate ratio for THIS play (1 = as recorded, <1 slower / lower, >1 faster / higher; clamped 0.25 .. 4).  The voice's frequency is only touched when it differs from its last one.
+        void PlayBankSound(int slot, float volume = 1.0f, float rate = 1.0f);
         void PlayBankLoop(int slot, float volume = 1.0f);
         void SetBankLoopGain(int slot, float volume);
+        // Changes the PITCH of a looping sound that is playing: ratio 1 = as recorded, 2 = an octave up (clamped to 0.25 .. 4).  Used for engine revs; cheap to call every frame (unchanged ratios cost nothing).
+        void SetBankLoopRate(int slot, float ratio);
         void StopBankSound(int slot);
         void StopAllBankSounds();
 
@@ -216,6 +219,7 @@ namespace SoundSystem {
             unsigned long long started = 0;                     // GetTickCount64() when it began; 0 = idle
             float level = 0.0f;
             float appliedGain = -1.0f;                         // last successful effective gain; avoids repeated log/driver work
+            float appliedRate = -1.0f;                         // last successful playback-rate ratio (SetBankLoopRate); avoids repeated driver calls
             bool loop = false;                                  // started by PlayBankLoop: follows the AMBIENT volume as well
         };
         struct BankSound {
@@ -223,6 +227,7 @@ namespace SoundSystem {
             unsigned long long lastPlayed = 0;
             unsigned minGapMs = 0, maxPlayMs = 0;
             float gain = 1.0f;
+            unsigned long baseFreq = 0;                         // the sample's own rate in Hz (the reference for SetBankLoopRate)
             bool ok = false;
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
             LoadedSFX pcm;   // the slot's PCM; every voice's ma_audio_buffer references it (no copy per voice)
@@ -246,11 +251,11 @@ namespace SoundSystem {
         std::thread m_workerThread;
 
         const std::unordered_map<SFX_ID, std::wstring> sfxFileNames = {
-            { SFX_ID::SFX_CLICK,    L"./Assets/click1.wav" },
-            { SFX_ID::SFX_BEEP,   L"./Assets/beep1.wav" },
-            { SFX_ID::SFX_VOICE1,   L"./Assets/voice1.wav" },
-//            { SFX_ID::SFX_ALERT,   L"./Assets/alert.wav" },
-//            { SFX_ID::SFX_CANCEL,  L"./Assets/cancel.wav" }
+            { SFX_ID::SFX_CLICK,    L"./Assets/Samples/click1.wav" },
+            { SFX_ID::SFX_BEEP,   L"./Assets/Samples/beep1.wav" },
+            { SFX_ID::SFX_VOICE1,   L"./Assets/Samples/voice1.wav" },
+//            { SFX_ID::SFX_ALERT,   L"./Assets/Samples/alert.wav" },
+//            { SFX_ID::SFX_CANCEL,  L"./Assets/Samples/cancel.wav" }
         };
     };
 

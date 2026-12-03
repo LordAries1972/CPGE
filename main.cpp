@@ -93,6 +93,7 @@
 #endif
 
 #include "Renderer.h"
+#include "RenderAngle.h"                             // Render Angle: GUI pointer mapping while the picture is rotated
 #if defined(PLATFORM_WINDOWS)
     #if defined(__USE_DIRECTX_11__)
         #include "DX11Renderer.h"
@@ -297,6 +298,37 @@ std::wstring baseDir = L"";
 
 // Abstract Renderer Pointer
 extern std::shared_ptr<Renderer> renderer;
+
+// ---- Render Angle (RenderAngle.h): the way back, and the GUI pointer while the picture is rotated ----
+void RenderAngleResetAndRestart();                       // GUIConfigWindow.cpp: angle -> 0, save, restart (the "Reset Angle" button / Ctrl+Shift+Alt+0)
+// The GUI pointer arrives in window CLIENT pixels (px, py = the raw cursor, before any clamping).  While rotated it is turned into CANVAS pixels
+// through fractions of the client area: the client size is read from the window itself on Windows (never from winMetrics, which some mode
+// switches fill with the canvas size), and the result is scaled to the canvas the GUI is drawn in (renderer->iOrigWidth / iOrigHeight).
+// This stays right even when the back buffer is not the same size as the client area.  No-op at 0 deg, so the normal path costs one test.
+static void RenderAnglePointerToCanvas(Vector2& m, float px, float py)
+{
+    if (RenderAngle::ShownRef() == 0 || !renderer) return;                    // follows the angle ON SCREEN, not the one just requested
+    float cw = static_cast<float>(winMetrics.clientWidth), ch = static_cast<float>(winMetrics.clientHeight);
+    #if defined(PLATFORM_WINDOWS)
+        // Windows: the cursor is in client pixels - ask the window for its real client size.
+        RECT rc{};
+        if (hwnd && GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) { cw = static_cast<float>(rc.right - rc.left); ch = static_cast<float>(rc.bottom - rc.top); }
+    #else
+        // Linux (X11) / macOS: the pointer arrives in the output's own pixels - use the size the renderer published (RenderAngle::SetPresentSize).
+        if (RenderAngle::PresentWRef() > 0 && RenderAngle::PresentHRef() > 0) { cw = static_cast<float>(RenderAngle::PresentWRef()); ch = static_cast<float>(RenderAngle::PresentHRef()); }
+        #if defined(PLATFORM_APPLE)
+            // macOS: the pointer is in the VIEW's backing pixels, which need not match the drawable - use the view size AppleApp.mm reports.
+            if (RenderAngle::PointerSpaceWRef() > 0.0f && RenderAngle::PointerSpaceHRef() > 0.0f) { cw = RenderAngle::PointerSpaceWRef(); ch = RenderAngle::PointerSpaceHRef(); }
+        #endif
+    #endif
+    if (cw < 1.0f || ch < 1.0f) return;
+    const float u = (std::max)(0.0f, (std::min)(px / cw, 1.0f)), v = (std::max)(0.0f, (std::min)(py / ch, 1.0f));
+    float s = u, t = v;
+    RenderAngle::CanvasUv(RenderAngle::ShownRef(), u, v, s, t);
+    const float W = static_cast<float>(renderer->iOrigWidth), H = static_cast<float>(renderer->iOrigHeight);
+    m.x = (std::max)(0.0f, (std::min)(s * W, W - 1.0f));
+    m.y = (std::max)(0.0f, (std::min)(t * H, H - 1.0f));
+}
 
 // Forward Declarations
 #if defined(PLATFORM_WINDOWS)
@@ -586,6 +618,8 @@ static void HandleLinuxEvent(const XEvent& ev)
                 myMouseCoords.x = static_cast<float>(winMetrics.width - 1);
             if (cursorPos.y >= winMetrics.height)
                 myMouseCoords.y = static_cast<float>(winMetrics.height - 1);
+            if (RenderAngle::Active())                                  // Render Angle: window pixels -> canvas pixels (GUI + menus)
+                RenderAnglePointerToCanvas(myMouseCoords, static_cast<float>(cursorPos.x), static_cast<float>(cursorPos.y));
 
             guiManager.HandleAllInput(myMouseCoords, isLeftClicked);
 
@@ -1010,6 +1044,8 @@ static int32_t HandleAndroidInputEvent(struct android_app* app, AInputEvent* eve
                         myMouseCoords.x = static_cast<float>(winMetrics.width - 1);
                     if (cursorPos.y >= winMetrics.height)
                         myMouseCoords.y = static_cast<float>(winMetrics.height - 1);
+                    if (RenderAngle::Active())                                  // Render Angle: window pixels -> canvas pixels (GUI + menus)
+                        RenderAnglePointerToCanvas(myMouseCoords, static_cast<float>(cursorPos.x), static_cast<float>(cursorPos.y));
                     guiManager.HandleAllInput(myMouseCoords, isLeftClicked);
                     break;
                 default:
@@ -1334,6 +1370,13 @@ extern "C" int AppleApp_RunEngine(void* metalLayer)
 // Linux); this updates the engine pointer state and feeds the GUI.
 // action: 0 = down, 1 = up / cancel, 2 = move. Mirrors the Android touch
 // handler (HandleAndroidInputEvent) and the Linux motion handler.
+// The view's size in the pointer's pixels, sent by AppleApp.mm with every mouse event (Render Angle pointer mapping on macOS).
+extern "C" void AppleApp_SetPointerSpace(float width, float height)
+{
+    RenderAngle::PointerSpaceWRef() = width;
+    RenderAngle::PointerSpaceHRef() = height;
+}
+
 extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action)
 {
     cursorPos.x = static_cast<LONG>(x);
@@ -1349,6 +1392,8 @@ extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action)
         myMouseCoords.x = static_cast<float>(winMetrics.width - 1);
     if (cursorPos.y >= winMetrics.height)
         myMouseCoords.y = static_cast<float>(winMetrics.height - 1);
+    if (RenderAngle::Active())                                  // Render Angle: window pixels -> canvas pixels (GUI + menus)
+        RenderAnglePointerToCanvas(myMouseCoords, static_cast<float>(cursorPos.x), static_cast<float>(cursorPos.y));
     guiManager.HandleAllInput(myMouseCoords, isLeftClicked);
 }
 #endif // PLATFORM_WINDOWS / PLATFORM_LINUX / PLATFORM_ANDROID / PLATFORM_APPLE
@@ -1794,6 +1839,26 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
             {
                 // Update key states for edge detection (call once per frame)
                 keyboard.UpdateKeyStates();
+
+                // RENDER ANGLE EMERGENCY RESET: Ctrl+Shift+Alt+0 puts the display angle back to 0 (normal), saves and restarts - the keyboard twin
+                // of the configuration window's "Reset Angle" button, for when a rotated picture makes the pointer hard to use.  Read straight from
+                // the keyboard handler, so an open GUI window cannot swallow it.  Only tested while an angle is set: no cost in normal use.
+                #if CPGE_RENDER_ANGLE_SUPPORTED
+                if (config.myConfig.renderAngle != 0)
+                {
+                    // Engine KeyCodes (either side of each modifier) work the same on Windows, Linux and macOS.
+                    const KeyboardHandler& kb = KeyboardHandler::GetInstance();
+                    const bool ctrl  = kb.IsKeyPressed(KeyCode::KEY_CTRL_LEFT)  || kb.IsKeyPressed(KeyCode::KEY_CTRL_RIGHT);
+                    const bool shift = kb.IsKeyPressed(KeyCode::KEY_SHIFT_LEFT) || kb.IsKeyPressed(KeyCode::KEY_SHIFT_RIGHT);
+                    const bool alt   = kb.IsKeyPressed(KeyCode::KEY_ALT_LEFT)   || kb.IsKeyPressed(KeyCode::KEY_ALT_RIGHT);
+                    static bool angleResetDone = false;                             // one restart request only
+                    if (!angleResetDone && ctrl && shift && alt && kb.IsKeyPressed(KeyCode::KEY_0))
+                    {
+                        angleResetDone = true;
+                        RenderAngleResetAndRestart();
+                    }
+                }
+                #endif
 
                 // Poll for joystick connect/disconnect every 3 seconds.
                 // joyGetPosEx is inexpensive but scanning all slots on every frame
@@ -2785,6 +2850,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
             if (cursorPos.y >= winMetrics.height)
                 myMouseCoords.y = static_cast<float>(winMetrics.height - 1);
+            if (RenderAngle::Active())                                  // Render Angle: window pixels -> canvas pixels (GUI + menus)
+                RenderAnglePointerToCanvas(myMouseCoords, static_cast<float>(cursorPos.x), static_cast<float>(cursorPos.y));
 
             guiManager.HandleAllInput(myMouseCoords, isLeftClicked);
 

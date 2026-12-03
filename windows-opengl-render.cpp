@@ -19,231 +19,256 @@ extern FXManager fxManager;
 extern MoviePlayer moviePlayer;
 extern WindowMetrics winMetrics;
 
+// Static helper moved from OpenGLRenderer.cpp with the text-rasterisation
+// functions that use it (RenderTextToTexture, RenderTextCenteredToTexture,
+// DrawMyTextStyled). Converts one BGRA glyph pixel in place to the requested
+// RGBA color, using the source luminance as the alpha channel.
+static inline void ApplyGlyphColorAlpha(uint8_t* pixel, const MyColor& color)
+{
+    const uint8_t luminance = static_cast<uint8_t>((pixel[2] + pixel[1] + pixel[0]) / 3);
+    pixel[0] = color.r;
+    pixel[1] = color.g;
+    pixel[2] = color.b;
+    pixel[3] = static_cast<uint8_t>((static_cast<uint32_t>(luminance) * color.a) / 255);
+}
+
 bool OpenGLRenderer::SetWindowedScreen()
 {
-    // Restore display settings if we entered exclusive fullscreen via ChangeDisplaySettingsEx.
-    if (m_isExclusiveFullscreen) {
-        const wchar_t* deviceName = m_exclusiveMonitorDevice.empty() ? nullptr
-                                                                      : m_exclusiveMonitorDevice.c_str();
-        ChangeDisplaySettingsExW(deviceName, nullptr, nullptr, 0, nullptr);
-        m_isExclusiveFullscreen = false;
-        m_exclusiveMonitorDevice.clear();
-    }
-
-    HWND hWnd = m_glContext.windowHandle;
-    int rw, rh;
-    if (m_savedWindowState.valid) {
-        SetWindowLongW(hWnd, GWL_STYLE,   m_savedWindowState.style);
-        SetWindowLongW(hWnd, GWL_EXSTYLE, m_savedWindowState.exStyle);
-        RECT r = m_savedWindowState.rect;
-        rw = r.right  - r.left;
-        rh = r.bottom - r.top;
-        SetWindowPos(hWnd, nullptr,
-            r.left, r.top, rw, rh,
-            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        m_savedWindowState.valid = false;
-    } else {
-        // Fallback: use previous windowed dimensions.
-        rw = static_cast<int>(prevWindowedWidth);
-        rh = static_cast<int>(prevWindowedHeight);
-        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
-        SetWindowLongW(hWnd, GWL_STYLE, style);
-        SetWindowPos(hWnd, nullptr,
-            100, 100, rw, rh,
-            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-    }
-
-    // Use the client area dimensions, NOT the window rect (rw/rh include title bar +
-    // borders). SetWindowPos is synchronous so GetClientRect returns the final size.
-    {
-        RECT clientRc = {};
-        if (GetClientRect(hWnd, &clientRc) && clientRc.right > 0 && clientRc.bottom > 0) {
-            iOrigWidth  = clientRc.right;
-            iOrigHeight = clientRc.bottom;
-        } else {
-            iOrigWidth  = rw;
-            iOrigHeight = rh;
+    #if defined(_WIN32) || defined(_WIN64)
+        threadManager.threadVars.bSettingFullScreen.store(true);
+        // Restore display settings if we entered exclusive fullscreen via ChangeDisplaySettingsEx.
+        if (m_isExclusiveFullscreen) {
+            const wchar_t* deviceName = m_exclusiveMonitorDevice.empty() ? nullptr
+                                                                          : m_exclusiveMonitorDevice.c_str();
+            ChangeDisplaySettingsExW(deviceName, nullptr, nullptr, 0, nullptr);
+            m_isExclusiveFullscreen = false;
+            m_exclusiveMonitorDevice.clear();
         }
-    }
-    m_renderTargetWidth  = iOrigWidth;
-    m_renderTargetHeight = iOrigHeight;
-    m_pendingContextRebind.store(true);
-    IsWindowMode.store(true);
-    winMetrics.width          = iOrigWidth;
-    winMetrics.height         = iOrigHeight;
-    winMetrics.clientWidth    = iOrigWidth;
-    winMetrics.clientHeight   = iOrigHeight;
-    winMetrics.isFullScreen   = false;
-    winMetrics.isBorderless   = false;
-    return true;
+
+        HWND hWnd = m_glContext.windowHandle;
+        int rw = config.myConfig.resolutionWidth, rh = config.myConfig.resolutionHeight;
+        threadManager.threadVars.bSettingFullScreen.store(true);
+        const bool placed = PlaceBorderedGameWindow(hWnd, rw, rh);
+        threadManager.threadVars.bSettingFullScreen.store(false);
+        if (!placed) return false;
+        m_savedWindowState.valid = false;
+
+        // Use the client area dimensions, NOT the window rect (rw/rh include title bar +
+        // borders). SetWindowPos is synchronous so GetClientRect returns the final size.
+        {
+            RECT clientRc = {};
+            if (GetClientRect(hWnd, &clientRc) && clientRc.right > 0 && clientRc.bottom > 0) {
+                iOrigWidth  = clientRc.right;
+                iOrigHeight = clientRc.bottom;
+            } else {
+                iOrigWidth  = rw;
+                iOrigHeight = rh;
+            }
+        }
+        m_renderTargetWidth  = iOrigWidth;
+        m_renderTargetHeight = iOrigHeight;
+        m_pendingContextRebind.store(true);
+        IsWindowMode.store(true);
+        winMetrics.width          = iOrigWidth;
+        winMetrics.height         = iOrigHeight;
+        winMetrics.clientWidth    = iOrigWidth;
+        winMetrics.clientHeight   = iOrigHeight;
+        winMetrics.isFullScreen   = false;
+        winMetrics.isBorderless   = false;
+        const float newAR = LookupAspectRatio(iOrigWidth, iOrigHeight);
+        config.myConfig.aspectRatio = newAR;
+        myCamera.UpdateResolution(static_cast<uint32_t>(iOrigWidth), static_cast<uint32_t>(iOrigHeight), newAR);
+        return true;
+    #else
+        return false;
+    #endif
 }
 
 bool OpenGLRenderer::SetFullExclusive(uint32_t width, uint32_t height)
 {
-    HWND hWnd = m_glContext.windowHandle;
+    return SetFullExclusive(width, height, config.myConfig.refreshRate);
+}
 
-    // Capture the original desktop mode and target monitor before switching.
-    if (!m_isExclusiveFullscreen) {
-        m_originalDesktopMode.dmSize = sizeof(DEVMODE);
-        EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS,
-            reinterpret_cast<DEVMODEW*>(&m_originalDesktopMode));
+bool OpenGLRenderer::SetFullExclusive(uint32_t width, uint32_t height, int refreshHz)
+{
+    #if defined(_WIN32) || defined(_WIN64)
+        HWND hWnd = m_glContext.windowHandle;
 
-        // Record the monitor device name so we can restore via ChangeDisplaySettingsEx.
-        HMONITOR hmon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFOEXW monInfo{};
-        monInfo.cbSize = sizeof(monInfo);
-        if (GetMonitorInfoW(hmon, &monInfo)) {
-            m_exclusiveMonitorDevice = monInfo.szDevice;
-            m_exclusiveMonitorLeft   = monInfo.rcMonitor.left;
-            m_exclusiveMonitorTop    = monInfo.rcMonitor.top;
-        } else {
-            m_exclusiveMonitorDevice.clear();
-            m_exclusiveMonitorLeft = 0;
-            m_exclusiveMonitorTop  = 0;
+        // Capture the original desktop mode and target monitor before switching.
+        if (!m_isExclusiveFullscreen) {
+            m_originalDesktopMode.dmSize = sizeof(DEVMODE);
+            EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS,
+                reinterpret_cast<DEVMODEW*>(&m_originalDesktopMode));
+
+            // Record the monitor device name so we can restore via ChangeDisplaySettingsEx.
+            HMONITOR hmon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFOEXW monInfo{};
+            monInfo.cbSize = sizeof(monInfo);
+            if (GetMonitorInfoW(hmon, &monInfo)) {
+                m_exclusiveMonitorDevice = monInfo.szDevice;
+                m_exclusiveMonitorLeft   = monInfo.rcMonitor.left;
+                m_exclusiveMonitorTop    = monInfo.rcMonitor.top;
+            } else {
+                m_exclusiveMonitorDevice.clear();
+                m_exclusiveMonitorLeft = 0;
+                m_exclusiveMonitorTop  = 0;
+            }
         }
-    }
 
-    DEVMODEW dm = {};
-    dm.dmSize       = sizeof(dm);
-    dm.dmPelsWidth  = width;
-    dm.dmPelsHeight = height;
-    dm.dmBitsPerPel = 32;
-    dm.dmFields     = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    if (config.myConfig.refreshRate > 0) {
-        dm.dmDisplayFrequency = config.myConfig.refreshRate;
-        dm.dmFields |= DM_DISPLAYFREQUENCY;
-    }
+        DEVMODEW dm = {};
+        dm.dmSize       = sizeof(dm);
+        dm.dmPelsWidth  = width;
+        dm.dmPelsHeight = height;
+        dm.dmBitsPerPel = 32;
+        dm.dmFields     = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+        if (refreshHz > 0) {
+            dm.dmDisplayFrequency = refreshHz;
+            dm.dmFields |= DM_DISPLAYFREQUENCY;
+        }
 
-    // Use ChangeDisplaySettingsEx to target the specific monitor rather than always
-    // defaulting to the primary display.
-    const wchar_t* deviceName = m_exclusiveMonitorDevice.empty() ? nullptr
-                                                                  : m_exclusiveMonitorDevice.c_str();
-    if (ChangeDisplaySettingsExW(deviceName, &dm, nullptr, CDS_FULLSCREEN, nullptr)
-            != DISP_CHANGE_SUCCESSFUL) {
-        debug.logLevelMessage(LogLevel::LOG_ERROR,
-            L"[OpenGLRenderer] SetFullExclusive: ChangeDisplaySettingsEx failed");
+        // Use ChangeDisplaySettingsEx to target the specific monitor rather than always
+        // defaulting to the primary display.
+        const wchar_t* deviceName = m_exclusiveMonitorDevice.empty() ? nullptr
+                                                                      : m_exclusiveMonitorDevice.c_str();
+        // Display-mode changes pump messages too; guard before the OS call,
+        // not just before the later SetWindowPos.
+        threadManager.threadVars.bSettingFullScreen.store(true);
+        if (ChangeDisplaySettingsExW(deviceName, &dm, nullptr, CDS_FULLSCREEN, nullptr)
+                != DISP_CHANGE_SUCCESSFUL) {
+            debug.logLevelMessage(LogLevel::LOG_ERROR,
+                L"[OpenGLRenderer] SetFullExclusive: ChangeDisplaySettingsEx failed");
+            threadManager.threadVars.bSettingFullScreen.store(false);
+            return false;
+        }
+        m_isExclusiveFullscreen = true;
+        IsWindowMode.store(false);
+
+        // Gate the WM_SIZE fired by SetWindowPos so the resize handler ignores it.
+        threadManager.threadVars.bSettingFullScreen.store(true);
+
+        // Save window state for restoration (before any window changes).
+        if (!m_savedWindowState.valid) {
+            m_savedWindowState.style   = GetWindowLong(hWnd, GWL_STYLE);
+            m_savedWindowState.exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            GetWindowRect(hWnd, &m_savedWindowState.rect);
+            m_savedWindowState.valid   = true;
+        }
+
+        // Use the monitor's pre-change virtual-desktop position for window placement.
+        // Dimensions come from the requested width/height (not GetMonitorInfo) because
+        // ChangeDisplaySettingsEx may not have fully propagated by the time GetMonitorInfo
+        // is called, which would return stale windowed dimensions.  The monitor's POSITION
+        // does not change with CDS_FULLSCREEN, so the pre-change left/top is reliable.
+        EnforceFullscreenWindowPlacement(
+            m_exclusiveMonitorLeft,
+            m_exclusiveMonitorTop,
+            static_cast<int>(width),
+            static_cast<int>(height),
+            L"exclusive");
+        bool result = true;
+
+        iOrigWidth           = static_cast<int>(width);
+        iOrigHeight          = static_cast<int>(height);
+        m_renderTargetWidth  = iOrigWidth;
+        m_renderTargetHeight = iOrigHeight;
+
+        // Signal the render thread to release and reacquire the GL context so WGL
+        // re-evaluates the drawable surface dimensions against the new window size.
+        m_pendingContextRebind.store(true);
+
+        // Sync winMetrics so cameras, GUI, and FX all see a coherent coordinate space.
+        winMetrics.x               = m_exclusiveMonitorLeft;
+        winMetrics.y               = m_exclusiveMonitorTop;
+        winMetrics.width           = iOrigWidth;
+        winMetrics.height          = iOrigHeight;
+        winMetrics.clientWidth     = iOrigWidth;
+        winMetrics.clientHeight    = iOrigHeight;
+        winMetrics.borderWidth     = 0;
+        winMetrics.titleBarHeight  = 0;
+        winMetrics.isFullScreen    = true;
+        winMetrics.isBorderless    = false;
+        winMetrics.monitorFullArea = { m_exclusiveMonitorLeft, m_exclusiveMonitorTop,
+                                       m_exclusiveMonitorLeft + iOrigWidth,
+                                       m_exclusiveMonitorTop  + iOrigHeight };
+        winMetrics.monitorWorkArea = winMetrics.monitorFullArea;
+
+        #if defined(_DEBUG_OPENGLRENDERER_) && defined(_DEBUG)
+        {
+            GLint vp[4] = {};
+            glGetIntegerv(GL_VIEWPORT, vp);
+            UINT dpi            = GetDpiForWindow(hWnd);
+            RECT windowRect = {}, clientRect = {};
+            GetWindowRect(hWnd, &windowRect);
+            GetClientRect(hWnd, &clientRect);
+            debug.logDebugMessage(LogLevel::LOG_DEBUG,
+                L"[OpenGLRenderer] Exclusive fullscreen diag: DPI=%u  Window=%dx%d  Client=%dx%d  "
+                L"Config=%dx%d  RenderTarget=%dx%d  GLViewport=%dx%d",
+                dpi,
+                windowRect.right  - windowRect.left,
+                windowRect.bottom - windowRect.top,
+                clientRect.right  - clientRect.left,
+                clientRect.bottom - clientRect.top,
+                config.myConfig.resolutionWidth, config.myConfig.resolutionHeight,
+                m_renderTargetWidth, m_renderTargetHeight,
+                vp[2], vp[3]);
+        }
+        #endif
+
+        threadManager.threadVars.bSettingFullScreen.store(false);
+        return result;
+    #else
         return false;
-    }
-    m_isExclusiveFullscreen = true;
-    IsWindowMode.store(false);
-
-    // Gate the WM_SIZE fired by SetWindowPos so the resize handler ignores it.
-    threadManager.threadVars.bSettingFullScreen.store(true);
-
-    // Save window state for restoration (before any window changes).
-    if (!m_savedWindowState.valid) {
-        m_savedWindowState.style   = GetWindowLong(hWnd, GWL_STYLE);
-        m_savedWindowState.exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-        GetWindowRect(hWnd, &m_savedWindowState.rect);
-        m_savedWindowState.valid   = true;
-    }
-
-    // Use the monitor's pre-change virtual-desktop position for window placement.
-    // Dimensions come from the requested width/height (not GetMonitorInfo) because
-    // ChangeDisplaySettingsEx may not have fully propagated by the time GetMonitorInfo
-    // is called, which would return stale windowed dimensions.  The monitor's POSITION
-    // does not change with CDS_FULLSCREEN, so the pre-change left/top is reliable.
-    EnforceFullscreenWindowPlacement(
-        m_exclusiveMonitorLeft,
-        m_exclusiveMonitorTop,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        L"exclusive");
-    bool result = true;
-
-    iOrigWidth           = static_cast<int>(width);
-    iOrigHeight          = static_cast<int>(height);
-    m_renderTargetWidth  = iOrigWidth;
-    m_renderTargetHeight = iOrigHeight;
-
-    // Signal the render thread to release and reacquire the GL context so WGL
-    // re-evaluates the drawable surface dimensions against the new window size.
-    m_pendingContextRebind.store(true);
-
-    // Sync winMetrics so cameras, GUI, and FX all see a coherent coordinate space.
-    winMetrics.x               = m_exclusiveMonitorLeft;
-    winMetrics.y               = m_exclusiveMonitorTop;
-    winMetrics.width           = iOrigWidth;
-    winMetrics.height          = iOrigHeight;
-    winMetrics.clientWidth     = iOrigWidth;
-    winMetrics.clientHeight    = iOrigHeight;
-    winMetrics.borderWidth     = 0;
-    winMetrics.titleBarHeight  = 0;
-    winMetrics.isFullScreen    = true;
-    winMetrics.isBorderless    = false;
-    winMetrics.monitorFullArea = { m_exclusiveMonitorLeft, m_exclusiveMonitorTop,
-                                   m_exclusiveMonitorLeft + iOrigWidth,
-                                   m_exclusiveMonitorTop  + iOrigHeight };
-    winMetrics.monitorWorkArea = winMetrics.monitorFullArea;
-
-    #if defined(_DEBUG_OPENGLRENDERER_) && defined(_DEBUG)
-    {
-        GLint vp[4] = {};
-        glGetIntegerv(GL_VIEWPORT, vp);
-        UINT dpi            = GetDpiForWindow(hWnd);
-        RECT windowRect = {}, clientRect = {};
-        GetWindowRect(hWnd, &windowRect);
-        GetClientRect(hWnd, &clientRect);
-        debug.logDebugMessage(LogLevel::LOG_DEBUG,
-            L"[OpenGLRenderer] Exclusive fullscreen diag: DPI=%u  Window=%dx%d  Client=%dx%d  "
-            L"Config=%dx%d  RenderTarget=%dx%d  GLViewport=%dx%d",
-            dpi,
-            windowRect.right  - windowRect.left,
-            windowRect.bottom - windowRect.top,
-            clientRect.right  - clientRect.left,
-            clientRect.bottom - clientRect.top,
-            config.myConfig.resolutionWidth, config.myConfig.resolutionHeight,
-            m_renderTargetWidth, m_renderTargetHeight,
-            vp[2], vp[3]);
-    }
     #endif
-
-    threadManager.threadVars.bSettingFullScreen.store(false);
-    return result;
 }
 
 bool OpenGLRenderer::SetFullScreen()
 {
-    HWND hWnd = m_glContext.windowHandle;
+    #if defined(_WIN32) || defined(_WIN64)
+        HWND hWnd = m_glContext.windowHandle;
 
-    // Save window state so SetWindowedScreen can restore the exact prior position and style.
-    if (!m_savedWindowState.valid) {
-        m_savedWindowState.style   = GetWindowLong(hWnd, GWL_STYLE);
-        m_savedWindowState.exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-        GetWindowRect(hWnd, &m_savedWindowState.rect);
-        m_savedWindowState.valid   = true;
-    }
+        // Save window state so SetWindowedScreen can restore the exact prior position and style.
+        if (!m_savedWindowState.valid) {
+            m_savedWindowState.style   = GetWindowLong(hWnd, GWL_STYLE);
+            m_savedWindowState.exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+            GetWindowRect(hWnd, &m_savedWindowState.rect);
+            m_savedWindowState.valid   = true;
+        }
 
-    HMONITOR hmon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfo(hmon, &mi);
-    int w = mi.rcMonitor.right  - mi.rcMonitor.left;
-    int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        HMONITOR hmon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(mi) };
+        if (!GetMonitorInfo(hmon, &mi)) return false;
+        int w = mi.rcMonitor.right  - mi.rcMonitor.left;
+        int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
 
-    // Do NOT clear GWL_EXSTYLE — flags like WS_EX_NOREDIRECTIONBITMAP affect presentation
-    // mode and DPI handling; removing them causes offset/scaling artefacts.
-    EnforceFullscreenWindowPlacement(mi.rcMonitor.left, mi.rcMonitor.top, w, h, L"borderless");
+        // Do NOT clear GWL_EXSTYLE — flags like WS_EX_NOREDIRECTIONBITMAP affect presentation
+        // mode and DPI handling; removing them causes offset/scaling artefacts.
+        threadManager.threadVars.bSettingFullScreen.store(true);
+        EnforceFullscreenWindowPlacement(mi.rcMonitor.left, mi.rcMonitor.top, w, h, L"borderless");
 
-    IsWindowMode.store(false);
-    iOrigWidth           = w;
-    iOrigHeight          = h;
-    m_renderTargetWidth  = w;
-    m_renderTargetHeight = h;
-    m_pendingContextRebind.store(true);
+        IsWindowMode.store(false);
+        iOrigWidth           = w;
+        iOrigHeight          = h;
+        m_renderTargetWidth  = w;
+        m_renderTargetHeight = h;
+        m_pendingContextRebind.store(true);
 
-    winMetrics.x               = mi.rcMonitor.left;
-    winMetrics.y               = mi.rcMonitor.top;
-    winMetrics.width           = w;
-    winMetrics.height          = h;
-    winMetrics.clientWidth     = w;
-    winMetrics.clientHeight    = h;
-    winMetrics.borderWidth     = 0;
-    winMetrics.titleBarHeight  = 0;
-    winMetrics.isFullScreen    = false;
-    winMetrics.isBorderless    = true;
-    winMetrics.monitorFullArea = mi.rcMonitor;
-    winMetrics.monitorWorkArea = mi.rcMonitor;
-    return true;
+        winMetrics.x               = mi.rcMonitor.left;
+        winMetrics.y               = mi.rcMonitor.top;
+        winMetrics.width           = w;
+        winMetrics.height          = h;
+        winMetrics.clientWidth     = w;
+        winMetrics.clientHeight    = h;
+        winMetrics.borderWidth     = 0;
+        winMetrics.titleBarHeight  = 0;
+        winMetrics.isFullScreen    = false;
+        winMetrics.isBorderless    = true;
+        winMetrics.monitorFullArea = mi.rcMonitor;
+        winMetrics.monitorWorkArea = mi.rcMonitor;
+        threadManager.threadVars.bSettingFullScreen.store(false);
+        return true;
+    #else
+        return false;
+    #endif
 }
 
 void OpenGLRenderer::EnforceFullscreenWindowPlacement(int left, int top, int width, int height, const wchar_t* phase)
@@ -497,12 +522,13 @@ void OpenGLRenderer::DrawMyTextStyled(const std::wstring& text, const Vector2& p
         int renderX = static_cast<int>(position.x);
         if (style.centered) {
             int rtW = m_renderTargetWidth > 0 ? m_renderTargetWidth : iOrigWidth;
-            renderX = (rtW - tw) / 2;
+            renderX = (rtW - tw) >> 1;                                       // halve by shift (text wider than the target: rounds down, at most 1 px)
         }
 
         Render2DQuad(texID,
             renderX, static_cast<int>(position.y),
-            tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false);
+            tw, th, 0, 0, tw, th, MyColor(255, 255, 255, 255), false, tw, th);
+        FlushBatch2D();                                                      // batched 2D: the queued quad still reads texID - draw it before deleting
         glDeleteTextures(1, &texID);
 
         SelectObject(memDC, oldBmp);
@@ -984,18 +1010,6 @@ void OpenGLRenderer::InitPlatformTextBackend()
     }
 }
 
-// Static helper moved from OpenGLRenderer.cpp with the text-rasterisation
-// functions that use it (RenderTextToTexture, RenderTextCenteredToTexture,
-// DrawMyTextStyled). Converts one BGRA glyph pixel in place to the requested
-// RGBA color, using the source luminance as the alpha channel.
-static inline void ApplyGlyphColorAlpha(uint8_t* pixel, const MyColor& color)
-{
-    const uint8_t luminance = static_cast<uint8_t>((pixel[2] + pixel[1] + pixel[0]) / 3);
-    pixel[0] = color.r;
-    pixel[1] = color.g;
-    pixel[2] = color.b;
-    pixel[3] = static_cast<uint8_t>((static_cast<uint32_t>(luminance) * color.a) / 255);
-}
 
 void OpenGLRenderer::PresentPlatformFrame()
 {
@@ -1044,6 +1058,7 @@ void OpenGLRenderer::DrawIntroMovieFrame()
         static uint32_t lastW = 0, lastH = 0;
 
         if (!movieTexID) glGenTextures(1, &movieTexID);
+        FlushBatch2D();                                                          // batched 2D: a queued quad of the previous movie frame must not show this upload
         glBindTexture(GL_TEXTURE_2D, movieTexID);
         // CPU buffer is RGBA (MoviePlayer::UpdateVideoTextureCPU swaps BGRA→RGBA for OpenGL)
         if (fw != lastW || fh != lastH) {
@@ -1070,8 +1085,8 @@ void OpenGLRenderer::DrawIntroMovieFrame()
     {
         int logoIdx = int(BlitObj2DIndexType::IMG_COMPANYLOGO);
         if (logoIdx >= 0 && logoIdx < MAX_TEXTURE_BUFFERS && m_2dTextures[logoIdx].isLoaded) {
-            int halfW = m_2dTextures[logoIdx].width  / 2;
-            int halfH = m_2dTextures[logoIdx].height / 2;
+            int halfW = m_2dTextures[logoIdx].width  >> 1;                     // sizes are never negative: >> 1 == / 2 exactly
+            int halfH = m_2dTextures[logoIdx].height >> 1;
             if (fxManager.IsImageZoomActive(logoIdx))
                 fxManager.RenderZoomedImage(logoIdx, 0, iOrigHeight - halfH, halfW, halfH);
             else

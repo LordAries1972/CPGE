@@ -83,6 +83,9 @@ const UINT DX12_SHADOW_SRV_ALLOC            = DX12_SHADOW_SRV_COUNT * 3;
 // Mip-chain generation for the live capture cube: one SRV per (face, source mip), 6 x (REFLECTION_MAX_MIPS - 1).
 const UINT DX12_CAPTURE_SRV_BASE            = DX12_SHADOW_SRV_BASE + DX12_SHADOW_SRV_ALLOC;
 const UINT DX12_CAPTURE_SRV_COUNT           = 6 * 8;
+// Render Angle (RenderAngle.h): one SRV per frame in flight for that frame's canvas, read by the rotate pass.
+const UINT DX12_ANGLE_SRV_BASE              = DX12_CAPTURE_SRV_BASE + DX12_CAPTURE_SRV_COUNT;
+const UINT DX12_ANGLE_SRV_COUNT             = 3;                            // = DX12Renderer::FrameCount
 
 // Reserved Descriptor Table Slots for DirectX 12 Textures
 const int DX12_DESCRIPTOR_DIFFUSE_TEXTURE = 0;                                 // Diffuse Textures
@@ -116,7 +119,8 @@ using namespace DirectX;
 struct DX12FrameContext {
     ComPtr<ID3D12CommandAllocator> commandAllocator;                            // Command allocator for this frame
     ComPtr<ID3D12CommandAllocator> compositeAllocator;                          // Second allocator for the D2D composite pass
-    ComPtr<ID3D12Resource> renderTarget;                                        // Render target for this frame
+    ComPtr<ID3D12Resource> renderTarget;                                        // Render target for this frame (the Render Angle canvas while rotated)
+    ComPtr<ID3D12Resource> swapBuffer;                                          // The real swap-chain buffer (== renderTarget at angle 0)
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle;                                      // RTV handle for this frame
     UINT64 fenceValue;                                                          // Fence value for this frame
 };
@@ -200,6 +204,23 @@ public:
     void ChooseMsaaSampleCount();                                              // Called once from Initialize()
     void CreateMsaaTargets(UINT width, UINT height);                           // (Re)creates m_msaaColorTex + RTV; called with the depth buffer
     void ResolveMsaaToBackBuffer(ID3D12GraphicsCommandList* cl);               // MSAA colour -> back buffer (both end in RENDER_TARGET)
+
+    // ---- Render Angle (RenderAngle.h).  Empty / skipped at angle 0. ----
+    // While an angle is latched each frame context's renderTarget is a canvas texture (portrait at 90 / 270) and
+    // swapBuffer is the real swap-chain buffer; every existing pass (3D, MSAA resolve, D2D, title pipeline) draws
+    // into the canvas unchanged, then PresentRenderAngle() rotates it into swapBuffer before capture + Present.
+    int                          m_angle = 0;                                  // latched at Initialize(): 0..3
+    UINT                         m_angleCanvasW = 0, m_angleCanvasH = 0;        // canvas size (logical game screen)
+    UINT                         m_anglePresentW = 0, m_anglePresentH = 0;      // swap-chain size (physical)
+    D3D12_GPU_DESCRIPTOR_HANDLE  m_angleSrv[FrameCount] = {};                   // canvas SRVs (DX12_ANGLE_SRV_BASE + i)
+    D3D12_CPU_DESCRIPTOR_HANDLE  m_angleSwapRtv[FrameCount] = {};               // RTVs on the real swap-chain buffers (rtv heap FrameCount + 1 + i)
+    ComPtr<ID3D12RootSignature>  m_angleRS;                                     // one SRV table, no sampler (Load)
+    ComPtr<ID3D12PipelineState>  m_anglePSO;                                    // full-screen rotate copy
+    HRESULT AcquireFrameBuffer(UINT i);                                        // swap-chain buffer i (+ canvas i when rotated) + RTV/SRV
+    bool    CreateRenderAnglePipeline();                                       // m_angleRS + m_anglePSO (once)
+    void    SyncRenderAngleTargets();                                          // per frame: iOrig / depth / D2D / camera follow the canvas
+    void    PresentRenderAngle();                                              // canvas -> swap buffer, rotated (own command list)
+    void    ApplyRenderAngleChange();                                          // LIVE change (Video tab preview): rebuild for the new angle
 
     // Resources
     ComPtr<ID3D12Resource> m_depthStencilBuffer{ nullptr };                    // Depth stencil buffer
@@ -417,6 +438,9 @@ public:
     // Base class overrides for 2D/3D rendering
     void DrawRectangle(const Vector2& position, const Vector2& size,
         const MyColor& color, bool is2D) override;                              // Draw rectangle
+    // Fast 2D path for heavy vector scenes (DX12Gpu2D.inl): shapes are queued as triangles and drawn by Direct3D 12.
+    bool BeginGpu2D() override;
+    void EndGpu2D() override;
     void DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled = true) override;
     void DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
                     const MyColor& color, float thickness = 2.0f, bool is2D = true) override;
@@ -473,6 +497,45 @@ private:
 
     // Ensures m_generalBrush exists and sets its color.  Returns false if creation fails.
     bool SetGeneralBrushColor(float r, float g, float b, float a);
+
+    // --- native GPU 2D path (DX12Gpu2D.inl + Gpu2DShapes.inl) ---
+    struct Gpu2DVertex { float x, y; uint32_t rgba; };            // position in Direct2D units + packed colour
+    struct Gpu2DSlot                                               // one set per back buffer, recycled when the GPU is done with it
+    {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12Resource> vertices;                           // upload heap, mapped for its whole life
+        std::vector<ComPtr<ID3D12Resource>> retired;               // outgrown this frame; freed when the slot is reused
+        Gpu2DVertex* mapped = nullptr;
+        size_t capacity = 0, used = 0;                             // in vertices
+        UINT64 fenceValue = 0;                                     // GPU progress that frees this slot
+    };
+    bool  m_gpu2d = false;                                         // between BeginGpu2D() and EndGpu2D()
+    bool  m_g2Feather = false;                                     // soft 1 px polygon edges (anti-aliasing on)
+    bool  m_g2NewFrame = true;                                     // set at the start of every Direct2D session
+    bool  m_g2Failed = false;                                      // resources could not be made: stay on Direct2D
+    std::vector<Gpu2DVertex>          m_g2Vertices;                // the queue being built (only grows)
+    std::vector<D2D1_RECT_F>          m_g2ClipRects;               // the clip rectangles currently pushed (Direct2D units)
+    Gpu2DSlot                         m_g2Slot[FrameCount];
+    ID3D12Device*                     m_g2Device = nullptr;        // device the resources below belong to (not owned)
+    ComPtr<ID3D12RootSignature>       m_g2RootSignature;
+    ComPtr<ID3D12PipelineState>       m_g2Pipeline;
+    ComPtr<ID3D12DescriptorHeap>      m_g2RtvHeap;
+    ComPtr<ID3D12GraphicsCommandList> m_g2List;
+    ComPtr<ID3D12Fence>               m_g2Fence;
+    HANDLE                            m_g2FenceEvent = nullptr;
+    UINT64                            m_g2FenceValue = 0;
+    bool Gpu2DEnsureResources();
+    void Gpu2DRelease();
+    void Gpu2DWait(UINT64 value);
+    bool Gpu2DPrepare(UINT slot, size_t count, size_t& first);
+    void Gpu2DFlush();                                             // draw the queue now (before any Direct2D drawing inside the bracket)
+    Gpu2DVertex* Gpu2DAdd(size_t count);
+    void Gpu2DQuad(uint32_t rgba, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3);
+    void Gpu2DSegment(uint32_t rgba, float x0, float y0, float x1, float y1, float thickness);
+    void Gpu2DPolygon(const Vector2* points, int count, const MyColor& color);
+    void Gpu2DEllipse(float cx, float cy, float rx, float ry, float rotRad, const MyColor& color, bool filled);
+    void Gpu2DRectangle(const Vector2& position, const Vector2& size, const MyColor& color);
+    void Gpu2DCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY, const MyColor& color, float thickness);
 
     bool bHasCleanedUp = false;                                                 // Has cleanup been performed
     bool m_supportsEffects = true;                                              // Does hardware support effects

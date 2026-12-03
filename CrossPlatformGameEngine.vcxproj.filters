@@ -57,6 +57,9 @@
     <ClCompile Include="VectorRender.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SingleInstance.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="GUIManager.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -230,6 +233,9 @@
     <ClInclude Include="Renderer.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="RenderAngle.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="SceneManager.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -249,6 +255,39 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="VectorRender.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SingleInstance.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="FastTrig.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SystemInfo.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="VectorCompat.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="VectorPlatform.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Vulkan2DShaders.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="DX11Gpu2D.inl">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="DX12Gpu2D.inl">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Gpu2DShapes.inl">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Vulkan2DQueue.inl">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="DominionMeshes.inl">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="XMMODPlayer.h">

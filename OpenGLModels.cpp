@@ -103,8 +103,8 @@ namespace OpenGLModelUtils
         if (SUCCEEDED(hr)) conv->GetSize(&w, &h);
         std::vector<uint8_t> px;
         if (SUCCEEDED(hr) && w > 0 && h > 0) {
-            px.resize(static_cast<size_t>(w) * h * 4);
-            hr = conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data());
+            px.resize((static_cast<size_t>(w) * h) << 2);                          // 4 bytes a pixel: * 4 -> << 2
+            hr = conv->CopyPixels(nullptr, w << 2, static_cast<UINT>(px.size()), px.data());
         }
         if (conv)    conv->Release();
         if (frame)   frame->Release();
@@ -164,8 +164,8 @@ namespace OpenGLModelUtils
         if (SUCCEEDED(hr)) conv->GetSize(&w, &h);
         std::vector<uint8_t> px;
         if (SUCCEEDED(hr) && w > 0 && h > 0) {
-            px.resize(static_cast<size_t>(w) * h * 4);
-            hr = conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data());
+            px.resize((static_cast<size_t>(w) * h) << 2);                          // 4 bytes a pixel: * 4 -> << 2
+            hr = conv->CopyPixels(nullptr, w << 2, static_cast<UINT>(px.size()), px.data());
         }
         if (conv)    conv->Release();
         if (frame)   frame->Release();

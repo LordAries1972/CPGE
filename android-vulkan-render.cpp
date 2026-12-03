@@ -37,87 +37,8 @@ void VulkanRenderer::RenderBackgroundImage()
     // Background clear handled by the Vulkan render-pass clear colour
 }
 
-// On Linux/Android XMFLOAT4 aliases to Vector4 (Includes.h), so this is the
-// overload the base declares there. No-op until the native Vulkan 2D blits
-// land (Phase C) — same as the other Blit2D* stubs above.
-void VulkanRenderer::Blit2DColoredPixel(int x, int y, float pixelSize, const Vector4& color)
-{
-    (void)x; (void)y; (void)pixelSize; (void)color;
-}
-
-void VulkanRenderer::Blit2DCenteredZoom(BlitObj2DIndexType iIndex, int iDestX, int iDestY, int iDestW, int iDestH, float zoomFactor)
-{
-    // No 2D blit backend on Linux/Android yet (Phase C).
-    (void)iIndex; (void)iDestX; (void)iDestY; (void)iDestW; (void)iDestH; (void)zoomFactor;
-}
-
-void VulkanRenderer::Blit2DScrollingObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight, float scrollFraction, bool reverseDirection)
-{
-    // No 2D blit backend on Linux/Android yet (Phase C).
-    (void)iIndex; (void)iX; (void)iY; (void)iWidth; (void)iHeight; (void)scrollFraction; (void)reverseDirection;
-}
-
-void VulkanRenderer::Blit2DAtlasTile(BlitObj2DIndexType iIndex, int iTileIndex, int iTileSizeX, int iTileSizeY, int iDestX, int iDestY)
-{
-    // No 2D blit backend on Linux/Android yet (Phase C): the tile routing
-    // needs the Direct2D bitmap size, which does not exist here.
-    (void)iIndex; (void)iTileIndex; (void)iTileSizeX; (void)iTileSizeY; (void)iDestX; (void)iDestY;
-}
-
-void VulkanRenderer::Blit2DObjectAtOffset(BlitObj2DIndexType iIndex, int iBlitX, int iBlitY,
-                                           int iXOffset, int iYOffset, int iTileSizeX, int iTileSizeY)
-{
-    (void)iIndex; (void)iBlitX; (void)iBlitY; (void)iXOffset; (void)iYOffset; (void)iTileSizeX; (void)iTileSizeY;
-}
-
-void VulkanRenderer::Blit2DObjectToSizeWithAlpha(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight, float alpha)
-{
-    (void)iIndex; (void)iX; (void)iY; (void)iWidth; (void)iHeight; (void)alpha;
-}
-
-void VulkanRenderer::Blit2DObjectToSize(BlitObj2DIndexType iIndex, int iX, int iY, int iWidth, int iHeight)
-{
-    (void)iIndex; (void)iX; (void)iY; (void)iWidth; (void)iHeight;
-}
-
-void VulkanRenderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
-{
-    (void)iIndex; (void)iX; (void)iY;
-}
-
-void VulkanRenderer::DrawTexture(int textureId, const Vector2& position, const Vector2& size,
-                                  const MyColor& tintColor, bool is2D)
-{
-    (void)textureId; (void)position; (void)size; (void)tintColor; (void)is2D;
-}
-
-void VulkanRenderer::DrawMyTextStyled(const std::wstring& text, const Vector2& position,
-                                       const MyColor& color, const TextRenderStyle& style)
-{
-    (void)text; (void)position; (void)color; (void)style;
-}
-
-void VulkanRenderer::DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color,
-                                         const float FontSize, const std::wstring& fontName)
-{
-    (void)text; (void)position; (void)color; (void)FontSize; (void)fontName;
-}
-
-void VulkanRenderer::DrawMyTextCentered(const std::wstring& text, const Vector2& position, const MyColor& color,
-                                         const float FontSize, float controlWidth, float controlHeight, bool /*bold*/)
-{
-    (void)text; (void)position; (void)color; (void)FontSize; (void)controlWidth; (void)controlHeight;
-}
-
-void VulkanRenderer::DrawMyText(const std::wstring& text, const Vector2& position, const Vector2& size, const MyColor& color, const float FontSize)
-{
-    (void)text; (void)position; (void)size; (void)color; (void)FontSize;
-}
-
-void VulkanRenderer::DrawMyText(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize)
-{
-    (void)text; (void)position; (void)color; (void)FontSize;
-}
+// All 2D drawing (shapes, text, blits, clipping, the per-frame overlay and movie frames) is shared
+// with the other POSIX back-end: see linux-android-vulkan-2d.cpp.
 
 void VulkanRenderer::CopyPlatformBgOverlayToStaging()
 {
@@ -130,39 +51,6 @@ void VulkanRenderer::CopyPlatformOverlayToStaging()
 {
     // Linux/Android: no D2D/WIC — the staging buffer already holds CPU RGBA
     // (movie frames are copied in by VULKAN_RenderFrame.cpp); upload it as-is.
-}
-
-void VulkanRenderer::PopClipRect() {
-}
-
-void VulkanRenderer::PushClipRect(float x, float y, float w, float h) {
-    (void)x; (void)y; (void)w; (void)h;
-}
-
-void VulkanRenderer::DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,
-                                const MyColor& color, float thickness, bool is2D) {
-    (void)startX; (void)startY; (void)ctrlX; (void)ctrlY; (void)endX; (void)endY;
-    (void)color; (void)thickness; (void)is2D;
-}
-
-void VulkanRenderer::DrawFilledPolygonBatch(const Vector2* const* polys, const int* counts, int n, const MyColor& color) {
-    for (int i = 0; i < n; ++i) DrawFilledPolygon(polys[i], counts[i], color);
-}
-
-void VulkanRenderer::DrawFilledPolygon(const Vector2* points, int count, const MyColor& color) {
-    // Non-Windows Vulkan has no 2D overlay surface yet: defer to the portable scanline fallback.
-    Renderer::DrawFilledPolygon(points, count, color);
-}
-
-void VulkanRenderer::DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled) {
-    (void)center; (void)radius; (void)color; (void)filled;
-}
-
-void VulkanRenderer::DrawRectangle(const Vector2& position, const Vector2& size, const MyColor& color, bool is2D)
-{
-    if (!is2D) return;
-    // Stub: software render to staging buffer — implement with CPU rasterizer or FreeType
-    (void)position; (void)size; (void)color;
 }
 
 void VulkanRenderer::ReleasePlatformD2DTexture(int textureId)
@@ -293,10 +181,6 @@ void VulkanRenderer::ReleasePlatformD2DTextures()
 {
 }
 
-void VulkanRenderer::ReleasePlatformOverlayResources()
-{
-}
-
 void VulkanRenderer::RestorePlatformDisplayMode()
 {
 }
@@ -320,28 +204,6 @@ void VulkanRenderer::CompositePlatformBackgroundOverlay(VkCommandBuffer cmd, Vul
     (void)cmd; (void)fd; // Unused on Linux/Android.
 }
 
-void VulkanRenderer::UploadPlatformOverlays(VkCommandBuffer cmd)
-{
-    (void)cmd; // Unused on Linux/Android.
-}
-
-// Phase C native Vulkan 2D blits: Android still uses the no-op blit stubs,
-// so there is no queued Vulkan blit to replay here. (The Linux body in
-// linux-vulkan-render.cpp draws the queued quads; the Android port is a
-// follow-up once the Linux path is proven.)
-void VulkanRenderer::ReplayQueued2DBlits(VkCommandBuffer cmd, bool background)
-{
-    (void)cmd; (void)background;
-}
-
-void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
-{
-    (void)cmd; // Unused on Linux/Android.
-    // Linux/Android: scene 2D and GUI rendered via CPU rasterizer (stub)
-    try { fxManager.Render2D(); } catch (...) {} // intentional silent swallow (per-frame path)
-    try { guiManager.Render();  } catch (...) {} // intentional silent swallow (per-frame path)
-}
-
 void VulkanRenderer::BeginPlatformOverlayDraw()
 {
 }
@@ -351,24 +213,10 @@ bool VulkanRenderer::HasPlatformOverlayTarget() const
     return true;
 }
 
-inline void VulkanRenderer::RenderIntroMovie()
+// Refresh-rate overload used by the vector project's display settings: the window system here picks the refresh rate itself.
+bool VulkanRenderer::SetFullExclusive(uint32_t width, uint32_t height, int /*refreshHz*/)
 {
-    if (moviePlayer.IsPlaying() || (gameplayPlaybackActive && moviePlayer.IsPaused())) {
-        // Advance the decoder and audio pipeline (Phase C, 25 Nov 2026 —
-        // mirrors Windows Vulkan / OpenGL RenderIntroMovie). Without this
-        // the decoder never advances and IsPlaying() stays true forever.
-        moviePlayer.UpdateFrame();
-        uint32_t fw = 0, fh = 0;
-        const uint8_t* frameData = moviePlayer.GetCurrentFrameRGBA(fw, fh);
-        if (frameData && fw == m_overlayWidth && fh == m_overlayHeight) {
-            void* mapped = nullptr;
-            VkDeviceSize sz = static_cast<VkDeviceSize>(fw) * fh * 4;
-            vkMapMemory(m_device, m_overlayStagingMemory, 0, sz, 0, &mapped);
-            std::memcpy(mapped, frameData, static_cast<size_t>(sz));
-            vkUnmapMemory(m_device, m_overlayStagingMemory);
-            m_overlayDirty = true;
-        }
-    }
+    return SetFullExclusive(width, height);
 }
 
 #endif // __USE_VULKAN__

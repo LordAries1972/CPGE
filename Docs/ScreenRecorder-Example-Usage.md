@@ -204,6 +204,25 @@ screenRecorder.CaptureFrame(m_d3dDevice.Get(), m_d3dContext.Get(), m_swapChain.G
 HRESULT hr = m_swapChain->Present(syncInterval, 0);
 ```
 
+**Asynchronous capture (2026-11-30, uncompiled).** On these back-ends `CaptureFrame` only asks the graphics card for a copy and returns; a later call encodes it. Three copies can be in flight; if all are busy that video frame is dropped.
+
+| Back-end | Copy | Encoding | Frames in flight at `StopRecording` |
+|---|---|---|---|
+| Windows DirectX 12 | readback buffers + own fence | render thread (Media Foundation) | written |
+| Windows DirectX 11 | staging textures, mapped with `DO_NOT_WAIT` | render thread (Media Foundation) | written if stopped on the capturing thread, else skipped |
+| Linux / Android Vulkan | host buffers + fences | encoder thread | written |
+| Linux / Android OpenGL | pixel pack buffers + fence syncs | encoder thread | skipped (they need the GL context) |
+| Windows Vulkan / OpenGL | immediate read-back (still waits) | render thread | none pending |
+
+Linux / Android Vulkan callers pass the present semaphore and queue family, and do **not** wait for the render fence:
+
+```cpp
+recorder.CaptureFrame(device, physDevice, cmdPool, queue, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                      format, width, height, &queueMutex, renderFinishedSemaphore, graphicsQueueFamily);
+```
+
+The capture submission waits on that semaphore and signals it again, so present it as before. On Linux / Android the video frame index follows the capture time, so dropped frames do not speed up the video. The Alt+P profile column `upload_ms` shows the capture cost on DirectX 12.
+
 ---
 
 ### 3 — Starting and Stopping
@@ -516,6 +535,12 @@ recording lands where the app can read it back without storage permissions.
 
 ## Recording policy — config option, menu toggle, 60 fps gate (2 December 2026)
 
+> **Mobile / Apple only (3 December 2026).** Everything in this section — the "Enable Recording" switch, the hidden
+> menu entry, and the 60 fps start / stop gate — applies only to Android, macOS and iOS
+> (`RecordingGate::kMobileRecordingLimits`). On **Windows and Linux** HOME (and the Game Menu entry) always starts and
+> stops the recorder: the saved switch is ignored, its row is not shown in the Game Play tab, a start is never refused
+> for slow frames and a recording is never stopped by the gate.
+
 Recording is a config option on **all** platforms, gated on 60 fps — the
 gate stops recording when the frame budget is missed, and the game never
 drops a frame for the encoder. This replaces the earlier direction (record
@@ -598,3 +623,30 @@ overload yet, with an explicit comment); no `apple-screenrecorder.*`; no
 `AVFoundation`/`VideoToolbox` in recorder files. P1–P4 (starts at 60 fps,
 refuses below it, auto-stops on drop, allowed during playback under the
 gate) need real fps on Daniel's Mac/device — not verifiable on the VM.
+
+### Vector project rule — the gate covers the MANUAL recorder only (3 December 2026)
+
+The master policy above was written for the CPGE base, where `gameplayRecorder` has no start path. In this
+project it does: `ArcadeReplay.inl` starts it automatically for every scored run (the high-score archive,
+Windows only — `kArcadeRecordsVideo`), and several games run well above 16.7 ms a frame, so applying the stop
+rule to it would cut high-score replays short. When the master port was merged here (3 December 2026):
+
+- `RecordingGate::Update(...)` is fed `screenRecorder.IsRecording()` only, in every render frame (DX11, DX12,
+  OpenGL, Vulkan, Metal), so only a manual recording can trip the stop rule.
+- At every `CaptureFrame` site a latched stop request stops `screenRecorder` only; the capture calls for both
+  recorders then run exactly as before (no frame of the archive is skipped).
+- HOME / the Game Menu toggle start and stop `screenRecorder` only; the menu label (`RecordingButtonState`,
+  `GUIWindows.cpp`) reflects `screenRecorder` only. The start rule (sustained headroom) and the
+  `enableRecording` master switch apply to the manual recorder exactly as described above.
+- `enableRecording` does not switch the high-score archive off; that stays governed by `kArcadeRecordsVideo`.
+- The Game Play tab row sits after "15 Second Restart Countdown", before the Jumpman / Street Thug sliders;
+  `tabContentH[0]` is 10 rows here.
+
+## End-of-run finish runs in the background (3 December 2026)
+
+The automatic high-score recording (`gameplayRecorder`, `ArcadeReplay.inl`) used to be stopped on the main thread when a run ended; draining the
+encoder and finalising the MP4 froze a Time Agent game for 13 s. `ArcadeFinishCapture(true)` now hands `StopRecording()` to a worker
+(`g_recStopJob`, like the start job). While it works, **"SYSTEM WORKING - STANDBY!"** scrolls along the lower part of the screen
+(`ArcStandbyDraw`; only if the work takes over 0.2 s). When it finishes, the text flies off in one of eight random directions and fades over
+0.8 s, and only then do the high-score name entry and the hall of fame appear (`ArcStandbyHolding()` holds them). Blocking callers (switching
+games, closing the program) still wait for the worker. A stop that takes over 100 ms is logged with its duration.

@@ -495,6 +495,7 @@ struct VectorLight
     MyVector surface;                                               // centre of the lit patch (the road under a street lamp, the seats under a floodlight)
     MyVector axisU, axisV;                                          // unit vectors spanning the lit surface (e.g. along the road / across it)
     float    lenU = 0.0f, lenV = 0.0f;                              // half-extents of the lit ellipse along axisU / axisV (0 = no pool, halo only)
+    bool     nearEdgeSort = false;                                  // sort the pool at its NEAR edge instead of its centre: a pool lying on a BANDED ground (Racing's road) must be drawn after every strip under it (see SubmitVectorLights)
 };
 
 class LightsManager {
@@ -543,6 +544,8 @@ public:
         vecSunView = towardLightView.Normalized(); vecAmbient = ambient; vecDiffuse = diffuse;
     }
     const MyVector& GetVectorSunView() const { return vecSunView; }
+    float GetVectorAmbient() const { return vecAmbient; }                           // the ambient / diffuse terms of VectorLambert (so a game can set a per-model light and restore it)
+    float GetVectorDiffuse() const { return vecDiffuse; }
     // The per-face brightness (before the face's own tone / quantising): ambient + diffuse * max(0, n . sun).  `nView` = the face normal in view space.
     float VectorLambert(const MyVector& nView) const
     {
@@ -560,6 +563,12 @@ public:
     // Faces with their own fixed paint ignore the instance colour, so dimming the colour would not touch them; this multiplier hits EVERY face, glowing ones included.
     void  SetVectorBrightness(float b) { vecBrightness = b; }
     float GetVectorBrightness() const  { return vecBrightness; }
+    // ---- global light TINT: a colour multiplier (1,1,1 = none) applied to every lit face of a mesh, fixed-paint faces included - a warm lamp tints the model warm.  Games set it for one model's draw and restore it. ----
+    void SetVectorTint(float r, float g, float b) { vecTintR = r; vecTintG = g; vecTintB = b; vecTinted = (r != 1.0f || g != 1.0f || b != 1.0f); }
+    bool  VectorTinted() const { return vecTinted; }                                // false for the (nearly always) untinted case: the renderer skips the three multiplies
+    float GetVectorTintR() const { return vecTintR; }
+    float GetVectorTintG() const { return vecTintG; }
+    float GetVectorTintB() const { return vecTintB; }
     // ---- FLAT mode: every face is drawn in the instance colour at full brightness, ignoring the paint and the lighting (a plain silhouette, e.g. a hit outline) ----
     void SetVectorFlat(bool f) { vecFlat = f; }
     bool GetVectorFlat() const { return vecFlat; }
@@ -605,6 +614,7 @@ private:
     float    vecAmbient = 0.30f, vecDiffuse = 0.70f;
     MyVector vecTravel  = MyVector(-0.35f, -1.0f, -0.25f).Normalized();         // the way the shadow-casting rays travel (world space)
     float    vecBrightness = 1.0f;
+    float    vecTintR = 1.0f, vecTintG = 1.0f, vecTintB = 1.0f; bool vecTinted = false;   // see SetVectorTint
     bool     vecFlat = false;
     std::vector<VectorLight> vecLights;
 };

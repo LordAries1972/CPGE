@@ -219,3 +219,51 @@ exists in ES — only the header was missing:
   formatting variant the shared code already uses).
 - No device or emulator was available, so the EGL path is compile/link
   verified only — first frame on hardware is step 3 work.
+
+## Batched 2D and the 60 fps pass (Windows + Linux, 2026-12-03, uncompiled)
+
+Profiles showed OpenGL spending 50-130 ms a frame on 2D in the vector games (Toadster: ~14,800 draw calls for 26,000 polygons; Galaga 2026: 54-81 ms of HUD). Every 2D primitive was its own `glDrawArrays`, with the program, the ortho matrix, the colour and five states re-issued and restored around each one, and:
+
+* `DrawLine` / `DrawCornerCut` (base class) went through `DrawCurve`, which stamped **8 - 256 single-quad draw calls per line**;
+* `DrawCircle` issued **one draw per scanline** (a 200 px circle = 400 draws);
+* every textured sub-rect blit (each atlas tile, each text line) asked the driver for the texture size (`glGetTexLevelParameteriv` x 2 + 2 binds).
+
+### The batched stream (`OpenGLRenderer.h` "BATCHED 2D STREAM")
+
+All 2D now goes into ONE CPU vertex stream - `Batch2DVertex { x, y, u, v, rgba }` (20 bytes, colour per vertex) - drawn by a small shader (`k_b2dVertGLSL` / `k_b2dFragGLSL`) with one `glDrawArrays` per *run*. A run ends (is flushed) only when:
+
+| Trigger | Where |
+|---|---|
+| the texture or its wrap mode changes (texture 0 = solid colour) | `Batch2DKey` |
+| a clip rect is pushed or popped | `PushClipRect` / `PopClipRect` |
+| the 3D pass starts | top of `RenderGamePlay` (`Flush2D`) |
+| FXManager draws its full-screen fade quad with raw GL | `FXManager::RenderFullScreenQuad` -> `renderer->Flush2D()` (new `Renderer::Flush2D` virtual, no-op elsewhere) |
+| a queued texture is about to be deleted, re-uploaded or re-filtered | text-cache eviction, the per-frame renderer-info / styled text textures, the intro-movie upload, `Blit2DCenteredZoom` |
+| the stream is full (65,536 vertices) | `Batch2DReserve` |
+| the frame is captured / presented | `Flush2D()` before the recorders and `PresentPlatformFrame` |
+
+Painter's order is exact: the stream is one ordered list and every break draws what came before it. The upload **orphans** the VBO (`glBufferData(..., nullptr, GL_STREAM_DRAW)` then `glBufferSubData`), so the CPU never waits for the GPU to finish the previous run. The 2D state (depth / cull off, blend on, program) is entered once (`Enter2DState`) and kept until `Leave2DState`, instead of being set and restored around every quad. `Reset2DFrameState()` at frame start drops anything an aborted frame left queued.
+
+| Primitive | Now |
+|---|---|
+| `DrawRectangle`, `Blit2DColoredPixel` | 2 triangles in the run (same integer pixel snapping as before) |
+| `DrawFilledPolygon`, `DrawFilledPolygonBatch` (new override) | triangle fans in the run; `MyVectorRender`'s colour batches become one append each |
+| `DrawLine`, `DrawCornerCut` (new overrides) | one oriented quad with square caps |
+| `DrawCurve` | 1 - 64 oriented quads (about 8 px a step), points by **forward differencing**; a straight curve is 1 quad |
+| `DrawCircle` | one fan (filled) or a 1-px ring (outline) of 16 / 32 / 64 segments read from a 64-entry unit-circle table built once with `FAST_SIN` / `FAST_COS` (MathPrecalculation); no trig per circle |
+| `Render2DQuad` / `Render2DQuadUV` (blits, text, video) | textured quads in a run of that texture; the `Blit2D*` family and the text paths pass the texture size, so no driver query |
+
+**Anti-aliasing:** with AA on and MSAA off the smoothed one-pixel polygon outlines are kept: they are queued as `GL_LINES` and drawn right after the fills of the same polygon call (one flush per call: 2 draws per `MyVectorRender` colour batch instead of 2 per polygon). With MSAA or AA off nothing extra is drawn.
+
+**Fallback:** if the batch shader fails to link, every call takes the previous immediate paths (`DrawFilledPolygonImmediate`, the scanline circle, box-stamped curves, one quad per `Render2DQuadUV`) and a warning is logged.
+
+### Other changes in the same pass
+
+* `GLStageCheck` (`glGetError` several times **per model**) runs on one frame in 64 (`frame & 63`): `glGetError` makes threaded drivers synchronise with their worker thread. Error flags are sticky, so nothing is missed - only the stage attribution is coarser.
+* Frame-time smoothing: constant weights and sum (no divide per frame), ring index `& 7` instead of `% 8`.
+* Power-of-two integer arithmetic as shifts: `>> 1` for the centring maths (identical for non-negative values; at most 1 px different when the content is wider than the target), `<< 2` for RGBA row sizes, `>> 1` for the logo half size.
+* `UpdateCachedOrtho()` replaces three copies of the ortho-matrix block; uniforms are re-uploaded only after a resize (`m_orthoVersion`); colour bytes convert with `* (1 / 255)` instead of four divides.
+
+## Render Angle (2026-12-03, uncompiled)
+
+With Settings > Video > Render Angle at 90 / 180 / 270 (desktop only), the OpenGL renderer draws the whole frame into an off-screen canvas and turns it into the window with one full-screen pass just before capture and present. At 90 / 270 `iOrigWidth` / `iOrigHeight` report the canvas size, which is portrait. At 0 nothing extra exists. See [RenderAngle-Example-Usage.md](RenderAngle-Example-Usage.md) for the design, the resize handling, pointer mapping and the interleave swap.
