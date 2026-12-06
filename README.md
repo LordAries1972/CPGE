@@ -71,7 +71,7 @@ record a build history file as well and can be found here below:-
 ## Features
 
 - Windows rendering through DirectX 11, DirectX 12, OpenGL and Vulkan
-- Linux and macOS ports planned, with Android and iOS as longer-term targets
+- Linux and macOS ports implemented, with Android and iOS as well - Please note: iOS system is in, but needs verifying as working!
 - High-performance rendering
 - Flexible and modular architecture
 - Extensive documentation and tutorials
@@ -85,6 +85,7 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - CMAKE & VS2022 compiling are currently supported, other compiler support will soon come (GCC for one!).
 - Game Configuration Management, 
 - Multiple Render Support Pipelines (DirectX11, DirectX12, OpenGL, Vulkan & Metal (DirectX11, DirectX12, Vulkan & OpenGL confirmed working)),
+- Working on all majority of said platforms; MacOS / Apple system is in using the Metal or OpenGL Renderers, but is not verified as working! Can someone please test this for me?
 - Various Debug and Console options (F8 Key) / debug.h - help command available now in debug builds on the console.
 - In System Configuration Window (Allows you to modify startup/runtime options),
 - Music & Sounds Management System, 
