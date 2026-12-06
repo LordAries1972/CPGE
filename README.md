@@ -78,7 +78,7 @@ record a build history file as well and can be found here below:-
 
 ## What you could achieve with CPGE so far!
 
-The full vector gaming system is now working on Windows across all four supported rendering backends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 48 playable demonstrations.
+The full vector gaming system is now working on Windows across all four supported rendering back-ends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 48 playable demonstrations.
 
 With our First Release, you can now create a full working 2D/3D game using the 2D / 3D Rendering system via DirectX 11, DirectX 12, OpenGL & Vulkan under the Windows Platform.  
 
@@ -89,13 +89,13 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Various Debug and Console options (F8 Key) / debug.h - help command available now in debug builds on the console.
 - In System Configuration Window (Allows you to modify startup/runtime options),
 - Music & Sounds Management System, 
-- Faders, 2D Partical Explosion, 3D Starfield, 3D Warp Tunnel, Various Text Scrollers, Parallax Scroller, Fireworks, fade phaser effects, along with other great effects and ever growing!
-- Threaded File Loader System & outside FileIO Management system - optional choice on how you want to stage your SCENE transitions or even on the run FILE/IO management, 
+- Faders, 2D Particle Explosion, 3D Star-field, 3D Warp Tunnel, Various Text Scrollers, Parallax Scroller, Fireworks, fade phaser effects, along with other great effects and ever growing!
+- Threaded File Loader System & outside File IO Management system - optional choice on how you want to stage your SCENE transitions or even on the run FILE/IO management, 
 - Threading and Thread Safety Management, 
-- Mouse input, Joystick/Gamepad & Keyboard input monitoring, 
+- Mouse input, Joystick/Game-pad & Keyboard input monitoring, 
 - Player Management and profiling, 
 - Pack/Unpacking routines (Will add more various encryption systems when I come too this (Expected on Phase 3-4 of development), 
-- Math Precalculation and Physics system,
+- Math Pr-calculation and Physics system,
 - Networking, 
 - Game AI (Proven with Major updates to the Vector system and is working like an AI system),
 - Model / Vector Lighting and Emissions are fully working, including shadowing!
@@ -103,8 +103,8 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Screen and Audio Recording (dumps to recording.mp4) (Currently not available on Android - Seems to be really slowing performance down; like hmmm!)
 - Scene Management & caching,
 - Full Working Vectoring system and supports 3D as well as 2D,
-- Randomizer (RNG System) & 
-- Custom Windows and Controls. 
+- Randomize (RNG System) & 
+- Custom Windows and Controls with support of vector panels, windows and controls. 
 
 - Android Phone/Tablet system can now be made to these respective devices!  Minimum API is SDK 34! (Will write soon a requisite page just for this; build
 - scripts and installer is available on windows platform using the Android Studio system).  Read more and I will link the page as soon as I humanly
@@ -128,7 +128,7 @@ Recorded demos will be available again once the website returns.
 ## Known Issues 2nd December, 2026:
 These are the following known issues and will be resolved as humanly possible.
 
-1) OpenGL system is probably at the moment the least optimized for all platforms; not knowning, but OpenGL for Phones/Tablets/ for both Android and iPhones
+1) OpenGL system is probably at the moment the least optimized for all platforms; not knowing, but OpenGL for Phones/Tablets/ for both Android and iPhones
 seems to be redundant now.  iPhones and all iOS type platforms will support the METAL render which is now implemented, but currently, not verified as working.
 So if using Windows system, please use either DX11, DX12 or Vulkan as OpenGL will be worked on, but the least supported platform (meaning, we will optimize it as much
 as we can; but after that, it will be there for you if you need it; a contributor should be here who wants to manage this personally themselves
@@ -178,7 +178,7 @@ Whether you are a seasoned game developer or someone who is just beginning to ta
 - Gameplay systems: player management, AI, scene transitions, scripting hooks
 - Game logic frameworks: state machines, event systems, entity management
 - 2D and 3D rendering features: particle systems, scrollers, UI controls, HUD elements
-- Audio/music integration, input handling (keyboard, mouse, gamepad/joystick)
+- Audio/music integration, input handling (keyboard, mouse, game-pad/joystick)
 - Tools: configuration windows, in-game consoles, debug overlays
 - Testing and bug fixing across the existing feature set
 
