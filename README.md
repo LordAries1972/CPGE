@@ -10,42 +10,41 @@ The idea of this is to give the developer a great starting frame-work to use wit
 
 ## Phase 2 Vector Gaming Release
 
-The upcoming CPGE Phase 2 release (Not AI Vibed) brings the new vector gaming system and **41 playable game demonstrations / aim is 50 ** into one Windows build, Linux and Android Platforms. 
+The upcoming CPGE Phase 2 release brings the new vector gaming system to life with now **48 playable game demonstrations ** into Windows, Linux, Apple (MacOS) and both platform mobile devices. 
 
-The games demonstrate the engine in action through playable examples and is strictly only a show-case example set; the games that are used within the system, some of them of based
-copyrightable by their legal rights, so please respect this and ensure that you do not use it for a selling platform and not just that, you be hearing from me also!
-
-The vector release is pending merge into [CPGE Phase 2 on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase2).
+The games demonstrate the engine in action through playable examples and is strictly only a show-case example set; the games that are used within the system are either based off my original
+ideas or from other existing games with their own delicate twists added to them.  This demonstration must adhere to the fact that this games can never be sold and is strictly only for
+educational use only.
 
 | Platform | Vector release status | Rendering backends |
 | --- | --- | --- |
 | Windows 10 and 11 (64-bit) | Supported release platform | DirectX 11, DirectX 12, OpenGL and Vulkan |
 | Linux | Now Working | Confirmed Working! |
 | Android | Now Working | Confirmed Working |
-| macOS | Coming soon | Sorry, this comes later, plus need hardware for this; plus your support for donations to get this would be very helpful - Thank you! |
+| macOS | Implemented | Sorry, this needs verifying, plus I need hardware for this; plus your support for donations to get this would be very helpful - Thank you! |
 
 ### Vector system and game catalogue
 
-The vector gaming system is designed to work across CPGE’s supported multi-backend rendering systems and currently, we have 41 different playable games which all showcase 
+The vector gaming system is designed to work across CPGE’s supported multi-backend rendering systems and currently, has 48 different playable games which all showcase 
 how the vector system can be used in a working game engine environment.
 
-The detailed vector module and API inventory, the 41 game titles, and game-specific credits have been added to the given contributors (sadly to say, not enough! - I guess
-people want their hands out, take and do not give a flying f**k about others - do that and I will remove the project, change the copyrights and I will come after you!
-Show some appreciation, give ya thanks and contribute to the project as its a free endeavor; but never be scared to have your pitch my friends!  Not a threat! a mutual fact!
-Lame Ass and dirty grubby users can go f* themselves, too many of this lately, I will track you down and open a legal suite; just try me and I better not find any new game out 
-there without my rights, notice intro video and giving claims to my engine on their credits page.  Its not a hard ask for a free hard worked engine for now almost over 4 years, 
-so do not be slack and give the respect to the contributors of CPGE gaming engine where it belongs and help us make it grow; thank you everyone for the respect and appreciation!
-Sorry everyone; it had to be said and is done, so lets move on right!
+The detailed vector module and API inventory, the 48 game titles, and game-specific credits have been added to the given contributors (sadly to say, not enough as of yet!
+Show some appreciation, give ya thanks and contribute to the project as its a free endeavor; but never be scared to have your pitch my friends! It is a mutual fact!
+It is not a hard ask for a free hard worked engine for now almost over 4 years of daily hard work that has gone into this project, so I can bring it to life for you so please,
+do not be slack and give the respect to the contributor(s) of CPGE gaming engine where it belongs and help us make it grow; thank you everyone for the respect and appreciation!
+
 
 ### Demo use and credits
 
-**The current 41 games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundles.**
+**The current 48 games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundles.**
 
 Some demonstrations are inspired by existing games. Credit belongs to the original creators, developers, publishers, and other applicable rights holders. Third-party game names, artwork, audio, trademarks, and other materials remain the property of their respective owners. Attribution does not grant permission to use or redistribute third-party material.
 
 > I built these demos to show CPGE's vector system running in playable game scenarios. Any third-party material is included solely for these demonstrations. I respect the original creators' ownership, and any future use would require separate permission from the relevant rights holders.
 >
-> Judge the demos by what they show about the engine in play. Rendering benchmarks and comparisons are outside their scope. Graphics modellers and game teams are responsible for creating their assets, shaping the visual style, and polishing the final presentation for their own projects.
+> Judge the demos by what they show about the engine in play. Rendering benchmarks and comparisons are outside their scope. Graphics modellers and game teams are responsible for creating their assets, shaping the visual style, and polishing the final presentation for their own projects.  Please understand, that even knowing that some games could be further corrected, its enough thou to show case
+> what the Vector system can achieve and that is the main point of this exercise and even in some cases, its deliberate because they are based off some-ones original idea and intentionally to not
+> violate their copyrights.
 
 CPGE was originally co-founded and base systems from ground up were designed by Daniel J. Hobson of Ultimanium Designs. Thanks to the contributors, testers, and players who help develop and test the engine.
 
@@ -79,7 +78,7 @@ record a build history file as well and can be found here below:-
 
 ## What you could achieve with CPGE so far!
 
-The full vector gaming system is now working on Windows across all four supported rendering backends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 27 playable demonstrations.
+The full vector gaming system is now working on Windows across all four supported rendering backends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 48 playable demonstrations.
 
 With our First Release, you can now create a full working 2D/3D game using the 2D / 3D Rendering system via DirectX 11, DirectX 12, OpenGL & Vulkan under the Windows Platform.  
 
@@ -95,11 +94,11 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Mouse input, Joystick/Gamepad & Keyboard input monitoring, 
 - Player Management and profiling, 
 - Pack/Unpacking routines (Will add more various encryption systems when I come too this (Expected on Phase 3-4 of development), 
-- Math Precalculation system,
+- Math Precalculation and Physics system,
 - Networking, 
 - Game AI (Proven with Major updates to the Vector system and is working like an AI system),
 - Model / Vector Lighting and Emissions are fully working, including shadowing!
-- Script Manager allow users to program the system via scripting,
+- Script Manager allow users to program the system via scripting (partially working at this point - much more needs to be done here!),
 - Screen and Audio Recording (dumps to recording.mp4) (Currently not available on Android - Seems to be really slowing performance down; like hmmm!)
 - Scene Management & caching,
 - Full Working Vectoring system and supports 3D as well as 2D,
@@ -117,7 +116,7 @@ documentation will come very soon explaining all the details on how to get this 
 
 - We are now using scenes which consist of all models (including textures, bumps etc), Camera and lighting within a 3D Project.  For you to use this successfully, consider using a 3D Modeller package that can export GLTF 2.0 or FBX 7+ formats (Legacy Direct.x exports/importing will too come regardless of redundancy, but primarily for DX11 users).  
 
-I, myself, uses Blender v4.3 and above which is also free to use.  You can find it under the 'Important Links' section above.  I will add other supportive formats later when the overall system is functioning as it should.
+I, myself, uses Blender v5.2 and above which is also free to use.  You can find it under the 'Important Links' section above.  I will add other supportive formats later when the overall system is functioning as it should.
 
 ## Documentation
 - Documents and example usages to this project can be found within the Docs folder (constantly been updated).
@@ -128,17 +127,17 @@ Recorded demos will be available again once the website returns.
 ## Known Issues 2nd December, 2026:
 These are the following known issues and will be resolved as humanly possible.
 
-1) OpenGL system is probably at the moment the least optimized for all platforms; not knowining, but OpenGL for Phones/Tablets/ for both Android and iPhones
-seems to be redundant now.  iPhones and all iOS type platforms will support the METAL render which will be next after this years end.  So if using Windows
-system, please use either DX11, DX12 or Vulkan as OpenGL will be worked on, but the least supported platform (meaning, we will optimize it as much
+1) OpenGL system is probably at the moment the least optimized for all platforms; not knowning, but OpenGL for Phones/Tablets/ for both Android and iPhones
+seems to be redundant now.  iPhones and all iOS type platforms will support the METAL render which is now implemented, but currently, not verified as working.
+So if using Windows system, please use either DX11, DX12 or Vulkan as OpenGL will be worked on, but the least supported platform (meaning, we will optimize it as much
 as we can; but after that, it will be there for you if you need it; a contributor should be here who wants to manage this personally themselves
 and to support the older systems.
 
-2) Metal Platform for the latest MacOS systems will be developed in 2027 and ensuring also the system can work on iPhone, iOS or TABLETS :)
+3) Metal Platform for the latest MacOS systems will be developed in 2027 and ensuring also the system can work on iPhone, iOS or TABLETS :)
 
-3) Depending on your system and how old it maybe, select in the system options on Video and drop your FOV - For some games, it does
+4) Depending on your system and how old it maybe, select in the system options on Video and drop your FOV - For some games, it does
    depend on the 60 degree angle, but used wisely, and depending game, it can help optimization and there are AUTO settings, so give
-   them a try for better performance gaming.
+   them a try for better performance gaming as well as dropping quality levels down and using smaller resolutions.
 
 ## Getting Started
 
