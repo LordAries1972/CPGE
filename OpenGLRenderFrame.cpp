@@ -18,6 +18,7 @@
    DO NOT INCLUDE THIS FILE!!! THE PROJECT ITSELF SCOPES THIS FILE!
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
+#include "LoadingScreen.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -1244,6 +1245,7 @@ void OpenGLRenderer::RenderFrame()
 
             // Optional app-supplied 2D overlay (e.g. a game drawing its vector graphics with MyVectorRender, see VectorRender.h); no-op when unset.
             if (gameplayPlaybackActive) RenderIntroMovie();
+            LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight);      // animated loading scene (only while loading)
             if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
             // ---- FPS / debug info display ----
@@ -1451,7 +1453,7 @@ void OpenGLRenderer::SyncRenderAngleGL()
     // LIVE change (the Video tab previews the angle as it is chosen; Close puts the old one back).  Drop the canvas and the rotate program
     // (the angle is compiled into it).  If the picture WAS rotated, iOrig still holds the canvas: put the physical size back first, so the
     // rebuild below (or the plain unrotated frame) starts from the real drawable size.
-    if (m_angle != RenderAngle::Get())
+    if (m_angle != RenderAngle::Mode())
     {
         const bool wasRotated = (m_angle != 0);
         ReleaseRenderAngleGL();
@@ -1463,7 +1465,7 @@ void OpenGLRenderer::SyncRenderAngleGL()
             m_renderTargetWidth  = m_anglePhysW;
             m_renderTargetHeight = m_anglePhysH;
         }
-        m_angle = RenderAngle::Get();
+        m_angle = RenderAngle::Mode();                                          // angle + base-resolution bit
         if (m_angle == 0 && iOrigWidth > 0 && iOrigHeight > 0)
             myCamera.UpdateResolution(static_cast<uint32_t>(iOrigWidth), static_cast<uint32_t>(iOrigHeight), static_cast<float>(iOrigWidth) / static_cast<float>(iOrigHeight));
     }
@@ -1501,7 +1503,7 @@ void OpenGLRenderer::SyncRenderAngleGL()
             debug.logDebugMessage(LogLevel::LOG_ERROR, L"[OpenGLRenderer] Render Angle canvas %dx%d incomplete - rendering unrotated.", cw, ch);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             ReleaseRenderAngleGL();
-            m_angle = RenderAngle::Latch(0);
+            m_angle = RenderAngle::Disable();                                   // no canvas: angle AND base resolution off for this run
             return;                                                             // iOrig keeps the physical size
         }
 
@@ -1536,19 +1538,44 @@ void OpenGLRenderer::PresentRenderAngleGL()
             "}\n";
         std::string fs =
             "#version 330 core\n"
-            "#define ANGLE " + std::to_string(m_angle) + "\n"
+            "#define ANGLE " + std::to_string(m_angle & 3) + "\n"
             "uniform sampler2D uCanvas;\n"
+            "uniform vec4 uRect;\n"                                            // picture rectangle: x, y (from the BOTTOM), w, h in window pixels; w <= 0: unscaled
             "out vec4 fragColor;\n"
             "void main()\n"
             "{\n"
             "    ivec2 sz = textureSize(uCanvas, 0);\n"
-            "    ivec2 p  = ivec2(gl_FragCoord.xy);\n"
+            "    if (uRect.z > 0.0)\n"                                         // BASE RESOLUTION: letterboxed bilinear scale (4 texelFetch)
+            "    {\n"
+            "        vec2 uv = (gl_FragCoord.xy - uRect.xy) / uRect.zw;\n"      // bottom-left origin for window AND canvas (see RenderAngle.h)
+            "        if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+            "#if ANGLE == 1\n"
+            "        vec2 st = vec2(1.0 - uv.y, uv.x);\n"
+            "#elif ANGLE == 2\n"
+            "        vec2 st = vec2(1.0 - uv.x, 1.0 - uv.y);\n"
+            "#elif ANGLE == 3\n"
+            "        vec2 st = vec2(uv.y, 1.0 - uv.x);\n"
+            "#else\n"
+            "        vec2 st = uv;\n"
+            "#endif\n"
+            "        vec2 q = st * vec2(sz) - 0.5;\n"
+            "        ivec2 q0 = ivec2(floor(q)); vec2 f = q - vec2(q0);\n"
+            "        ivec2 mx = sz - 1;\n"
+            "        ivec2 a = clamp(q0, ivec2(0), mx), b = clamp(q0 + 1, ivec2(0), mx);\n"
+            "        vec4 c00 = texelFetch(uCanvas, ivec2(a.x, a.y), 0), c10 = texelFetch(uCanvas, ivec2(b.x, a.y), 0);\n"
+            "        vec4 c01 = texelFetch(uCanvas, ivec2(a.x, b.y), 0), c11 = texelFetch(uCanvas, ivec2(b.x, b.y), 0);\n"
+            "        fragColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);\n"
+            "        return;\n"
+            "    }\n"
+            "    ivec2 p  = ivec2(gl_FragCoord.xy);\n"                          // exact 1:1 copy, rotated by ANGLE (0 = plain copy)
             "#if ANGLE == 1\n"
             "    ivec2 c = ivec2(sz.x - 1 - p.y, p.x);\n"                       // 90 CW : canvas top -> window right
             "#elif ANGLE == 2\n"
             "    ivec2 c = ivec2(sz.x - 1 - p.x, sz.y - 1 - p.y);\n"
-            "#else\n"
+            "#elif ANGLE == 3\n"
             "    ivec2 c = ivec2(p.y, sz.y - 1 - p.x);\n"                       // 270 CW: canvas top -> window left
+            "#else\n"
+            "    ivec2 c = p;\n"
             "#endif\n"
             "    fragColor = texelFetch(uCanvas, c, 0);\n"
             "}\n";
@@ -1556,6 +1583,7 @@ void OpenGLRenderer::PresentRenderAngleGL()
         if (!m_angleProg) return;
         glUseProgram(m_angleProg);
         glUniform1i(glGetUniformLocation(m_angleProg, "uCanvas"), 0);
+        m_angleRectLoc = glGetUniformLocation(m_angleProg, "uRect");
         if (!m_angleVAO) glGenVertexArrays(1, &m_angleVAO);
     }
 
@@ -1579,6 +1607,11 @@ void OpenGLRenderer::PresentRenderAngleGL()
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(m_angleProg);
+    {   // base resolution: the letterboxed picture rectangle in window pixels, y measured from the BOTTOM for GL (w = 0: the unscaled exact copy)
+        const RenderAngle::Layout lay = RenderAngle::GetLayout(m_anglePhysW, m_anglePhysH, m_angle);
+        glUniform4f(m_angleRectLoc, static_cast<float>(lay.rectX), static_cast<float>(m_anglePhysH - lay.rectY - lay.rectH),
+                    lay.scaled ? static_cast<float>(lay.rectW) : 0.0f, static_cast<float>(lay.rectH));
+    }
     glBindTexture(GL_TEXTURE_2D, m_angleTex);
     glBindVertexArray(m_angleVAO);
     glDrawArrays(GL_TRIANGLES, 0, 3);

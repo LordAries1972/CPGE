@@ -89,6 +89,7 @@ set(SOURCES
     ${SRC_DIR}/MyRandomizer.cpp
     ${SRC_DIR}/NetworkManager.cpp
     ${SRC_DIR}/FXManager.cpp
+    ${SRC_DIR}/LoadingScreen.cpp
     ${SRC_DIR}/IOLoaderThread.cpp
     ${SRC_DIR}/Physics.cpp
     ${SRC_DIR}/PUNPack.cpp
@@ -103,6 +104,12 @@ set(SOURCES
     ${SRC_DIR}/ThreadManager.cpp
     ${SRC_DIR}/TTSManager.cpp
     ${SRC_DIR}/XMMODPlayer.cpp
+    ${SRC_DIR}/MidiInput.cpp
+    ${SRC_DIR}/MicInput.cpp
+    ${SRC_DIR}/SongDecoder.cpp
+    ${SRC_DIR}/OSMImporter.cpp
+    ${SRC_DIR}/GPSTracking.cpp
+    ${SRC_DIR}/Collisions.cpp
     ${SRC_DIR}/SingleInstance.cpp
     # Tracker players (MODPlayer is instantiated by main.cpp / IOLoaderThread.cpp;
     # the others are unreferenced under the current __USE_MODPLAYER__ config but

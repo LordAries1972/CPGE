@@ -330,6 +330,12 @@ namespace MyVR
         }
 
         static Vector2 pp[kMaxPolyVerts];
+        float lr = 0.0f, lg = 0.0f, lb = 0.0f;                                // light spilling onto this instance, 0..255 added
+        if (m_spill > 0.0f && !drawFirst && mesh.radius * MyMath::Max(scale.x, MyMath::Max(scale.y, scale.z)) < 14.0f)
+        {
+            lightsManager.VectorLightColourAt(pos, lr, lg, lb);
+            lr *= 255.0f * m_spill; lg *= 255.0f * m_spill; lb *= 255.0f * m_spill;
+        }
         for (const Face& face : mesh.faces)
         {
             if (m_polys.size() >= static_cast<size_t>(kMaxPolys)) return;
@@ -356,7 +362,7 @@ namespace MyVR
             // The light TINT (lightsManager.SetVectorTint): the lamp's colour multiplies the lit colour of every face, so a warm lamp warms the model.  Off (1,1,1) unless a game sets it.
             float sr = shade, sg = shade, sb = shade;
             if (lightsManager.VectorTinted() && !face.glow && !lightsManager.GetVectorFlat()) { sr *= lightsManager.GetVectorTintR(); sg *= lightsManager.GetVectorTintG(); sb *= lightsManager.GetVectorTintB(); }
-            PushPoly(pp, cnt, MyColor(static_cast<uint8_t>((std::min)(255.0f, bc.r * sr)), static_cast<uint8_t>((std::min)(255.0f, bc.g * sg)), static_cast<uint8_t>((std::min)(255.0f, bc.b * sb)), static_cast<uint8_t>(bc.a * m_meshAlpha)),
+            PushPoly(pp, cnt, MyColor(static_cast<uint8_t>((std::min)(255.0f, bc.r * sr + lr)), static_cast<uint8_t>((std::min)(255.0f, bc.g * sg + lg)), static_cast<uint8_t>((std::min)(255.0f, bc.b * sb + lb)), static_cast<uint8_t>(bc.a * m_meshAlpha)),
                      drawFirst ? 1.0e9f : zSum * FAST_INV_INT(cnt) - face.depthBias);          // average depth: table reciprocal instead of a divide
         }
     }
@@ -510,7 +516,21 @@ namespace MyVR
             zSum += src[k].z;
         }
         if (!PolyVisible(pp, cnt)) { ++m_statCulled; return; }
-        PushPoly(pp, cnt, color, (depth > 0.0f) ? depth : zSum * FAST_INV_INT(cnt) - bias);
+        MyColor lit = color;
+        if (m_spill > 0.0f && color.a >= 200)
+        {
+            const MyVector across = pts[n / 2] - pts[0];
+            if (across.Dot(across) < 200.0f)
+            {
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                lightsManager.VectorLightColourAt((pts[0] + pts[n / 2]) * 0.5f, r, g, b);
+                const float k = 255.0f * m_spill;
+                lit.r = static_cast<uint8_t>((std::min)(255.0f, color.r + r * k));
+                lit.g = static_cast<uint8_t>((std::min)(255.0f, color.g + g * k));
+                lit.b = static_cast<uint8_t>((std::min)(255.0f, color.b + b * k));
+            }
+        }
+        PushPoly(pp, cnt, lit, (depth > 0.0f) ? depth : zSum * FAST_INV_INT(cnt) - bias);
     }
 
     MyVector MyVectorRender::LightTravel()
@@ -1136,6 +1156,63 @@ namespace MyVectorText
         }
     }
 
+    // ---- DrawUiText: the clear, crisp stroke text of the vector windows (see VectorRender.h) ----
+    void DrawUiText(Renderer& r, const std::wstring& text, float x, float y, float h, const MyColor& col, bool centered, float maxWidth)
+    {
+        if (text.empty() || h <= 0.5f) return;
+        // Layout: every character takes one advance cell (a space a little less).  Measured first so maxWidth can shrink the whole line to fit.
+        const float kAdv = 0.84f, kSpace = 0.62f;
+        float cells = 0.0f;
+        for (wchar_t c : text) cells += (c == L' ') ? kSpace : 1.0f;
+        float size = h;
+        if (maxWidth > 0.0f && cells * size * kAdv > maxWidth)
+            size = (std::max)(h * 0.55f, maxWidth / (cells * kAdv));                 // fit the control, but never become unreadable
+        const float adv = size * kAdv;
+        const float width = cells * adv;
+
+        // Whole-pixel origin: strokes then fall on the same sub-pixel phase in every frame (no shimmer) and horizontal / vertical strokes stay sharp.
+        const float left = std::floor((centered ? x - width * 0.5f : x) + 0.5f);
+        const float midY = std::floor(y + 0.5f);
+
+        // Stroke width: thin at small sizes (a 2 px stroke fills a 6 px letter), growing with the size.  `half` is the half width.
+        const float half = (std::max)(0.65f, size * 0.056f);
+        const float sh = (std::max)(1.0f, std::floor(size * 0.07f + 0.5f));        // shadow offset in pixels
+
+        // Two passes: a soft dark shadow first (contrast over the moving backdrop), then the text itself.
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const bool shadow = (pass == 0);
+            if (shadow && col.a < 40) continue;                                    // a faded-out label casts no shadow
+            const MyColor drawCol = shadow ? MyColor(0, 0, 0, static_cast<uint8_t>((std::min)(160, static_cast<int>(col.a) * 3 / 5))) : col;
+            const float ox = shadow ? sh : 0.0f, oy = shadow ? sh : 0.0f;
+            float cx = left;                                                       // left edge of the current cell
+            for (wchar_t c : text)
+            {
+                const float cell = ((c == L' ') ? kSpace : 1.0f) * adv;
+                if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+                const Glyph* glyph = GetGlyph(c);
+                const float gx = cx + cell * 0.5f + ox;                            // glyphs are centred on x = 0 of their unit box
+                cx += cell;
+                if (!glyph) continue;
+                for (int k = 0; k < glyph->n; ++k)
+                {
+                    const float x0 = gx + glyph->s[k][0] * size, y0 = midY + oy - glyph->s[k][1] * size;
+                    const float x1 = gx + glyph->s[k][2] * size, y1 = midY + oy - glyph->s[k][3] * size;
+                    float dx = x1 - x0, dy = y1 - y0;
+                    const float len = std::sqrt(dx * dx + dy * dy);
+                    if (len < 0.001f) continue;
+                    dx /= len; dy /= len;                                          // unit direction of the stroke
+                    // Square caps: the stroke is lengthened by `half` at both ends, so two strokes meeting at a corner overlap into a clean joint
+                    // instead of leaving a notch.  (nx, ny) is the half-width normal.
+                    const float ax = x0 - dx * half, ay = y0 - dy * half, bx = x1 + dx * half, by = y1 + dy * half;
+                    const float nx = -dy * half, ny = dx * half;
+                    const Vector2 quad[4] = { Vector2(ax + nx, ay + ny), Vector2(bx + nx, by + ny), Vector2(bx - nx, by - ny), Vector2(ax - nx, ay - ny) };
+                    r.DrawFilledPolygon(quad, 4, drawCol);
+                }
+            }
+        }
+    }
+
     void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h, const MyColor& col, float time, float pop)
     {
         const float hh = h * (1.0f + 0.35f * pop);                              // score "pop" when points are scored
@@ -1205,6 +1282,67 @@ namespace MyVectorText
                     r.DrawFilledPolygon(quad, 4, c);
                 }
             }
+        }
+    }
+
+    // ---- DrawDotText / DrawDotNumber: the dot-matrix display (DMD) text, defined here
+    // (not inline in VectorRender.h) because they call Renderer methods and Renderer
+    // is only forward-declared in the header (C2027 if defined there). ----
+    void DrawDotText(Renderer& r, const std::wstring& text, float x, float y, float pitch, const MyColor& col,
+                            bool centered, float maxWidth)
+    {
+        if (text.empty() || pitch <= 0.5f) return;
+        const float fit = DotFitPitch(text, pitch, maxWidth);
+        const float width = DotTextWidth(text, fit);
+        const float left = centered ? x - width * 0.5f : x;
+        const float dot = fit * 0.72f, core = fit * 0.30f;   // lit dot size, bright centre size
+        const MyColor hot(static_cast<uint8_t>((std::min)(255, static_cast<int>(col.r) + 110)),
+                          static_cast<uint8_t>((std::min)(255, static_cast<int>(col.g) + 110)),
+                          static_cast<uint8_t>((std::min)(255, static_cast<int>(col.b) + 110)), col.a);
+        for (size_t i = 0; i < text.size(); ++i)
+        {
+            const DotGlyph* g = DotGlyphFor(text[i]);
+            const float cx = left + static_cast<float>(i) * 6.0f * fit;
+            for (int row = 0; row < 7; ++row)
+                for (int c = 0; c < 5; ++c)
+                {
+                    const float px = cx + (static_cast<float>(c) + 0.5f) * fit;
+                    const float py = y + (static_cast<float>(row) + 0.5f) * fit;
+                    if (!g || ((g->row[row] >> (4 - c)) & 1) == 0) continue;   // unlit dots are not drawn: the display is transparent
+                    const float half = dot * 0.5f;
+                    const Vector2 quad[4] = { Vector2(px - half, py - half), Vector2(px + half, py - half),
+                                              Vector2(px + half, py + half), Vector2(px - half, py + half) };
+                    r.DrawFilledPolygon(quad, 4, col);
+                    // the LED look: a brighter centre inside the lit dot
+                    {
+                        const float ch = core * 0.5f;
+                        const Vector2 coreQuad[4] = { Vector2(px - ch, py - ch), Vector2(px + ch, py - ch),
+                                                      Vector2(px + ch, py + ch), Vector2(px - ch, py + ch) };
+                        r.DrawFilledPolygon(coreQuad, 4, hot);
+                    }
+                }
+        }
+    }
+
+    void DrawDotNumber(Renderer& r, int value, int digits, float x, float y, float pitch, const MyColor& col,
+                              bool centered, float pop)
+    {
+        if (digits <= 0 || pitch <= 0.5f) return;
+        const float p = pitch * (1.0f + 0.12f * (std::clamp)(pop, 0.0f, 1.0f));   // score pop, as DrawNumber does
+        wchar_t buf[16];
+        int divisor = 1;
+        for (int i = 0; i < digits - 1; ++i) divisor *= 10;
+        bool leading = true;
+        float cx = centered ? x - DotTextWidth(std::wstring(static_cast<size_t>(digits), L'0'), p) * 0.5f : x;
+        for (int i = 0; i < digits; ++i)
+        {
+            const int d = (value / divisor) % 10;
+            divisor /= 10;
+            if (d != 0 || i == digits - 1) leading = false;
+            buf[0] = static_cast<wchar_t>(L'0' + d); buf[1] = L'\0';
+            const MyColor c = leading ? MyColor(col.r, col.g, col.b, static_cast<uint8_t>(col.a / 5)) : col;   // faint, see-through
+            DrawDotText(r, std::wstring(buf, 1), cx, y, p, c);
+            cx += 6.0f * p;
         }
     }
 }

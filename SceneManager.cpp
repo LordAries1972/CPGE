@@ -6252,6 +6252,7 @@ bool SceneManager::SaveSceneState(const std::wstring& path)
 
 bool SceneManager::LoadSceneState(const std::wstring& path)
 {
+    LoadTrack::Note(LoadTrack::kScene, path);   // loading-screen registry
 #if defined(PLATFORM_WINDOWS)
     std::ifstream inFile(path, std::ios::binary);
 #else
@@ -7103,6 +7104,7 @@ bool SceneManager::SaveCache(const std::string& filepath)
 // --------------------------------------------------------------------------------------------------
 bool SceneManager::LoadCache(const std::string& filepath)
 {
+    LoadTrack::Note(LoadTrack::kScene, filepath);   // loading-screen registry
     // --- Platform-specific file existence check ---
     #if defined(PLATFORM_WINDOWS)
         bool cacheExists = (GetFileAttributesA(filepath.c_str()) != INVALID_FILE_ATTRIBUTES);

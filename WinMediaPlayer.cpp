@@ -48,6 +48,7 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
     if (playlist.empty() || playbackThread.joinable()) return false;
     threadQuit = false;
     playbackThread = std::thread([this, hWnd]() {
+        playerThreadId = GetCurrentThreadId();                          // applyPlayMusic() from any other thread is now routed here
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);              // MFPlay needs a single-threaded apartment on the thread that creates the player
         Initialize(hWnd);
         currentPlaylistIndex = 0;
@@ -63,11 +64,13 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
                 DispatchMessage(&msg);
             }
             if (advanceRequested.exchange(false)) PlayNext();           // a track ended: start the next one here, outside the MFPlay callback
+            { const int pm = playMusicRequest.exchange(-1); if (pm >= 0) applyPlayMusic(pm != 0); }     // "Play Music" toggled from another thread: applied here, on the player's own thread
             const ULONGLONG nowMs = GetTickCount64();
-            if (nowMs - lastSampleMs >= 500)                            // sample the position HERE, on the player's own thread: nothing else may touch mediaPlayer
+            if (nowMs - lastSampleMs >= (fastSample.load() ? 15u : 500u))   // sample the position HERE, on the player's own thread: nothing else may touch mediaPlayer (fast: a rhythm game is locked to it)
             {
                 lastSampleMs = nowMs;
                 if (mediaPlayer && playing) { PROPVARIANT v; PropVariantInit(&v); if (SUCCEEDED(mediaPlayer->GetPosition(GUID_NULL, &v)) && v.vt == VT_I8) samplePosMs = static_cast<double>(v.hVal.QuadPart) / 10000.0; PropVariantClear(&v); }
+                sampleAtUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();   // when that sample was taken
             }
             if (trackRequested.exchange(false))                         // requestTrack(): switch to a given playlist entry / time index, also outside any callback
             {
@@ -108,6 +111,9 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
             Sleep(15);
         }
         terminate();
+        releasePlayer();                                                // Shutdown() + release on the creating thread, before the apartment and MF go away
+        if (mfStarted) { MFShutdown(); mfStarted = false; }             // balances Initialize()'s MFStartup()
+        playerThreadId = 0;
         CoUninitialize();
     });
     return true;
@@ -167,8 +173,26 @@ void MediaPlayer::Initialize(HWND hWnd) {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"Media Foundation initialization failed. HRESULT: " + std::to_wstring(hr));
         return;
     }
+    mfStarted = true;
 
     debug.logLevelMessage(LogLevel::LOG_INFO, L"MediaPlayer initialized.");
+}
+
+void MediaPlayer::releasePlayer() {
+    ComPtr<IMFPMediaPlayer> old;
+    {
+        std::lock_guard<std::mutex> lock(playerMtx);
+        old.Swap(mediaPlayer);                          // detach first: mediaPlayer is null from here, snapshots taken earlier stay valid
+    }
+    if (old) {
+        old->Stop();
+        old->Shutdown();                                // tears down the session + audio renderer and drops the callback reference; no events follow
+    }
+}                                                       // `old` released here (the last reference unless a snapshot is still in use)
+
+ComPtr<IMFPMediaPlayer> MediaPlayer::playerSnapshot() {
+    std::lock_guard<std::mutex> lock(playerMtx);
+    return mediaPlayer;                                 // AddRef under the lock
 }
 
 bool MediaPlayer::isValidAudioFile(const std::wstring& filePath) {
@@ -205,8 +229,9 @@ bool MediaPlayer::isValidAudioFile(const std::wstring& filePath) {
 
 bool MediaPlayer::loadFile(const std::wstring& filePath) {
     // Release the previous track's player every time.  (cleanup() sets bHasCleanedUp and then does nothing on later calls, so the second and later tracks
-    // used to be created on top of a player that was never released.)
-    if (mediaPlayer) { mediaPlayer->Stop(); mediaPlayer.Reset(); }
+    // used to be created on top of a player that was never released.)  releasePlayer() also calls Shutdown(): a bare Reset() left the old
+    // track's audio pipeline running orphaned and crashed in MMDevApi/AUDIOSES at a track change.
+    releasePlayer();
 
     if (!isValidAudioFile(filePath)) {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"Unsupported or corrupted file: " + filePath);
@@ -219,6 +244,7 @@ bool MediaPlayer::loadFile(const std::wstring& filePath) {
     }
     itemReady = false;
     pendingPlay = false;
+    ComPtr<IMFPMediaPlayer> created;                    // created locally, then published under playerMtx (other threads read it via playerSnapshot())
     HRESULT hr = MFPCreateMediaPlayer(
         filePath.c_str(),  // File path
         FALSE,             // Do not auto-play
@@ -226,12 +252,16 @@ bool MediaPlayer::loadFile(const std::wstring& filePath) {
         this,              // Callback interface (this)
         NULL,              // Window handle for video (NULL for audio)
 //        hwnd,              // Window handle for video (NULL for audio)
-        &mediaPlayer       // Pointer to MediaPlayer object
+        &created           // Pointer to MediaPlayer object
     );
 
     if (FAILED(hr)) {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"Failed to load file: " + filePath);
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(playerMtx);
+        mediaPlayer = created;                          // events are only delivered by the message pump below, so the callback sees it set
     }
     setVolume(ConfigMusicVolume());                     // New players start at 1.0; honour the music volume setting
 
@@ -291,6 +321,13 @@ void MediaPlayer::play() {
 // Applies the "Play Music" setting to the loaded track: off pauses it, on resumes it
 // (or starts it if it was loaded while music was off).
 void MediaPlayer::applyPlayMusic(bool on) {
+    // Called from the main thread (config changes): with a playlist thread running, only record the request; the thread applies it so
+    // Play/Pause/Seek never race a track switch that is releasing the player.
+    const DWORD ownerTid = playerThreadId.load();
+    if (ownerTid != 0 && ownerTid != GetCurrentThreadId()) {
+        playMusicRequest = on ? 1 : 0;
+        return;
+    }
     if (!mediaPlayer || terminateFlag) return;
 
     if (!on) {
@@ -343,7 +380,9 @@ void MediaPlayer::terminate() {
 
 void MediaPlayer::setVolume(float vol) {
     volume = vol;
-    if (mediaPlayer) mediaPlayer->SetVolume(vol);
+    // Runs on the main thread and the detached fade threads too: hold our own reference so a concurrent releasePlayer() cannot free it mid-call.
+    ComPtr<IMFPMediaPlayer> p = playerSnapshot();
+    if (p) p->SetVolume(vol);
 }
 
 // Fades ramp a 0-1 fraction of the music volume setting, re-read every step so a
@@ -414,7 +453,7 @@ double MediaPlayer::getSeekPosition() {
 
 void MediaPlayer::cleanup() {
     if (bHasCleanedUp) { return; }
-    if (mediaPlayer) { mediaPlayer.Reset(); mediaPlayer = nullptr; }
+    releasePlayer();                                    // Shutdown() before the final release (see releasePlayer)
     bHasCleanedUp = true;
 }
 
@@ -549,3 +588,15 @@ STDMETHODIMP_(void) MediaPlayer::OnMediaPlayerEvent(MFP_EVENT_HEADER* pEventHead
     }
 }
 
+
+// The last position sample moved on by the time since it was taken (see WinMediaPlayer.h).  Capped at 250 ms so a stalled player (a track change in
+// progress) never runs away; paused or stopped: the sample itself.
+double MediaPlayer::currentPositionNowMs() const
+{
+    const double p = samplePosMs.load();
+    const long long at = sampleAtUs.load();
+    if (at == 0 || paused.load() || !playing.load()) return p;
+    const long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const double add = static_cast<double>(now - at) / 1000.0;
+    return p + (add < 0.0 ? 0.0 : (add > 250.0 ? 250.0 : add));
+}

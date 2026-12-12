@@ -1,6 +1,7 @@
 #include "Includes.h"
 #include "MyRandomizer.h"
 #include "Lights.h"
+#include "FastTrig.h"   // table sine for the per-frame light pulse
 #include "Configuration.h"
 #include <cfloat>
 #include <cstring>
@@ -98,7 +99,7 @@ void LightsManager::AnimateLights(float deltaTime)
         {
         case int(LightAnimMode::Pulse):
         {
-            float pulse = 0.5f * sinf(light.animTimer * 6.28318530718f) + 0.5f; // [0,1]
+            float pulse = 0.5f * FastTrig::SinF(light.animTimer * 6.28318530718f) + 0.5f; // [0,1]
             light.intensity = light.baseIntensity + (pulse * light.animAmplitude);
             break;
         }
@@ -1019,6 +1020,20 @@ float LightsManager::VectorLightAt(const MyVector& worldPos) const
         sum += l.intensity * t * t;
     }
     return sum > 1.0f ? 1.0f : sum;
+}
+
+void LightsManager::VectorLightColourAt(const MyVector& worldPos, float& r, float& g, float& b) const
+{
+    r = g = b = 0.0f;
+    for (const VectorLight& l : vecLights)
+    {
+        const float dx = l.pos.x - worldPos.x, dy = l.pos.y - worldPos.y, dz = l.pos.z - worldPos.z, d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= l.radius * l.radius) continue;                       // squared compare: no sqrt for the misses
+        const float t = 1.0f - std::sqrt(d2) / l.radius;
+        const float k = l.intensity * t * t / 255.0f;
+        r += k * l.color.r; g += k * l.color.g; b += k * l.color.b;
+    }
+    r = r > 1.0f ? 1.0f : r; g = g > 1.0f ? 1.0f : g; b = b > 1.0f ? 1.0f : b;
 }
 
 // The vector light as a POINT light of the 3D model pipeline (so one lamp can light real models as well as vector ones).

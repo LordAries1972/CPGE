@@ -815,7 +815,7 @@ struct AIStreetDeliveryMemory { float best = 1.0e9f, idle = 0; int rescues = 0; 
 // Is the straight walk from the actor to (x, z) clear?  Supplied by the game for SelectStreetPathPoint.
 using AIStreetSegmentTest = bool (*)(const void* context, float x, float z);
 struct AIStreetShop { int building = -1; float x = 0, z = 0; };
-struct AIStreetSupplyMemory { int target = -1; float nextVisit = 12; bool serviced = false; };
+struct AIStreetSupplyMemory { int target = -1; float nextVisit = 12, since = 0; bool serviced = false; };
 struct AIStreetSupplyFacts {
     float x = 0, z = 0, time = 0;
     int cash = 0, upgrade = -1, upgradeCost = 0, ammoWeapon = -1, ammo = 0, pack = 1;
@@ -830,6 +830,32 @@ struct AIStreetSafehouseFacts {
     bool hunted = false, inVehicle = false, recovering = false, ammoLow = false;
 };
 struct AIStreetSafehouseOrder { bool goTo = false, useNow = false; };
+// SAFEHOUSE VISIT MEMORY (Street Thug).  The plain policy above says WHEN a safehouse would help; this layer makes sure a visit can never become a loop.  It learns from every visit:
+//  * a visit is only wanted when the $200 is in hand (the old style "heal below x %" rule ignored the cash, so a broke thug walked round the safehouse pressing use for ever);
+//  * every USE is checked on the following frames (the $200 must really leave the purse): a use that did nothing counts as a failure and locks safehouse visits out for longer each time
+//    (25 s, 50 s, 75 s ... up to 3 minutes); a use that worked clears the failures and locks the next ordinary visit out for 20 s (a critical thug may still go);
+//  * standing near the safehouse for 12 s without a successful use is also a failure (blocked pad, wrong spot) and locks it out the same way.
+struct AIStreetSafehouseMemory
+{
+    float lockT = 0.0f;                // seconds until an ordinary visit is allowed again
+    float useCool = 0.0f;              // seconds until the next use may be pressed
+    float checkT = 0.0f;               // > 0: a use was pressed; waiting to see the cash leave
+    float nearT = 0.0f;                // seconds spent within reach of the safehouse without success
+    int   cashAtUse = 0, fails = 0, visits = 0;
+};
+struct AIStreetSafehouseVisitOrder { bool goTo = false, use = false; };
+// CAR EGRESS (Street Thug).  When must the thug stop driving and get out?  (1) STUCK: the car has hardly moved for 9 s while it is meant to be travelling (2.5 s when it is off the road: the
+// lane logic cannot free a car that is in a park); (2) OFF THE ROAD: the car has been on grass / paths / plazas for 2 s - it must not drive through parks; (3) FIGHT: an attacker is within
+// 24 m and shooting at him (or his kill objective is in reach) and he is not being hunted by the police or delivering a stolen car.  The order is: brake, then get out.  After a stuck / off-road
+// exit the car is BANNED as a goal for 30 s so he does not walk straight back into it.  A marked car (steal / deliver job) is never abandoned here - the delivery rescue owns it.
+struct AIStreetCarEgressMemory { float slowT = 0.0f, offT = 0.0f, fightT = 0.0f, banT = 0.0f; int banCar = -1; };
+struct AIStreetCarEgressFacts
+{
+    float dt = 0.0f, speed = 0.0f, hostileDist = 1.0e9f;
+    int car = -1;
+    bool inVehicle = false, travelling = false, offRoad = false, markedCar = false, hunted = false, hostileShooting = false, fightObjective = false;
+};
+struct AIStreetCarEgressOrder { bool brake = false, exit = false; int reason = 0; };     // reason: 1 stuck, 2 off the road, 3 fight
 // GANG vs POLICE (Street Thug, outdoors): a gang member whom a policeman can see runs from him, breaks the line of sight by getting behind cover, and then keeps still for a while; the police,
 // in turn, chase a gang member they can see.  The game supplies the sightlines (is a cop looking at him, which candidate spots are hidden from that cop); the policy lives here.
 struct AIStreetGangFacts {
@@ -902,6 +928,36 @@ struct AIStreetEdgeFacts
 };
 struct AIStreetEdgeMemory { float hold = 0, targetX = 0, targetZ = 0; int direction = 0; bool active = false; };
 struct AIStreetEdgeOrder { float targetX = 0, targetZ = 0; int direction = 0; bool turnAround = false; };
+// ---- THE DEMO THUG'S PLAYING STYLES (Street Thug attract mode) - the same learning as Vault Runner's runner (AIVaultMemory): the adapter keeps ONE
+// AIStreetStyleMemory for the session, calls BeginStreetRun for every new city and reports what happens (LearnStreet); every rule lives in GamingAI.cpp.
+//  * STYLES - a five-armed bandit (UCB1 plus a seeded 20 % exploration roll, re-chosen every city and after every lost life): BALANCED (the plain
+//    policy), AGGRESSIVE (fights every hostile it sees, trusts its gun more, minds danger less), STEALTHY (counts as hunted for longer, fears the danger
+//    map most, trusts its gun less), DRIVER (takes a car for any goal past 40 m), PREPARED (heals below 60 % health, minds danger a little more).  The
+//    style turns the bot's existing knobs (AIStreetStyleKnobs); the strategic brain (AIStreetThugBrain) still chooses the goals.
+//  * REWARD - a finished job scores the style toward 1.5; score earned and kills nudge it up; damage nudges it down; a lost life (killed or busted)
+//    scores it toward 0 and swaps it at once; a loop strike scores it down and swaps it.  Learning rate 0.3: a few jobs show a preference.
+//  * DANGER MAP - a 64 x 64 grid over the city: a lost life marks the spot (+1, neighbours +0.5), damage marks it lightly.  The street moves pay
+//    for it (StreetMovePenalty), weighted by the style, so the thug stops walking into the same crossfire.  Cleared for a new city.
+//  * SEED - a fresh seed every city adds a small tie-break to the moves, so no two demos walk the same line.
+constexpr int kAiStreetStyles = 5, kAiStreetDangerGrid = 64;
+enum AIStreetStyle : uint8_t { kAiStreetBalanced = 0, kAiStreetAggressive, kAiStreetStealthy, kAiStreetDriver, kAiStreetPrepared };
+enum AIStreetEvent : uint8_t { kAiStreetEvJobDone = 0, kAiStreetEvScore, kAiStreetEvHurt, kAiStreetEvLifeLost, kAiStreetEvStuck };
+struct AIStreetStyleMemory {
+    float    value[kAiStreetStyles] = { 0.60f, 0.55f, 0.55f, 0.50f, 0.50f };   // the learned worth of each style (0.05 .. 1.5)
+    int      tries[kAiStreetStyles] = {};
+    int      style = kAiStreetBalanced, runs = 0;
+    uint32_t seed = 1u;
+    float    cell = 16.0f;                                                      // world units per danger cell (the city's size / 64)
+    float    danger[kAiStreetDangerGrid * kAiStreetDangerGrid] = {};           // where it was hurt, killed or busted in this city
+};
+struct AIStreetStyleKnobs {
+    bool  fightOnSight = false;      // engage any hostile in view, not only a kill objective or someone already shooting
+    float dpsScale = 1.0f;           // how much it trusts its own firepower in the tactics (more = stands and fights more)
+    float carDistance = 100.0f;      // a goal further than this (m) on foot: take a car
+    float huntSeeT = 6.0f;           // seconds since the police last saw it that still count as being hunted
+    float dangerWeight = 1.0f;       // how much the danger map weighs on its moves
+    float healBelow = 0.0f;          // heal at the safehouse below this health fraction (0 = the plain policy decides)
+};
 struct AIProblemMemory { float value[4] = { 0.55f, 0.55f, 0.65f, 0.60f }; int tries[4] = { 0, 0, 0, 0 }, wins[4] = { 0, 0, 0, 0 }; };
 struct AIStall { bool init = false; float ax = 0, ay = 0, aT = 0, stallT = 0, fixT = 0, sx = 0, sy = 0, dx = 0, dy = 0, cooldown = 0; AIFix fix = AIFix::Direct; int attempts = 0; };
 struct AIMoveAdvice { bool override = false, abandon = false; float mx = 0, my = 0; AIFix fix = AIFix::Direct; };
@@ -2217,10 +2273,111 @@ struct AIStrategyBenchmarkResult {
     bool passed = false;
 };
 
+// ---- FIVE HUNDRED (Alt+F9, scene 53).  A partnership bidding / trick-taking card game (4 players in two teams on a 43-card pack, or 3 players alone on a 33-card pack) with a Joker.  The
+// game owns the rules (deal, legal plays, who wins a trick, scoring); GamingAI owns the POLICY: which bid a computer player makes (ChooseFiveHundredBid), which three cards the declarer discards from
+// the kitty (ChooseFiveHundredKitty) and which legal card it plays (ChooseFiveHundredCard).  Cards are the Hearts ids 0..51 = suit * 13 + rank (suits 0 clubs, 1 diamonds, 2 spades, 3 hearts;
+// rank 0 = two .. 12 = ace) and 52 = the JOKER.  BIDS are numbered 0 .. 26 from the lowest (6 spades, 40) to the highest (10 no-trumps, 520), with MISERE (250) and OPEN MISERE (500) in
+// their places; kFhPass (27) = pass. ----
+constexpr int kFiveHundredScene = 53;                   // the scene id of Five Hundred
+constexpr int kFhJoker = 52, kFhBidCount = 27, kFhPass = 27;
+struct AIFhBid { int tricks; int suit; int value; bool misere; bool open; };         // suit 0 clubs, 1 diamonds, 2 spades, 3 hearts, 4 no-trumps (misere bids have suit 4 and tricks 0)
+struct AIFhBidFacts {
+    int hand[11] = {}; int handN = 0;                   // the ten cards held
+    int highBid = -1;                                   // the highest bid so far (-1 = none yet)
+    int players = 4;                                    // 3 or 4
+    int partnerBid = -1;                                // 4 players: the partner's own bid (-1 = passed or not yet)
+    int difficulty = 1; float noise = 0.0f;             // 0 EASY .. 3 EXPERT; a random 0..1 from the caller
+};
+struct AIFhKittyFacts {
+    int hand[13] = {}; int handN = 0;                   // the ten cards plus the three of the kitty
+    int trumpSuit = 4; bool misere = false;             // the contract (4 = no-trumps)
+    int difficulty = 1; float noise = 0.0f;
+};
+struct AIFhPlayFacts {
+    int hand[10] = {}; int handN = 0; uint32_t legalMask = 0;     // the cards held and which may be played now
+    int eff[10] = {};                                   // each card's EFFECTIVE suit (the left bower and the Joker belong to the trump suit); the Joker in no-trumps is 4
+    int power[10] = {};                                 // its strength in THIS trick: 0 = cannot win it; the higher, the stronger (the game's own ordering)
+    int rank[10] = {};                                  // its natural rank 0 = two .. 12 = ace (13 = Joker), for ordering inside a suit
+    bool trump[10] = {};                                // it counts as a trump (the Joker always does)
+    int  trickN = 0, curBest = 0;                       // cards already in the trick and the power of the one winning it (0 = none yet)
+    bool leading = false, partnerWinning = false, lastToPlay = false;
+    int  role = 0;                                      // 0 attacker (the declaring side), 1 defender, 2 misere declarer (avoid every trick), 3 misere defender (hand the declarer a trick)
+    int  tricksWonAttack = 0, tricksWonDefence = 0, tricksNeeded = 6, tricksLeft = 10;
+    int  trumpsOut = 0;                                 // trump cards not yet played and not in this hand
+    uint64_t seenMask = 0;                              // bit c = card c was played or is in this hand
+    int  difficulty = 1; float noise = 0.0f;
+};
+// ---- CRIBBAGE (Alt+F10, scene 54).  Two players, 121 up.  The game owns the deal, the pegging and the show; GamingAI owns the POLICY (which two cards to throw to the crib, which card to peg) and
+// the COUNTING RULES the policy and the game must agree on (CribbageScoreShow for hands and the crib, CribbagePegPoints for the play).  Cards are Hearts ids (rank 0 = two .. 12 = ace, ace LOW here). ----
+constexpr int kCribbageScene = 54;                      // the scene id of Cribbage
+struct AICribShow { int fifteens = 0, pairs = 0, runs = 0, flush = 0, nobs = 0, total = 0; };       // points from each source; fifteens counts the POINTS (2 each)
+struct AICribDiscardFacts {
+    int hand[6] = {}; int handN = 6;
+    bool dealer = false;                                // the crib is mine
+    int myScore = 0, oppScore = 0, difficulty = 1; float noise = 0.0f;
+};
+struct AICribPegFacts {
+    int hand[6] = {}; int handN = 0;                    // the cards still in hand
+    int pile[8] = {}; int pileN = 0;                    // the cards played since the count last reset
+    int count = 0;                                      // the running count (0..31)
+    bool dealer = false;
+    int myScore = 0, oppScore = 0, difficulty = 1; float noise = 0.0f;
+};
+// ---- POOL (Alt+F11, scene 55).  Pool and snooker on a table with real physics.  The game owns the physics, the rules and the referee; GamingAI owns the POLICY: which shot the computer player plays
+// (PlanPoolShot: the target, the pocket, the line, the speed and the spin, or a safety) and where it puts the cue ball when it has the ball in hand (PlanPoolPlacement).  Pure functions of
+// their facts.  Coordinates are metres on the playing surface: x along the table, z across it, the centre of the table is (0, 0). ----
+constexpr int kPoolScene = 55;                          // the scene id of Pool
+constexpr int kAiPoolBalls = 24;
+struct AIPoolBall { float x = 0, z = 0; int state = 2; };       // state 0 = on the table (anything else is ignored)
+struct AIPoolFacts {
+    int n = 0; AIPoolBall ball[kAiPoolBalls]; int cue = 0;
+    float hx = 1.27f, hz = 0.635f, R = 0.028575f;
+    int pocketN = 6; float pocketX[6] = {}, pocketZ[6] = {}, pocketCap[6] = {}, pocketDirX[6] = {}, pocketDirZ[6] = {}, pocketMouth[6] = {};     // the capture circle, the unit direction INTO the pocket and the mouth width
+    uint32_t mustHitMask = 0;                           // balls the cue ball must touch first (a shot that touches another first is a foul)
+    uint32_t potMask = 0;                               // balls whose potting counts for the shooter
+    uint32_t pocketMask = 0x3F;                         // the pockets that count (one-pocket: two of them)
+    float    value[kAiPoolBalls] = {};                  // what potting each ball is worth (snooker points; 1 otherwise) - the planner prefers the more valuable
+    bool bank = false, breakShot = false, ballInHand = false, kitchenOnly = false;
+    float kitchenX = -0.6f;                             // with kitchenOnly the cue ball may be placed only at x <= kitchenX
+    bool safetyOnly = false;                            // the game wants a safety (nothing legal is pottable)
+    int  difficulty = 1, clothClass = 1; float noise[4] = {};
+};
+struct AIPoolShot {
+    bool valid = false, safety = false;
+    float dirX = 1, dirZ = 0, speed = 3.0f, offA = 0, offB = 0, quality = 0;
+    float elev = 0.07f;                                 // the cue's butt angle (rad): 0.07 = the ordinary low cue, more = masse (curve round a ball) or a jump shot
+    int target = -1, pocket = -1;
+};
+// The game's test bench for the computer's shots: score(ctx, shot) plays the shot out on a COPY of the table with the game's own physics and returns how good it was (1 = the target went in
+// the planned pocket, lower = worse, negative = a foul or a scratch).  RefinePoolShot uses it to find how HARD to hit, and the exact line, so the shot really drops on this table's cloth.
+struct AIPoolSim { float (*score)(void* ctx, const AIPoolShot& shot) = nullptr; void* ctx = nullptr; };
+// ---- TEXAS HOLD'EM (Alt+F12, scene 56).  No-limit hold'em for 2-6 players.  The game owns the deck, the chips, the betting rounds, the side pots and the showdown; GamingAI owns the POLICY: the
+// strength of a hand (HoldemHandRank, shared with the showdown so both always agree) and what the computer players do when it is their turn (ChooseHoldemAction: fold, check / call or raise
+// to a total, from a sampled estimate of the chance of winning against the pot odds).  Pure functions of their facts: no state, no allocation.  Cards: Hearts ids (suit * 13 + rank, rank
+// 0 = two .. 12 = ace), 0 .. 51.  Chip amounts are whole chips. ----
+constexpr int kHoldemScene = 56;                        // the scene id of Texas Hold'em
+struct AIHoldemFacts {
+    int hole[2] = { 0, 1 };                             // the player's two cards
+    int board[5] = { -1, -1, -1, -1, -1 }; int boardN = 0;          // the community cards dealt so far (0, 3, 4 or 5)
+    int opponents = 1;                                  // players still in the hand besides this one
+    int pot = 0;                                        // chips in the middle now (including every bet of this round)
+    int toCall = 0;                                     // chips needed to call (already limited to the stack)
+    int stack = 0;                                      // this player's chips behind
+    int myBet = 0;                                      // what this player has already put in this round
+    int minRaiseTo = 0, maxRaiseTo = 0;                 // the legal raise-to totals (maxRaiseTo = all-in); minRaiseTo > maxRaiseTo = no raise possible
+    int bigBlind = 50;
+    int position = 1;                                   // 0 = early, 1 = middle, 2 = late (the button and the seat before it)
+    int difficulty = 1; float noise[4] = {};            // 0 easy .. 3 expert; four uniform random numbers (the style and the dice)
+};
+struct AIHoldemAction {
+    int kind = 1;                                       // 0 = fold, 1 = check / call, 2 = raise (or bet)
+    int amount = 0;                                     // for a raise: the total bet to raise TO this round
+    float equity = 0.0f;                                // the estimated chance of winning (0 .. 1), for the game's thinking indicator
+};
 // ---- SPACE INVADERS 2026 (Ctrl+Alt+F9).  The game owns the field, the formations and the collisions; GamingAI owns the POLICY: how fast and how fiercely a wave attacks
 // (PlanInvaderPace) and how the attract-mode pilot flies (PilotInvader).  Both are pure functions of their facts: no state, no allocation. ----
 constexpr int kInvadersScene = 42;                      // the scene id of Space Invaders 2026
-constexpr int kAiLastArcadeScene = 48;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (48 = High Rise Agent 2027)
+constexpr int kAiLastArcadeScene = 57;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (57 = Classic Pinball, 56 = Texas Hold'em, 55 = Pool, 54 = Cribbage, 53 = Five Hundred, 52 = Music Master 2027)
 struct AIInvaderPace {
     float speedMul = 1.0f;                              // formation and diver speed multiplier
     float fireInterval = 1.2f;                          // mean seconds between enemy shots
@@ -2306,12 +2463,21 @@ struct AIToadPace {
     bool  snake = false;                                // a snake patrols the middle bank
     bool  homeCroc = false;                             // a crocodile head appears in the home bays
 };
-struct AIToadFacts {
-    bool  safe[kAiToadMoves] = {};                      // the landing spot is safe when the hop ends
-    float lasts[kAiToadMoves] = {};                     // seconds that spot then stays safe (capped by the adapter)
-    float offTarget[kAiToadMoves] = {};                 // sideways distance from the wanted home bay after the move
+// Everything the attract-mode planner needs about one crossing.  The game answers "would a toad die there then?" through `deadly`
+// (x, row, seconds from now, safety margin, airborne = only things that can clip a toad mid-hop); the planner owns the search.
+constexpr int kAiToadRows = 17, kAiToadBays = 5;        // largest board and number of home bays
+struct AIToadWorld {
+    const void* ctx = nullptr;                          // the game's board, passed back to `deadly`
+    bool  (*deadly)(const void* ctx, float x, int row, float t, float margin, bool air) = nullptr;
+    float drift[kAiToadRows] = {};                      // sideways speed that carries a sitting toad in each row (0 on dry land)
+    float bayX[kAiToadBays] = {};
+    bool  bayOpen[kAiToadBays] = {};
     int   row = 0, goalRow = 12;
-    float idle = 0.0f;                                  // seconds since the last hop
+    float x = 0.0f, half = 7.0f, hopSecs = 0.14f;
+    int   flyBay = -1;                                  // bonus fly: its bay and the seconds it stays
+    float flyLeft = 0.0f;
+    int   friendRow = -1;                               // the friend waiting on a log (-1 none): lane and x now
+    float friendX = 0.0f;
 };
 
 // ---- SQUADRON FIGHTER (Alt+F1): the vertical-scrolling, part-docking shooter.  The game owns the terrain, enemies, collisions and drawing; GamingAI owns
@@ -2382,6 +2548,7 @@ struct AITimeFacts {
     float gx[kAiTimeTargets] = {}, gz[kAiTimeTargets] = {};
     bool  hasBoss = false; float bossX = 0.0f, bossZ = 0.0f;
     bool  hasChute = false; float chuteX = 0.0f, chuteZ = 0.0f;
+    bool  chuteUrgent = false;                          // the boss waits until every parachutist is rescued: go for the nearest at any range
     int   bombs = 0;                                    // time bombs left
     float boostGauge = 1.0f;                            // the afterburner gauge (0 .. 1)
 };
@@ -2447,6 +2614,285 @@ struct AIRiseFacts {
 };
 struct AIRiseOrder { float mx = 0.0f; bool up = false, down = false, jump = false, fire = false; };
 
+// ---- VAULT RUNNER 2026 (Alt+F5): a dig-and-trap platform game on a 28 x 16 grid of bricks, ladders and hand bars.  The game owns the grid, the holes,
+// the gold and the drawing; GamingAI owns the POLICY: how hard vault 1 .. 2000 is (PlanVaultPace), how one warden chases the runner through the grid
+// (ChooseVaultGuard: a breadth-first route search with falls, skill-weighted against a greedy chase) and how the attract-mode runner plays
+// (PilotVault: gold first, digs a hole in front of a warden closing in, avoids the cells round the wardens, then the escape ladder).
+// The grid is passed as a NAVIGATION MAP: one byte of kAiVault* flags per cell, row 0 at the top, owned by the caller (no copy, no allocation). ----
+constexpr int kVaultScene = 49;                         // the scene id of Vault Runner 2026
+constexpr int kAiVaultCols = 28, kAiVaultRows = 48;     // the grid's MOST: a vault uses all 28 columns and its own bottom AIVaultPace::rows rows (16 at vault 1 .. 48 at 2000);
+                                                        // the rows above its top (AIVaultFacts::topRow) are solid rock
+constexpr int kAiVaultGold = 40, kAiVaultGuards = 16;   // most gold cells / wardens the pilot's facts carry
+enum AIVaultCell : uint8_t {
+    kAiVaultSolid = 1,                                  // a brick or stone (blocks every move)
+    kAiVaultLadder = 2,                                 // a ladder (climb up / down; supports)
+    kAiVaultBar = 4,                                    // a hand bar (hang and move sideways; supports)
+    kAiVaultHole = 8,                                   // a dug hole (open: a warden who falls in is trapped; the runner falls through)
+    kAiVaultTrap = 16,                                  // a false brick (looks solid, falls away under foot)
+    kAiVaultHead = 32,                                  // a warden trapped in this cell: his head can be stood on
+    kAiVaultGuard = 64,                                 // a free warden stands in (or moves into) this cell
+    kAiVaultBrick = 128                                 // diggable brick (with Solid while intact)
+};
+struct AIVaultPace {
+    int   rows = 16;                                    // the vault's HEIGHT in rows (16 .. 48): taller vaults hold more storeys - a bigger, more complex field
+    float speedRatio = 0.55f;                           // a warden's speed as a share of the runner's (rises every vault, never reaches 1)
+    int   guards = 2;                                   // wardens in the vault
+    float trapSecs = 2.6f;                              // seconds a warden stays in a hole before he climbs out
+    float holeSecs = 7.0f;                              // seconds a dug hole stays open before it fills back in
+    float respawnSecs = 2.5f;                           // seconds before a buried warden reappears at the top
+    float pickupChance = 0.3f;                          // chance a warden picks up gold he walks over
+    int   carryCells = 8;                               // cells he carries it before he may drop it
+    float skill = 0.6f;                                 // 0 .. 1: share of decisions taken by the full route search (the rest chase greedily)
+    float barkGap = 6.0f;                               // seconds between a warden's shouts
+    int   kinds = 1;                                    // the first five kinds' unlock count (informative: Vault Runner's own 24-kind table decides - VrKindsUnlocked)
+};
+struct AIVaultGuardFacts {
+    const uint8_t* nav = nullptr;                       // kAiVaultCols x kAiVaultRows flag bytes, row 0 at the top
+    int   col = 0, row = 0;                             // the warden's cell
+    int   playerCol = 0, playerRow = 0;                 // the runner's cell (where he will land, if he is falling)
+    int   id = 0; float time = 0.0f;                    // a per-warden number and the game clock (vary the choices)
+    float skill = 0.6f;                                 // the pace's skill (kinds shift it a little)
+};
+struct AIVaultGuardOrder { int dx = 0, dy = 0; };       // one cell step: dx -1 / +1, dy -1 up / +1 down; (0, 0) = wait
+struct AIVaultFacts {
+    const uint8_t* nav = nullptr;
+    int   col = 0, row = 0, face = 1;                   // the runner's cell and facing
+    int   golds = 0; int goldCol[kAiVaultGold] = {}, goldRow[kAiVaultGold] = {};          // gold still lying in the vault
+    int   guards = 0; int guardCol[kAiVaultGuards] = {}, guardRow[kAiVaultGuards] = {};   // the wardens
+    bool  guardTrapped[kAiVaultGuards] = {}, guardCarry[kAiVaultGuards] = {};
+    bool  escapeOpen = false;                           // every bar is taken: the escape ladder stands; row topRow is the exit
+    int   topRow = 0;                                   // the vault's top row (kAiVaultRows - pace rows): the rows above it are rock
+    float time = 0.0f;
+};
+struct AIVaultOrder { int dx = 0, dy = 0, dig = 0; };   // a step (as AIVaultGuardOrder) and a dig: -1 left, +1 right, 0 none
+
+// ---- THE RUNNER'S LEARNING (Vault Runner attract mode).  The adapter keeps ONE AIVaultMemory for the session and reports what happens
+// (BeginVaultRun at every vault, LearnVault on events); every rule of how it learns and adapts lives in GamingAI.cpp.
+//  * STYLES - a four-armed bandit (UCB1 plus a seeded exploration roll, re-chosen every vault): GREEDY takes the nearest gold; CAUTIOUS keeps two
+//    cells from the wardens and weighs the danger map hardest; TRAPPER digs early and from further off and baits wardens along its storey;
+//    SWEEPER clears the highest storey first.  Gold, traps and burials score the style in use up; being CAUGHT or STUCK scores it down hard and
+//    swaps it at once; clearing a vault scores it up strongly.  Fast learning rate (0.3), so a few vaults are enough to show a preference.
+//  * DANGER MAP - where the runner was caught in this vault (spread to the neighbouring cells): routes and targets avoid those cells after a death.
+//  * VISIT MAP - recent visits, decaying: a hot cell means a loop; a loop or 14 s without gold swaps the style and commits to a random target.
+//  * SEED - a fresh seed every vault breaks ties among targets and flight steps, so no two runs follow the same path.
+constexpr int kAiVaultStyles = 4;
+enum AIVaultStyle : uint8_t { kAiVaultGreedy = 0, kAiVaultCautious, kAiVaultTrapper, kAiVaultSweeper };
+enum AIVaultEvent : uint8_t { kAiVaultEvGold = 0, kAiVaultEvTrap, kAiVaultEvBury, kAiVaultEvCaught, kAiVaultEvCleared };
+struct AIVaultMemory {
+    float    value[kAiVaultStyles] = { 0.60f, 0.55f, 0.55f, 0.50f };          // the learned worth of each style (0.05 .. 1.5)
+    int      tries[kAiVaultStyles] = {};                                       // times each style was chosen
+    int      style = kAiVaultGreedy, runs = 0;                                 // the style in use; vaults begun this session
+    uint32_t seed = 1u;                                                        // this vault's seed (tie-breaks, exploration rolls)
+    float    danger[kAiVaultCols * kAiVaultRows] = {};                         // caught here in this vault (1 per capture, half on the neighbours)
+    float    visit[kAiVaultCols * kAiVaultRows] = {};                          // recent visits (decay about 12 % a second)
+    int      lastCell = -1, target = -1;                                       // the cell last seen; the committed target cell (-1 none)
+    float    lastTime = 0.0f, sinceGain = 0.0f, targetT = 0.0f, wander = 0.0f; // clock; seconds since gold; target commitment left; random-target time left
+};
+
+// ---- SPEED RAIDER 2026 (Alt+F6): a horizontally scrolling hover-racer shoot-'em-up down 2000 ever longer, ever faster armoured tracks.  The game
+// owns the track, the walls, the guns, collisions and drawing; GamingAI owns the POLICY: how hard track 1 .. 2000 is (PlanSpeedPace), how a
+// RIVAL RAIDER steers and fires (SteerSpeedRival) and how the attract-mode raider drives (PilotSpeed).  The driving decision is shared: both
+// rate kAiSpeedLanes lanes across the track ahead (walls, solid guns, the rails, incoming shots, the target to line up on) and steer to the
+// cheapest, which keeps the demo and the rivals honest - they see only the facts the adapter reports, never the game's own state. ----
+constexpr int kSpeedScene = 51;                         // the scene id of Speed Raider 2026
+constexpr int kAiSpeedKinds = 28;                       // track hazard kinds the pace unlocks (the game's ZrKind order: earliest = simplest)
+constexpr int kAiSpeedBlocks = 24;                      // solid things ahead the adapter reports (walls, guns, mines, crushers ...)
+constexpr int kAiSpeedThreats = 24;                     // enemy shots near the raider the adapter reports
+constexpr int kAiSpeedLanes = 15;                       // lanes rated across the track
+constexpr int kAiSpeedLook = 4;                         // track samples ahead (centre line and half width at dx = 0, 5, 10, 15)
+struct AISpeedPace {
+    float scroll = 9.0f;                                // cruising speed of the track, units a second
+    float trackLength = 260.0f;                         // start line to finish line, units
+    float density = 0.35f;                              // 0 .. 1: chance that a stretch of track holds a feature
+    float gapWidth = 3.2f;                              // the narrowest opening a wall row leaves
+    float narrow = 0.0f;                                // 0 .. 1: how hard the track pinches in
+    float curve = 0.0f;                                 // sideways swing of the centre line (units)
+    float fireInterval = 2.4f;                          // mean seconds between one gun's shots
+    float shotSpeed = 9.0f;                             // enemy shot speed (units a second, relative to the track)
+    float armour = 0.0f;                                // extra hit points for every gun, drone and rival
+    int   variety = 3;                                  // hazard kinds in play (1 .. kAiSpeedKinds)
+    float rivalSkill = 0.4f;                            // 0 .. 1: how well rivals dodge and how often they fire
+    float laserCycle = 4.0f;                            // seconds between laser-gate discharges
+    float scrollRise = 0.15f;                           // how much faster the track runs at the finish line than at the start (0.15 = +15 %)
+    // ENEMY FLEETS (interceptor V's, gunships, bombers) run on their own schedule from track 1, separate from 'variety':
+    int   fleetKinds = 1;                               // 1 .. 3 fleet types in play: interceptors, + gunships, + bombers
+    float fleetChance = 0.08f;                          // 0 .. 1: chance that a 12-unit stretch of track brings a fleet in
+    float fleetSize = 1.0f;                             // x the ships in a fleet (interceptor V of 3-5 at 1.0, up to 12)
+    float fleetSpeed = 1.0f;                            // x the fleet ships' flying speed and weave
+    float fleetFire = 1.0f;                             // x the fleet ships' time between shots (smaller = more shooting)
+    float reverseChance = 0.03f;                        // 0 .. 1: chance a 12-unit stretch holds a REVERSE pad (throws the raider backwards)
+    int   capitalKinds = 0;                             // 0 .. 2 CAPITAL SHIPS in play: drone carrier, + dreadnought (one at a time, on their own schedule)
+    float capitalChance = 0.0f;                         // 0 .. 1: chance a 12-unit stretch brings a capital ship in (when none is up)
+};
+struct AISpeedFacts {
+    float z = 0.0f;                                     // the raider's position across the track (+ = the far side, up the screen)
+    float speed = 9.0f;                                 // its speed along the track (units a second)
+    float strafe = 7.0f;                                // its top sideways speed
+    float centre[kAiSpeedLook] = {}, halfW[kAiSpeedLook] = { 6.0f, 6.0f, 6.0f, 6.0f };   // the track ahead at dx = 0, 5, 10, 15
+    int   blocks = 0;                                   // filled entries: solid things ahead (dx = how far ahead, z0 .. z1 = the span they block)
+    float bx[kAiSpeedBlocks] = {}, bz0[kAiSpeedBlocks] = {}, bz1[kAiSpeedBlocks] = {};
+    bool  bhop[kAiSpeedBlocks] = {};                    // low enough to hop over (or shoot through)
+    bool  blethal[kAiSpeedBlocks] = {};                 // a hard wall: touching it is the end of the raider
+    int   threats = 0;                                  // enemy shots: position relative to the raider (dx along, dz across) and velocity relative to it
+    float tx[kAiSpeedThreats] = {}, tz[kAiSpeedThreats] = {}, tvx[kAiSpeedThreats] = {}, tvz[kAiSpeedThreats] = {};
+    bool  hasTarget = false; float targetZ = 0.0f;     // something to line up on and shoot
+    bool  hasPickup = false; float pickupZ = 0.0f, pickupDx = 0.0f;
+    float chaseZ = 0.0f, aggression = 0.0f;             // a rival: the player's lane and how keenly it rides into it (0 = never)
+    float energy = 1.0f;                                // 0 .. 1
+    bool  hopReady = true, abilityReady = false, laserLive = false;
+    float laserDx = 99.0f;                              // a laser gate ahead (live or charging): how far ahead
+};
+struct AISpeedOrder { float mz = 0.0f, throttle = 0.0f; bool fire = true, hop = false, ability = false; };
+
+// ---- MUSIC MASTER 2027 (Alt+F8): a rhythm game played on a real MIDI instrument (guitar, bass, e-drums, keytar or piano keyboard) to the radio's
+// mp3 songs.  The game owns the song analysis (the song split into drum / bass / guitar / keys parts, each event with a detail tier, plus a
+// chord track), the note highway, the MIDI input, scoring and drawing; GamingAI owns the POLICY: which detail tiers, how many chord tones, how
+// dense and how strict a chart is for an instrument at a difficulty (PlanMusicChart) and how the attract-mode musician plays it
+// (PilotMusic).  Both are pure functions of their facts: no state, no allocation.  The pilot's timing error and its rare misses are a HASH of each
+// note's id, so the same note is always played the same way and the demo never jitters from frame to frame. ----
+constexpr int kMusicScene = 52;                         // the scene id of Music Master 2027
+constexpr int kAiMusicLanes = 88;                       // lanes one frame of facts can carry: 3 - 5 on the highway instruments, up to 88 piano keys
+struct AIMusicChart {
+    int   lanes = 5;                                    // highway lanes in use (piano: 25 keys)
+    float minGap = 0.25f;                               // seconds between two chart notes at least (a chord's notes share one time)
+    int   tierMax = 3;                                  // the part's DETAIL TIERS charted: 0 EASY (its bones: strong notes on the beat) .. 3 EXPERT (the whole part)
+    int   chordMax = 1;                                 // notes struck together at most (1 = single notes; a detected chord gives up to this many of its tones)
+    float sustainMin = 0.6f;                            // a note whose tone rings at least this long (s) becomes a sustained note
+    float window = 0.13f;                               // the hit window either side of a note (s): the harder the difficulty, the stricter
+    float drain = 0.05f;                                // ROCK METER lost per missed note (PLAY mode fails the song when it is empty)
+    float gain = 0.02f;                                 // rock meter won back per hit
+    bool  whiteKeysOnly = false;                        // piano EASY: only the white keys
+    int   multMax = 4;                                  // the highest score multiplier (the bass reaches 6)
+};
+struct AIMusicFacts {
+    int      lanes = 5;
+    float    skill = 0.85f;                             // 0 sloppy .. 1 flawless
+    float    dueIn[kAiMusicLanes] = {};                 // seconds until the next pending note of each lane (large = none)
+    float    holdFor[kAiMusicLanes] = {};               // that note's sustain length (0 = a tap)
+    uint32_t noteId[kAiMusicLanes] = {};                // a stable id of that note (the timing error is a hash of it)
+    float    holdLeft[kAiMusicLanes] = {};              // seconds still to go of the sustain being held in the lane (0 = none)
+    float    surge = 0.0f;                              // the SURGE meter 0 - 1
+    bool     surgeActive = false;
+    int      denseAhead = 0;                            // notes due in the next two seconds (when spending surge pays most)
+};
+struct AIMusicOrder { bool press[kAiMusicLanes] = {}; bool hold[kAiMusicLanes] = {}; bool surge = false; };
+
+// ---- TERROR LIGHT (Alt+F7): an isometric action role-playing dungeon crawler through 5000 fogged, lit floors.  The game owns the floors, the
+// rules, the items and the drawing; GamingAI owns the POLICY: how hard floor 1 .. 5000 is (PlanTerrorFloor), how one demon fights this moment
+// (ChooseTerrorFoe: chase along the flow field, strafe, kite, retreat, attack, use its second attack), the shared grid pathing (BuildTerrorFlow /
+// TerrorFlowStep: a breadth-first FLOW FIELD over the floor's navigation map - one search serves every demon) and how the attract-mode hero plays
+// (PilotTerror: drink, fight with the best skill in reach, loot, solve the floor's puzzle, explore the fog, take the stairs).
+// The floor is passed as a NAVIGATION MAP: one byte of kAiTerror* flags per tile, row-major (z * w + x) for the
+// floor's own width and height (the floors grow with depth, up to kAiTerrorMaxSide a side), owned by the caller. ----
+constexpr int kTerrorScene = 50;                        // the scene id of Terror Light
+constexpr int kAiTerrorMaxSide = 2048;                 // the largest floor grid a side (the facts carry the floor's own w x h)
+// A FLOW FIELD: steps from every reached tile to one goal (0xFFFF = not reached).  Sized to the floor on first use (Fit inside BuildTerrorFlow).
+// A search may be bounded by REACH (steps): only the tiles it touched are listed, and only they are reset by the next search, so a bounded
+// search on a 2048 x 2048 floor costs what it reaches, not the floor's 4 million tiles.
+struct AITerrorField
+{
+    std::vector<uint16_t> dist;                         // per tile, row-major; 0xFFFF everywhere the last search did not reach
+    std::vector<int>      touched;                      // the tiles the last search reached, in breadth-first order (also its queue)
+    int w = 0, h = 0;
+    uint16_t At(int i) const { return (i >= 0 && i < static_cast<int>(dist.size())) ? dist[i] : static_cast<uint16_t>(0xFFFFu); }
+};
+constexpr int kAiTerrorFoes = 16, kAiTerrorTargets = 12, kAiTerrorSkills = 6, kAiTerrorAvoids = 8, kAiTerrorDangers = 12;
+enum AITerrorCell : uint8_t {
+    kAiTerrorWalk = 1,                                  // open floor (demons and the hero)
+    kAiTerrorExplored = 2,                              // the hero has seen this tile (the fog has lifted)
+    kAiTerrorHazard = 4,                                // a trap or an elemental pool: passable, but avoid it
+    kAiTerrorDoor = 8,                                  // a closed door: the hero opens it by walking in; demons wait behind it
+    kAiTerrorGate = 16,                                 // the floor puzzle's shut iron gate (nobody passes)
+    kAiTerrorStairs = 32,                               // the stairs down
+    kAiTerrorGoal = 64,                                 // something worth walking to (loot, a lever, the next rune plate, a chest, a shrine)
+    kAiTerrorVisible = 128                              // in the hero's sight now
+};
+// A floor's pressure.  The game scales every demon by the floor's monster level (1 + (floor - 1) / 20); the pace adds the difficulty and a gentle
+// climb on top: more demons, more champions, more traps and pools, and smarter, more aggressive fighting the deeper the hero goes.
+struct AITerrorPace {
+    float hpMul = 1.0f, dmgMul = 1.0f, speedMul = 1.0f;  // demon life / damage / speed multipliers
+    float aggression = 0.5f;                            // 0 .. 1: how readily demons close in rather than kite or flee
+    float champShare = 0.04f;                           // chance a pack is led by a CHAMPION (an elite with an affix)
+    float castRate = 1.0f;                              // demons' attack-rate multiplier
+    float xpMul = 1.0f, lootMul = 1.0f;                 // experience and treasure multipliers
+    float trapDmg = 1.0f;                               // trap damage multiplier
+    int   monsters = 30, packMax = 4, traps = 4, hazards = 1;   // demons on the floor, the largest pack, traps, elemental pools
+    float monsterLevel = 1.0f;                          // the floor's monster level (informative: the game's own formula)
+};
+// One demon's view of the fight this frame.  dx / dz: from the demon to the hero (world units); flowX / flowZ: the next step along the flow field
+// toward the hero (unit vector, 0 when there is none); sight: a clear line to the hero; range / range2: the reach of its first / second attack
+// (range2 0 = none); ready / ready2: those attacks are off cooldown.
+struct AITerrorFoeFacts {
+    float dx = 0, dz = 0, dist = 0, flowX = 0, flowZ = 0;
+    bool  sight = false, ranged = false, ready = false, ready2 = false, enraged = false;
+    float range = 1.5f, range2 = 0.0f, hp = 1.0f, heroHp = 1.0f, aggression = 0.5f, time = 0.0f;
+    int   boss = 0, allies = 0, id = 0;
+};
+enum AITerrorAct : uint8_t { kAiTerrorIdle = 0, kAiTerrorChase, kAiTerrorStrafe, kAiTerrorRetreat, kAiTerrorAttack, kAiTerrorSpecial };
+struct AITerrorFoeOrder { int act = kAiTerrorIdle; float mx = 0, mz = 0; };            // what to do, and which way to walk (unit vector, world x / z)
+// The attract-mode hero's view.  foes: the demons in sight (position, life share, boss rank); targets: tiles worth walking to, already in the
+// order the game wants them taken (the next rune plate only), with their kind (0 loot, 1 lever, 2 rune plate, 3 chest, 4 shrine, 5 urn);
+// stairs: the stairs' tile when explored and open (-1 otherwise); skill*: which skills are usable now and how far each reaches.
+struct AITerrorFacts {
+    const uint8_t* nav = nullptr;
+    int   w = 64, h = 64;                                // the floor's grid (nav is w x h)
+    float x = 0, z = 0, tile = 2.0f, hp = 1, mp = 1, time = 0, dt = 0.016f;
+    int   hpPotions = 0, mpPotions = 0, stairs = -1;
+    bool  ranged = false;
+    bool  skillReady[kAiTerrorSkills] = {}; float skillRange[kAiTerrorSkills] = {}; bool skillArea[kAiTerrorSkills] = {};
+    int   foes = 0; float foeX[kAiTerrorFoes] = {}, foeZ[kAiTerrorFoes] = {}, foeHp[kAiTerrorFoes] = {}; int foeBoss[kAiTerrorFoes] = {};
+    int   targets = 0; int targetTile[kAiTerrorTargets] = {}, targetKind[kAiTerrorTargets] = {};
+    // tiles never to step on (the rune plates out of turn: a wrong step resets the puzzle and shocks the hero) - routes and lanes go round them
+    int   avoids = 0; int avoidTile[kAiTerrorAvoids] = {};
+    // DANGER ZONES on the ground now (the demons' fire, frost, poison and lightning pools, novas about to burst): circles to get out of
+    int   dangers = 0; float dangerX[kAiTerrorDangers] = {}, dangerZ[kAiTerrorDangers] = {}, dangerR[kAiTerrorDangers] = {};
+};
+// mx / mz: the walk (world x / z, unit or 0); foe: the demon to attack (index into the facts' foes, -1 none) with skill (0 .. 5) aimed at aimX / aimZ;
+// potion: 1 drink healing, 2 drink mana, 0 none.
+struct AITerrorOrder { float mx = 0, mz = 0, aimX = 0, aimZ = 0; int foe = -1, skill = 0, potion = 0; };
+// The attract-mode hero's memory (one per session, held by the game): its walking goal, how long it has been committed to it, the stuck watch and
+// the route search's scratch (steps from the hero to every tile).
+struct AITerrorMemory {
+    int      goal = -1, lastTile = -1, goalKind = -1;
+    float    goalT = 0.0f, stuckT = 0.0f, lastTime = -1.0f, potionT = 0.0f;
+    uint32_t seed = 1u;
+    // the PUSH WATCH: the hero asked to walk but did not move (a corner, a pillar, a demon's body).  pushT counts it up; past 0.35 s the hero
+    // follows the route (not the straight line) for routeT seconds and squares up on its tile first.
+    float    lastX = 0.0f, lastZ = 0.0f, pushT = 0.0f, routeT = 0.0f;
+    bool     lastMove = false;
+    float    visit[4096] = {};                          // recent visits, hashed by tile (any floor size): routes prefer fresh ground
+    AITerrorField field;                                // scratch: steps from the hero (bounded search)
+    // THE GOAL'S SOURCE: the target tile itself.  goal is the tile to stand on - the target's own tile, or for a solid target (the iron gate)
+    // its nearest reachable neighbour, from which the hero pushes into it.
+    int      goalSrc = -1;
+    // THE BAN LIST: goals given up for a while - reached but still there (loot the pack will not take, a corner that looked like fog), not
+    // getting nearer for 4 s, or stuck on one tile for 2 s.  Without it the hero ping-pongs between two such goals for ever.
+    int      ban[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    float    banT[8] = {};
+    // THE PROGRESS WATCH: the fewest steps to the goal seen since it was chosen, and the seconds since that last improved
+    uint16_t bestSteps = 0xFFFFu;
+    float    progT = 0.0f;
+    // THE FAR SEARCH: when nothing lies within the bounded search (a big floor, explored all round), the whole floor is searched (at most
+    // every 1.5 s, wideT) and the far goal gets its own field (farField, built from the goal, farFor = its tile) for the hero to walk down.
+    AITerrorField farField;
+    int      farFor = -1;
+    float    wideT = 0.0f;
+    // THE RETREAT: low on life with no potion to drink and demons close - fall back (flee) until life is back over 60% or nothing is near
+    bool     flee = false;
+    // the current goal needed the hazard tiles (no route round them): the walking search then allows them
+    bool     hazOk = false;
+    // THE ROUTED RETREAT: where the hero falls back to (fleeGoal: the reachable tile, within 24 steps, that keeps farthest from the demons for
+    // the walk), re-chosen every 0.75 s (fleeT), and that tile's own field (fleeField) to walk down - a retreat that follows corridors instead
+    // of backing into a corner
+    int      fleeGoal = -1;
+    float    fleeT = 0.0f;
+    AITerrorField fleeField;
+    // THE REST: no demon in sight and life (or a caster's mana) low - the hero stands still to recover (regeneration runs four times faster
+    // 5 s after the last hit) before walking into the next pack; restT caps it
+    bool     rest = false;
+    float    restT = 0.0f;
+};
+
 // ================================================================================================
 //  STEADY AIM and WARP POLICY (any pilot that flies to a goal in 3D: a player's autopilot, a demo pilot, an NPC trader).  World space, value-only.
 // ================================================================================================
@@ -2469,6 +2915,30 @@ struct AIWarpFacts
     float time = 0, dist = 0, steerDemand = 0;          // game clock, metres to the goal, how hard the pilot is still turning (0..1, the |yaw| order)
     float engageDist = 4500.0f, dropDist = 3000.0f, lockSeconds = 10.0f;
     bool cruising = false, charging = false, allowed = true, obstacleClose = false;
+};
+// ---- CLASSIC PINBALL (scene 57).  The game owns the rules (600 Hz ball, flippers, plunger, tilt, missions); GamingAI owns the POLICY for the
+// attract-mode player: which flipper to fire and when, and how long to hold the plunger.  Facts are what PinballPlay.inl's PnAiDrive reports
+// (up to four live balls, the flipper pivots, the hold timers it already keeps); the answer is the three buttons plus the updated timers, so the
+// policy stays pure and allocation-free and the game stays in charge of the physics.  Table space: x across (0 = left rail), y DOWN (0 = top).
+// The AI never nudges: an attract-mode tilt would end the demo for nothing. ----
+constexpr int kPinballScene = 57;                        // the scene id of Classic Pinball (Alt+Shift+F1)
+struct AIPinballFacts {
+    float x[4] = {}, y[4] = {}, vx[4] = {}, vy[4] = {};     // live balls (ramp < 0, not held in the saucer), table space
+    bool  inLane[4] = {};                                  // the ball is still in the plunger lane
+    int   ballN = 0;                                       // balls reported (0..4)
+    float pivotX[3] = {}, pivotY[3] = {};                  // each flipper's hinge, and its tip when RESTING
+    float tipX[3] = {}, tipY[3] = {};
+    bool  flipRight[3] = {};                               // which button drives it
+    int   flipN = 0;                                       // flippers reported (0..3)
+    float sweep[3] = {};                                   // each flipper's travel from rest to fully raised (degrees)
+    float sweepRate = 0;                                   // flipper up-stroke speed (degrees / second)
+    float reach = 0;                                       // centre-to-bat distance at which the ball touches (ball + bat radius)
+    float holdLeft = 0, holdRight = 0, plungeTime = 0;      // the hold timers the game kept from the last answer (seconds)
+    float dt = 0, noise = 0;                               // this frame's dt; a random number 0..1 from the caller (keeps the policy deterministic)
+};
+struct AIPinballAction {
+    bool  left = false, right = false, plunge = false;     // the three buttons, this frame
+    float holdLeft = 0, holdRight = 0, plungeTime = 0;      // the timers to keep for the next frame (seconds)
 };
 
 class GamingAI {
@@ -2512,6 +2982,22 @@ public:
     static int  BoardSlot(int scene);                                                   // index into the per-scene advisor cache: 0..2 = Chess / 3D Chess / Xiangqi, 3 = Go, -1 = not a board game
     static int  ScoreGoMove(const AIBoardPlan& plan, const AIGoMoveFacts& facts, const AIGoStyle& style);   // Go: priority of one candidate (higher = look at it first)
     static bool ShouldPassGo(const AIBoardPlan& plan, bool opponentPassed, float winRate, int bestPrior, int moveNumber, int boardSize);   // Go: end the game now?
+    // ---- Five Hundred / Cribbage / Pool (Alt+F9 / F10 / F11) ----
+    static const AIFhBid& FiveHundredBidInfo(int index);                                 // Five Hundred: the contract of bid 0 .. 26 (value, tricks, suit, misere)
+    static int  ChooseFiveHundredBid(const AIFhBidFacts& facts);                         // Five Hundred: a bid index 0 .. 26 above facts.highBid, or kFhPass
+    static void ChooseFiveHundredKitty(const AIFhKittyFacts& facts, int outIndex[3]);    // Five Hundred: the three hand indices the declarer throws away
+    static int  ChooseFiveHundredCard(const AIFhPlayFacts& facts);                       // Five Hundred: the index (into facts.hand) of the legal card to play
+    static AICribShow CribbageScoreShow(const int* hand4, int starter, bool isCrib);     // Cribbage: the points of a four-card hand (or crib) with the starter - shared by the game's show and the policy
+    static int  CribbagePegPoints(const int* pile, int n);                               // Cribbage: the points the LAST card of the pile just scored in the play (15, 31, pairs, runs)
+    static void ChooseCribbageDiscard(const AICribDiscardFacts& facts, int outIndex[2]); // Cribbage: the two hand indices thrown to the crib
+    static int  ChooseCribbagePeg(const AICribPegFacts& facts);                          // Cribbage: the hand index to peg, or -1 for "go"
+    static AIPoolShot PlanPoolShot(const AIPoolFacts& facts);                            // Pool: the shot the computer player plays
+    static void PlanPoolPlacement(const AIPoolFacts& facts, float& x, float& z);        // Pool: where the computer player puts the cue ball with the ball in hand
+    static float PoolMinCueElevation(const AIPoolFacts& facts, float dirX, float dirZ);       // Pool: the lowest cue angle (rad) that clears the cushion / rail and any ball behind the cue ball for a shot along dir
+    static AIPoolShot RefinePoolShot(const AIPoolFacts& facts, const AIPoolShot& planned, const AIPoolSim& sim);   // Pool: tries speeds / fine aim changes on the game's physics and keeps the one that sinks the ball
+    static uint32_t HoldemHandRank(const int* cards, int n);                             // Texas Hold'em: the strength of the best five of n (5-7) cards: category << 20 | five kickers, higher wins
+    static const wchar_t* HoldemHandName(uint32_t rank);                                 // Texas Hold'em: "FLUSH", "TWO PAIR" ... for a rank
+    static AIHoldemAction ChooseHoldemAction(const AIHoldemFacts& facts);                // Texas Hold'em: fold, check / call or raise
     static int  ChooseHeartsCard(const AIHeartsFacts& facts);                           // Hearts: the index (into facts.hand) of the legal card to play
     static void ChooseHeartsPass(const AIHeartsPassFacts& facts, int outIndex[3]);      // Hearts: the three hand indices to pass
     static AIRtsPlan PlanRtsStrategy(const AIRtsFacts& facts);                          // Dominion (RTS): what the enemy commander builds next (city / arsenal / defences) and when it attacks
@@ -2530,7 +3016,7 @@ public:
     static float LevelPressure(int level);                                             // 0 at level 1 rising without pause to 1 at level 1000: how far through the campaign a level is
     static int  ChooseBossAttack(int boss, int turn);                                  // Space Invaders / Galaxian / Galaga 2026: which of the 8 mothership attacks boss number `boss` (1 = first) uses on turn `turn`
     static AIToadPace PlanToadPace(int level, int difficulty);                        // Toadster 2026: how hard level 1 .. 2000 is at difficulty 0 EASY .. 3 EXPERT
-    static int  PilotToad(const AIToadFacts& facts);                                  // Toadster 2026: the attract-mode toad's move (0 .. kAiToadMoves - 1)
+    static int  PilotToad(const AIToadWorld& world);                                  // Toadster 2026: the attract-mode toad's next move (0 .. kAiToadMoves - 1)
     static int  ChooseBossPattern(int seed, int turn, int slots);                     // Squadron Fighter / Time Agent: which of a boss's `slots` firing patterns turn `turn` uses (every pattern once per cycle; the order varies by seed)
     static AICrestaPace PlanCrestaPace(int level, int difficulty);                    // Squadron Fighter: how hard area 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
     static AICrestaOrder PilotCresta(const AICrestaFacts& facts);                     // Squadron Fighter: the attract-mode ship's stick, fire and formation choice
@@ -2539,6 +3025,23 @@ public:
     static AIRisePace     PlanRisePace(int level, int difficulty);                    // High Rise Agent 2027: how hard building 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
     static AIRiseFoeOrder ChooseRiseFoe(const AIRiseFoeFacts& facts, const AIRisePace& pace);   // High Rise Agent 2027: how one security agent hunts the player this frame
     static AIRiseOrder    PilotRise(const AIRiseFacts& facts);                        // High Rise Agent 2027: the attract-mode agent (hunt, duck, shoot, collect the files, leave)
+    static AIVaultPace       PlanVaultPace(int level, int difficulty);                // Vault Runner 2026: how hard vault 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
+    static AIVaultGuardOrder ChooseVaultGuard(const AIVaultGuardFacts& facts);        // Vault Runner 2026: one warden's next cell step toward the runner
+    static AIVaultOrder      PilotVault(const AIVaultFacts& facts, AIVaultMemory& memory);   // Vault Runner 2026: the attract-mode runner (gold, traps, escape), adapting through memory
+    static void              BeginVaultRun(AIVaultMemory& memory, uint32_t seed, bool newVault);   // a vault begins: new seed, a style chosen by what it has learned
+    static void              LearnVault(AIVaultMemory& memory, AIVaultEvent ev, int col, int row);  // something happened to the runner (gold, a trap, a burial, caught, cleared)
+    static AISpeedPace       PlanSpeedPace(int level, int difficulty);                // Speed Raider 2026: how hard track 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
+    static AISpeedOrder      PilotSpeed(const AISpeedFacts& facts);                    // Speed Raider 2026: the attract-mode raider (lanes, hops, fire, special)
+    static AISpeedOrder      SteerSpeedRival(const AISpeedFacts& facts, float skill);  // Speed Raider 2026: one rival raider's steering and throttle
+    static AIMusicChart      PlanMusicChart(int instrument, int difficulty);          // Music Master 2027: chart density / strictness (instrument 0 guitar 1 bass 2 drums 3 keytar 4 piano 5 microphone, difficulty 0 EASY .. 3 EXPERT)
+    static AIMusicOrder      PilotMusic(const AIMusicFacts& facts);                    // Music Master 2027: the attract-mode musician (presses, holds, surge)
+    static AITerrorPace      PlanTerrorFloor(int floor, int difficulty);              // Terror Light: how hard floor 1 .. 5000 is at difficulty 0 EASY .. 4 INFERNO
+    static AITerrorFoeOrder  ChooseTerrorFoe(const AITerrorFoeFacts& facts);          // Terror Light: one demon's move and attack choice this frame
+    static AITerrorOrder     PilotTerror(const AITerrorFacts& facts, AITerrorMemory& memory);   // Terror Light: the attract-mode hero (drink, fight, loot, solve, explore, descend)
+    static AIPinballAction ChoosePinballAction(const AIPinballFacts& facts);              // Classic Pinball: the attract-mode player's flipper / plunger choice (never nudges)
+    static void              BuildTerrorFlow(const uint8_t* nav, int w, int h, int goal, uint8_t passMask, AITerrorField& field, int reach = 0,
+                                             uint8_t avoidMask = 0, const int* block = nullptr, int blocks = 0);   // steps from every tile within `reach` steps (0 = all) to `goal` (8-way, no corner cutting); tiles with an avoidMask flag, and the `block` tiles, are not entered
+    static int               TerrorFlowStep(const uint8_t* nav, int w, int h, const AITerrorField& field, int from, uint8_t passMask);  // the neighbour of `from` one step nearer the goal (-1 none)
     static AIGalaxyPace PlanGalaxyPace(bool galaga, int stage, int difficulty);       // Galaxian / Galaga 2026: how hard stage `stage` attacks at difficulty 0 EASY .. 3 INSANE
     static int  EvaluateBackgammon(const AIBgPosition& position, int side, int difficulty);   // Backgammon: how good a position is for `side` (higher = better; roughly pips)
     AIBoardPlan RequestBoardStrategy(int scene, uint64_t position, int iq, int moveNumber, int pieces, int purpose, bool demo);
@@ -2624,9 +3127,18 @@ public:
     static AIStreetRampOrder PlanStreetRampRoute(AIStreetRampMemory& memory, const AIStreetRampFacts& facts,
         const AIStreetRampCandidate* candidates, int count);
     static AIStreetEdgeOrder PlanStreetEdgeRecovery(AIStreetEdgeMemory& memory, const AIStreetEdgeFacts& facts);
+    // Street Thug attract mode: playing styles that learn (see AIStreetStyleMemory)
+    static void  BeginStreetRun(AIStreetStyleMemory& memory, uint32_t seed, float citySize, bool newCity);
+    static void  LearnStreet(AIStreetStyleMemory& memory, AIStreetEvent ev, float x, float z, float amount);
+    static AIStreetStyleKnobs StreetStyleKnobs(const AIStreetStyleMemory& memory);
+    static float StreetMovePenalty(const AIStreetStyleMemory& memory, float x, float z, int salt);
+    static const wchar_t* StreetStyleName(int style);
     static float StreetLaneSteering(float lateral, float forward, float speed, float yawRate, float wheelbase, float maxSteer, float current, float dt);
     static float StreetObstacleSteering(AIStreetAvoidanceMemory& memory, float ahead, float left, float right, float reach, float dt);
     static AIStreetSafehouseOrder PlanStreetSafehouse(const AIStreetSafehouseFacts& facts);
+    // The loop-proof wrapper: `styleHeal` is the playing style's own wish to heal (the PREPARED style heals sooner); it is honoured only when affordable and not locked out.
+    static AIStreetCarEgressOrder PlanStreetCarEgress(AIStreetCarEgressMemory& memory, const AIStreetCarEgressFacts& facts);
+    static AIStreetSafehouseVisitOrder PlanStreetSafehouseVisit(AIStreetSafehouseMemory& memory, const AIStreetSafehouseFacts& facts, bool styleHeal, bool atHouse, float dt);
     static AIStreetGangOrder PlanStreetGangEvade(const AIStreetGangFacts& facts);
     // Stage 1: weigh the fight and name the mode / target (wantSpots tells the game which candidate ring to build around `center`); stage 2: choose the spot from the game's candidates.
     static AIStreetTacticOrder DecideStreetTactics(AIStreetTacticMemory& memory, const AIStreetTacticFacts& facts, const AIStreetTacticThreat* threats, int count);

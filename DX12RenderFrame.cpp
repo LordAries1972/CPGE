@@ -33,6 +33,7 @@
    DO NOT INCLUDE THIS FILE!!! THE PROJECT ITSELF SCOPES THIS FILE!
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
+#include "LoadingScreen.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -213,7 +214,7 @@ void DX12Renderer::RenderFrame()
                 stageMark = t;
             };
             framePacer.Wait(config.myConfig.vectorTargetFps);
-            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange(); // Render Angle chosen live in the Video tab (preview / Close restores)
+            if (m_angle != RenderAngle::Mode()) ApplyRenderAngleChange(); // Render Angle chosen live in the Video tab (preview / Close restores)
             SyncRenderAngleTargets();                                   // Render Angle: canvas-sized iOrig / depth / D2D (no-op at 0 deg)
             RenderAngle::SetShown(m_angle);                             // the angle on screen now: the pointer mapping follows it
 
@@ -673,6 +674,7 @@ void DX12Renderer::RenderFrame()
 
                     // Optional app-supplied 2D overlay (e.g. the 3D vector demo in main.cpp); no-op when unset.
                     if (gameplayPlaybackActive) RenderIntroMovie();
+                   LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight);      // animated loading scene (only while loading)
                    if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
                     // FPS display + debug info overlay

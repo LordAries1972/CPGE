@@ -4005,3 +4005,39 @@ namespace GamePhysics
         return true;
     }
 }
+
+// ================================================================================================
+//  BilliardPhysics, the vertical game: slate bounce and flight (jump shots, masse take-offs).  The rest of BilliardPhysics (cloth, cushions, ball pairs, strike) is header-only in Physics.h.
+// ================================================================================================
+namespace BilliardPhysics
+{
+    // A ball arrives at the slate with b.vy < 0.  Normal impulse N = (1 + e) m |vy| turns it round (new vy = e |vy|); slate friction (coefficient mu) acts against the slip of the contact
+    // point (v + w x r with r straight down) but never more than it takes to stop that slip: the same sphere mathematics as the cushion contact (effective mass m / 3.5).
+    void SlateBounce(Ball& b, const Geometry& g, float e, float mu)
+    {
+        if (b.vy >= 0.0f) return;
+        const float R = g.R, m = g.mass, I = kInertia * m * R * R, vin = -b.vy, N = (1.0f + e) * m * vin;
+        const float ux = b.vx + R * b.wz, uz = b.vz - R * b.wx, s = std::sqrt(ux * ux + uz * uz);
+        if (s > 1.0e-5f)
+        {
+            const float jf = (std::min)(mu * N, s * m / 3.5f), ax = -ux / s, az = -uz / s;       // friction impulse, against the slip
+            b.vx += ax * jf / m; b.vz += az * jf / m;
+            b.wz += ax * jf * R / I; b.wx -= az * jf * R / I;
+        }
+        b.vy = e * vin;
+        if (b.vy < 0.08f) { b.vy = 0.0f; b.y = 0.0f; }                         // too small to leave the cloth again: it lies on it
+    }
+
+    // One step of a ball in the air: gravity pulls, spin is kept (nothing grips), the position follows the velocity; when it comes back down to the cloth it bounces on the slate.
+    void FlyStep(Ball& b, const Geometry& g, float h)
+    {
+        b.vy -= kGravity * h; b.y += b.vy * h;
+        b.x += b.vx * h; b.z += b.vz * h;
+        TurnBall(b, h);
+        if (b.y <= 0.0f)
+        {
+            b.y = 0.0f;
+            if (b.vy < 0.0f) SlateBounce(b, g, kSlateRestitution, kSlateFriction);
+        }
+    }
+}

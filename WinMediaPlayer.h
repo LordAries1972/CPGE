@@ -45,6 +45,11 @@ public:
     // The track position (ms) as last sampled by the playlist thread itself (twice a second). Safe from any thread and never logs: the player is only ever touched on its own thread,
     // and a failed sample (a track change in progress) just keeps the previous value.  Use this - not getSeekPosition() - from game code.
     double currentPositionMs() const { return samplePosMs.load(); }
+    // The track position extrapolated to NOW (ms): the last sample plus the time since it was taken (capped at 250 ms; no extrapolation while paused
+    // or stopped).  With setFastPositionSampling(true) the player thread samples about every 15 ms instead of twice a second, so a rhythm game (Music
+    // Master 2027) can lock its note clock to the song.  Safe from any thread.
+    double currentPositionNowMs() const;
+    void setFastPositionSampling(bool on) { fastSample.store(on); }
     // Like seek() but silent on failure (LOG_ERROR is fatal in this engine, and a seek right after a track change can legitimately fail).  Player thread / callback only.
     bool seekQuiet(double positionMs);
 
@@ -94,6 +99,20 @@ private:
     void playbackLoop();
     void cleanup();
 
+    // Stops, SHUTS DOWN and releases the current MFPlay player.  IMFPMediaPlayer::Shutdown() is mandatory before the last Release: without it the
+    // player's media session and audio renderer (WASAPI client) are left alive on Media Foundation's work-queue threads, orphaned, and later fault
+    // inside MMDevApi.dll / AUDIOSES.DLL (access violation on a track change).  The pointer is detached under playerMtx first, so other threads
+    // that took a playerSnapshot() keep a valid object (calls on it just return MF_E_SHUTDOWN).
+    void releasePlayer();
+    // A counted reference to the current player, taken under playerMtx.  Used by calls that can come from other threads (setVolume from the main
+    // thread and the fade threads) so a concurrent track switch on the playlist thread can never free the object under them.
+    ComPtr<IMFPMediaPlayer> playerSnapshot();
+
+    std::mutex playerMtx;                       // guards swaps of mediaPlayer (held only for the pointer copy/swap, never across MF calls)
+    std::atomic<DWORD> playerThreadId{ 0 };     // the playlist thread's id while it runs (0 = none): other threads only post requests to it
+    std::atomic<int> playMusicRequest{ -1 };    // applyPlayMusic() from another thread: -1 none, 0 off, 1 on; the playlist thread applies it
+    bool mfStarted = false;                     // MFStartup() succeeded in Initialize(): balance it with MFShutdown() when the thread ends
+
     bool bHasCleanedUp = false;
     std::vector<std::wstring> playlist;  // Playlist of files
     size_t currentPlaylistIndex = 0;     // Current index in the playlist
@@ -106,6 +125,8 @@ private:
     std::atomic<bool> terminateFlag{ false };
     std::atomic<bool> threadQuit{ false };      // asks the playlist thread to finish
     std::atomic<double> samplePosMs{ 0.0 };     // currentPositionMs()
+    std::atomic<long long> sampleAtUs{ 0 };     // steady-clock microseconds when samplePosMs was taken (currentPositionNowMs)
+    std::atomic<bool> fastSample{ false };      // setFastPositionSampling(): sample every ~15 ms instead of every 500 ms
     std::wstring requestedTrack;                // requestTrack(): the playlist entry to play next (guarded by mtx)
     std::atomic<bool> trackRequested{ false };  // requestTrack(): the playlist thread should switch to requestedTrack
     std::atomic<double> requestedSeekMs{ -1.0 };// requestTrack(): where to start inside it (< 0: from the beginning)

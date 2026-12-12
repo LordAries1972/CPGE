@@ -517,7 +517,7 @@ void MetalRenderer::RenderFrame()
             // drawable or null (window minimised / no display).  In-flight
             // limiting is the layer's maximumDrawableCount (3) plus the
             // triple-buffered per-frame uniform buffers.
-            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
+            if (m_angle != RenderAngle::Mode()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
             RenderAngle::SetShown(m_angle);                                // the angle on screen now: the pointer mapping follows it
             NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
             CA::MetalLayer* layer = static_cast<CA::MetalLayer*>(m_metalLayer);
@@ -920,6 +920,44 @@ void MetalRenderer::EnsureMetalBlitBuffers()
     }
 }
 
+// Perspective texture quad: a 4 x 4 grid of warped blits whose corners follow the projective map.
+bool MetalRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_textures2D[textureId].texture) return false;
+    std::vector<MetalBlitQuad>& queue = m_drawToBackground ? m_blitQueueBg : m_blitQueue;
+    constexpr int kN = 4;
+    if (queue.size() + kN * kN > kMetalBlitMaxQuads) return false;
+    float m[8];
+    QuadHomography(quad, m);
+    for (int j = 0; j < kN; ++j)
+        for (int i = 0; i < kN; ++i)
+        {
+            const float s0 = static_cast<float>(i) / kN, s1 = static_cast<float>(i + 1) / kN;
+            const float t0 = static_cast<float>(j) / kN, t1 = static_cast<float>(j + 1) / kN;
+            MetalBlitQuad q{};
+            q.texture = m_textures2D[textureId].texture;
+            q.dw = 1.0f; q.dh = 1.0f;
+            q.u0 = u0 + (u1 - u0) * s0; q.u1 = u0 + (u1 - u0) * s1;
+            q.v0 = v0 + (v1 - v0) * t0; q.v1 = v0 + (v1 - v0) * t1;
+            q.background = m_drawToBackground;
+            q.warped = true;
+            const float cs[4] = { s0, s1, s0, s1 }, ct[4] = { t0, t0, t1, t1 };
+            for (int k = 0; k < 4; ++k)
+            {
+                const float w = m[6] * cs[k] + m[7] * ct[k] + 1.0f;
+                q.px[k] = (m[0] * cs[k] + m[1] * ct[k] + m[2]) / w;
+                q.py[k] = (m[3] * cs[k] + m[4] * ct[k] + m[5]) / w;
+            }
+            queue.push_back(q);
+        }
+    return true;
+}
+
+bool MetalRenderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    return LoadTexture(slot, assetName, true);                      // Metal prefixes AssetsDir itself
+}
+
 void MetalRenderer::EnqueueMetalBlit(int texIndex, float dx, float dy, float dw, float dh,
                                      float u0, float v0, float u1, float v1,
                                      float r, float g, float b, float a)
@@ -1017,6 +1055,8 @@ void MetalRenderer::ReplayQueued2DBlits(void* encoder, bool background)
         v[1] = { 1.0f, 0.0f, q.u1, q.v0, q.r, q.g, q.b, q.a };
         v[2] = { 0.0f, 1.0f, q.u0, q.v1, q.r, q.g, q.b, q.a };
         v[3] = { 1.0f, 1.0f, q.u1, q.v1, q.r, q.g, q.b, q.a };
+        if (q.warped)
+            for (int k = 0; k < 4; ++k) { v[k].px = q.px[k]; v[k].py = q.py[k]; }
     }
 
     MTL::RenderCommandEncoder* enc = static_cast<MTL::RenderCommandEncoder*>(encoder);

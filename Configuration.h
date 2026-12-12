@@ -129,6 +129,11 @@ struct MyConfig {
     // settings (j.value default 0, clamped on load, NOT part of calculateChecksum()).
     int         renderAngle      = 0;
 
+    // Base resolution (desktop builds - see RenderAngle.h).  1 = a window larger than 1176 x 864 is rendered at 1176 x 864 and scaled up
+    // (letterboxed, bilinear), so GPU cost stays flat at 1440p / 4K; 0 = render at the window's own size.  Latched when the renderer starts
+    // (a change needs a video restart).  Optional key (older configs read as 1), not part of calculateChecksum().
+    int         baseResolution   = 1;
+
     // Emission (Video tab).  Applied by every renderer when it uploads the material's emissive strength:
     //   final strength = material emissiveStrength (as authored) * EmissionScale()
     //   emissionEnabled   : false = emissive glow off (scale 0)
@@ -155,16 +160,15 @@ struct MyConfig {
     bool        aiAdaptiveStrategies = true;
     bool        aiRestartCountdown = true;
     // Video recording master enable (Game Play tab, "Enable Recording:", from the master CPGE Metal port, 2 Dec 2026).
-    // When OFF, neither recorder can start and the Game Menu recording entry is hidden; when ON, the menu / HOME toggle can
-    // start screenRecorder.  Default OFF on mobile / Apple GPUs (Android, macOS, iOS) and ON on Windows / Linux, which keeps
-    // the existing HOME-recording behaviour there.  The default only applies when the key is absent from GameConfig.cfg
+    // ALL platforms: OFF records no high-score runs and the high-score tables offer no play-back (ArcadeReplay.inl).  On mobile / Apple OFF also stops
+    // the manual recorder and hides its Game Menu entry; Windows / Linux HOME recording is not affected.  Default OFF on mobile / Apple GPUs
+    // (Android, macOS, iOS) and ON on Windows / Linux.  The default only applies when the key is absent from GameConfig.cfg
     // (first run / old config) - a saved choice is never overwritten.  NOT part of calculateChecksum() (same rule as the AI fields).
     #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
         bool    enableRecording = false;    // Android / macOS / iOS: OFF
     #else
         bool    enableRecording = true;     // Windows / Linux: ON (no-regression default)
     #endif
-
     int         vectorLighting    = 2;           // Vector Lighting (Video tab): 0 Low (flat, coarse bands) 1 Medium 2 High (smooth bands, sky / ground gradient, cool shadows) 3 Ultra (finest steps, strongest toning)
     int         vectorQuality     = 0;
     bool        vectorAutoOptimizeGames = false; // Auto only: fit live cosmetic options independently for each game

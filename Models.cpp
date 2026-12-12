@@ -739,6 +739,7 @@ Model::~Model() {
 
 // Loads a model from file. Supports both ".obj" and ".blend" formats.
 bool Model::LoadModel(const std::wstring& filename, int ID) {
+    LoadTrack::Note(LoadTrack::kModel, filename);   // loading-screen registry
     // Thread Safety Lock for Render and Loader Threads.
 //    std::lock_guard<std::mutex> lock(m_ModelMutex);
     // Initialize model info
@@ -1270,6 +1271,7 @@ void Model::LoadFallbackTexture()
 //==============================================================================
 bool Model::LoadOBJ(const std::string& path)
 {
+    LoadTrack::Note(LoadTrack::kModel, path);   // loading-screen registry
     std::ifstream file(path);
     if (!file.is_open())
         return false;

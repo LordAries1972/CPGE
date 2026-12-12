@@ -23,6 +23,13 @@
 // next video restart.  Changing it in the Video tab sets "needs video restart", like the renderer / display mode.
 // Mobile builds (Android / iOS) never latch anything but 0 - the phone already rotates its own screen.
 //
+// BASE RESOLUTION (added 2026-12-07): the same canvas also gives the engine a FIXED INTERNAL RESOLUTION.  When the window is larger than
+// kBaseW x kBaseH (1176 x 864) in either direction, the canvas is 1176 x 864 (swapped at 90 / 270) instead of the window size, so the GPU
+// cost of everything drawn (3D, vector polygons, GUI, FX) stays the same at 1440p / 4K.  The rotate pass then scales the canvas up into the
+// largest 49:36 rectangle that fits the window (letterbox / pillarbox, black bars, nothing stretched) with a 4-tap bilinear filter.
+// At or below the base size the canvas is the window and the pass is the exact 1:1 copy it always was.  Config key "baseResolution" (1 = on).
+// The renderers hold a MODE in m_angle: bits 0-1 = the angle, bit 2 = base resolution on.  Mode 0 (angle 0, base off) still means "no canvas".
+//
 // ROTATION CONVENTION (used by every rotate shader):  window uv (u, v), v = 0 at the top  ->  canvas uv (s, t)
 //     angle 0 : s = u      t = v
 //     angle 1 : s = v      t = 1 - u        (picture turned 90 deg clockwise; canvas top edge lies on the right)
@@ -50,10 +57,29 @@ namespace RenderAngle
         return kNames[angle & 3];
     }
 
+    // The fixed internal ("base") resolution every desktop window larger than this is rendered at, then scaled up.
+    constexpr int kBaseW = 1176;
+    constexpr int kBaseH = 864;
+
     // Process-wide latched angle.  A function-local static keeps this header-only without an ODR clash.
     inline int& LatchedRef() { static int s_angle = 0; return s_angle; }
+    // Base resolution: the user's setting (config.myConfig.baseResolution, set by Configuration after it loads) and a one-way "a renderer could
+    // not build its canvas, run unscaled for the rest of this run" switch (Disable()).
+    inline bool& BaseOnRef()       { static bool s_on = true; return s_on; }
+    inline bool& BaseDisabledRef() { static bool s_off = false; return s_off; }
+    inline bool BaseWanted()
+    {
+        #if CPGE_RENDER_ANGLE_SUPPORTED
+            return BaseOnRef() && !BaseDisabledRef();
+        #else
+            return false;                                                       // phones / tablets draw at their own screen size
+        #endif
+    }
 
-    // Called once by each renderer's Initialize() with config.myConfig.renderAngle.  Returns the latched value.
+    // The MODE the renderers keep in m_angle: the angle in bits 0-1, "base resolution" in bit 2.  Non-zero = a canvas and a present pass exist.
+    inline int Mode() { return (LatchedRef() & 3) | (BaseWanted() ? 4 : 0); }
+
+    // Called once by each renderer's Initialize() with config.myConfig.renderAngle (and by the Video tab while previewing).  Returns the MODE.
     inline int Latch(int configValue)
     {
         #if CPGE_RENDER_ANGLE_SUPPORTED
@@ -62,7 +88,16 @@ namespace RenderAngle
             (void)configValue;
             LatchedRef() = 0;                                                   // phones / tablets rotate natively
         #endif
-        return LatchedRef();
+        return Mode();
+    }
+
+    // A renderer that cannot create its canvas / present pass calls this: angle AND base resolution are switched off for the rest of the run
+    // so the game still draws (unrotated, unscaled) instead of showing a black screen.  Returns 0 (the "no canvas" mode).
+    inline int Disable()
+    {
+        LatchedRef() = 0;
+        BaseDisabledRef() = true;
+        return 0;
     }
 
     // The PHYSICAL output size (back buffer / drawable / swapchain image) published by the running renderer whenever it changes.  The
@@ -79,32 +114,62 @@ namespace RenderAngle
     // change at the top of its next frame and then reports the angle on screen here.  Everything that must match the PICTURE - the pointer
     // mapping and the interleave axis - uses the shown angle, so input can never be turned while the picture is not.
     inline int& ShownRef() { static int s_shown = 0; return s_shown; }
-    inline void SetShown(int angle) { ShownRef() = angle & 3; }
+    inline void SetShown(int mode) { ShownRef() = mode & 7; }                   // the renderer's MODE (angle + base-resolution bit)
     inline bool ShownSwapsAxes() { return (ShownRef() & 1) != 0; }
 
-    inline int  Get()       { return LatchedRef(); }
-    inline bool Active()    { return LatchedRef() != 0; }                       // canvas + rotate pass in use
+    inline int  Get()       { return LatchedRef() & 3; }                        // the ANGLE (0..3): what the Video tab slider shows and saves
+    inline bool Active()    { return Mode() != 0; }                             // canvas + present pass in use (rotated and / or base resolution)
     inline bool SwapsAxes() { return (LatchedRef() & 1) != 0; }                 // 90 / 270: portrait canvas
+
+    // WHERE THE PICTURE GOES.  For a window winW x winH and a MODE: the canvas size (the game's screen) and the rectangle of the window the
+    // canvas is shown in (physical pixels, before rotation).  Scaled = the base-resolution case (window larger than kBaseW x kBaseH).
+    struct Layout { int canvasW, canvasH, rectX, rectY, rectW, rectH; bool scaled; };
+    inline Layout GetLayout(int winW, int winH, int mode)
+    {
+        Layout L = { winW, winH, 0, 0, winW, winH, false };
+        int pw = winW, ph = winH;                                               // the picture's PHYSICAL size (before the 90 / 270 swap)
+        if ((mode & 4) != 0 && winW > 0 && winH > 0 && (winW > kBaseW || winH > kBaseH))
+        {
+            // The largest kBaseW : kBaseH rectangle that fits the window (letterbox / pillarbox), even-sized so the interleave lines stay paired.
+            if (static_cast<long long>(winW) * kBaseH >= static_cast<long long>(winH) * kBaseW) { L.rectH = winH; L.rectW = static_cast<int>(static_cast<long long>(winH) * kBaseW / kBaseH); }
+            else                                                                                { L.rectW = winW; L.rectH = static_cast<int>(static_cast<long long>(winW) * kBaseH / kBaseW); }
+            L.rectW = (std::max)(2, L.rectW & ~1);
+            L.rectH = (std::max)(2, L.rectH & ~1);
+            L.rectX = (winW - L.rectW) / 2;
+            L.rectY = (winH - L.rectH) / 2;
+            pw = (std::min)(L.rectW, kBaseW);                                   // never render MORE than the base size (a thin window gets less)
+            ph = (std::min)(L.rectH, kBaseH);
+            L.scaled = true;
+        }
+        if ((mode & 1) != 0) { L.canvasW = ph; L.canvasH = pw; }                // 90 / 270: portrait canvas
+        else                 { L.canvasW = pw; L.canvasH = ph; }
+        return L;
+    }
 
     // Window (physical back buffer) size -> canvas (logical game screen) size.
     template <typename T>
     inline void CanvasSize(T winW, T winH, T& canvasW, T& canvasH)
     {
-        if (SwapsAxes()) { canvasW = winH; canvasH = winW; }
-        else             { canvasW = winW; canvasH = winH; }
+        const Layout L = GetLayout(static_cast<int>(winW), static_cast<int>(winH), Mode());
+        canvasW = static_cast<T>(L.canvasW);
+        canvasH = static_cast<T>(L.canvasH);
     }
 
     // Window pixel position (top-left origin) -> canvas pixel position (top-left origin).  Inverse of the rotate
     // pass, so a click lands on the same game pixel the player sees under the cursor.  winW / winH = client size.
+    inline void CanvasUv(int angle, float u, float v, float& s, float& t);       // (defined below)
     inline void WindowToCanvas(float wx, float wy, float winW, float winH, float& cx, float& cy)
     {
-        switch (ShownRef())                                                     // the angle on screen (see ShownRef)
-        {
-            case 1:  cx = wy;          cy = winW - wx;  break;                  // canvas is winH x winW
-            case 2:  cx = winW - wx;   cy = winH - wy;  break;
-            case 3:  cx = winH - wy;   cy = wx;         break;
-            default: cx = wx;          cy = wy;         break;
-        }
+        // Through fractions of the picture rectangle: the same maths as the present shaders, so it is exact for rotation AND for the scaled
+        // base-resolution picture (bars outside the rectangle give u / v outside 0..1, i.e. positions outside the canvas).
+        const int mode = ShownRef();                                            // the mode on screen (see ShownRef)
+        const Layout L = GetLayout(static_cast<int>(winW + 0.5f), static_cast<int>(winH + 0.5f), mode);
+        const float u = (wx - static_cast<float>(L.rectX)) / static_cast<float>(L.rectW);
+        const float v = (wy - static_cast<float>(L.rectY)) / static_cast<float>(L.rectH);
+        float s, t;
+        CanvasUv(mode, u, v, s, t);
+        cx = s * static_cast<float>(L.canvasW);
+        cy = t * static_cast<float>(L.canvasH);
         // NOT clamped: callers that test "is the cursor inside the window" still see outside positions as outside.
     }
 
@@ -112,10 +177,9 @@ namespace RenderAngle
     inline void WindowToCanvasClamped(float wx, float wy, float winW, float winH, float& cx, float& cy)
     {
         WindowToCanvas(wx, wy, winW, winH, cx, cy);
-        float cw, ch;
-        CanvasSize(winW, winH, cw, ch);
-        cx = (std::max)(0.0f, (std::min)(cx, cw - 1.0f));
-        cy = (std::max)(0.0f, (std::min)(cy, ch - 1.0f));
+        const Layout L = GetLayout(static_cast<int>(winW + 0.5f), static_cast<int>(winH + 0.5f), ShownRef());
+        cx = (std::max)(0.0f, (std::min)(cx, static_cast<float>(L.canvasW) - 1.0f));
+        cy = (std::max)(0.0f, (std::min)(cy, static_cast<float>(L.canvasH) - 1.0f));
     }
 
     // For game code that reads the cursor as client pixels plus the client rect (GetCursorPos + ScreenToClient +
@@ -140,12 +204,10 @@ namespace RenderAngle
         WindowToCanvas(static_cast<float>(p.x), static_cast<float>(p.y), w, h, cx, cy);
         p.x = static_cast<decltype(p.x)>(cx);
         p.y = static_cast<decltype(p.y)>(cy);
-        if (ShownSwapsAxes())
-        {
-            const auto oldW = rc.right - rc.left;
-            rc.right  = rc.left + (rc.bottom - rc.top);
-            rc.bottom = rc.top + oldW;
-        }
+        // The rectangle becomes the CANVAS (swapped at 90 / 270, 1176 x 864 when scaled), so "p * W / clientWidth" lands on a canvas pixel.
+        const Layout L = GetLayout(static_cast<int>(w + 0.5f), static_cast<int>(h + 0.5f), ShownRef());
+        rc.right  = rc.left + static_cast<decltype(rc.right)>(L.canvasW);
+        rc.bottom = rc.top  + static_cast<decltype(rc.bottom)>(L.canvasH);
     }
 
     // Canvas uv for a window uv in a TOP-LEFT origin convention (D3D, Vulkan, Metal).  See the table above.

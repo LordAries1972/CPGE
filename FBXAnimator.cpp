@@ -52,8 +52,12 @@ inline Vector4 XMQuaternionSlerp(Vector4 q0, Vector4 q1, float t)
     else
     {
         float theta0 = acosf(d), theta = theta0*t;
-        float s0 = cosf(theta) - d*sinf(theta)/sinf(theta0);
-        float s1 = sinf(theta)/sinf(theta0);
+        // sin(theta0) = sqrt(1 - d^2) exactly, so no second sinf/acos-derived call; sin(theta) is evaluated once
+        // (d <= 0.9995 here, so the root is >= 0.03 and the division is safe).
+        const float invSin0 = 1.0f / sqrtf(1.0f - d*d);
+        const float sinT = sinf(theta);
+        float s1 = sinT*invSin0;
+        float s0 = cosf(theta) - d*s1;
         r = {s0*q0.x+s1*q1.x, s0*q0.y+s1*q1.y, s0*q0.z+s1*q1.z, s0*q0.w+s1*q1.w};
     }
     return XMQuaternionNormalize(r);

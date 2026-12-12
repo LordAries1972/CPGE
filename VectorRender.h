@@ -222,6 +222,9 @@ namespace MyVR
         // Global opacity (0..1) for everything SubmitMesh draws, fixed-paint faces included: fades a model in or out (a ship appearing in the arena).
         void  SetMeshAlpha(float a) { m_meshAlpha = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a); }
         float GetMeshAlpha() const  { return m_meshAlpha; }
+        // LIGHT SPILL (off = 0): the registered vector lights tint nearby opaque polygons and small models with their colour.
+        // A scene turns it on round its own drawing and back off afterwards.
+        void  SetLightSpill(float s) { m_spill = s; }
         // Per-frame counters (reset by BeginFrame): fill batches issued by Flush, models drawn as a hexagon, instances / faces skipped.
         int StatBatches() const { return m_statBatches; }
         int StatLod() const     { return m_statLod; }
@@ -242,6 +245,7 @@ namespace MyVR
         std::vector<const Vector2*> m_batchPts;              // Flush scratch (kept so Flush never allocates)
         std::vector<int>            m_batchCnt;
         float m_meshAlpha = 1.0f;
+        float m_spill = 0.0f;
         AdaptiveQuality m_autoQuality;                      // measured system/scene fit, remembered between frames
         AdaptiveGameQuality m_autoGames;
         float m_lodDetail = -1.0f;                           // hysteresis keeps small Auto probes from toggling model LOD
@@ -317,6 +321,12 @@ namespace MyVectorText
     void DrawVectorText(Renderer& r, const std::wstring& text, float x, float y,
                         float h, const MyColor& col, bool centered = false);
 
+    // CLEAR UI TEXT for the vector windows (System Configuration and the other GUIManager vector windows).  Same stroke glyph table as DrawVectorText, tuned for
+    // reading small labels: origin snapped to whole pixels, thinner strokes at small sizes (open counters in B, 8, E ...), square stroke caps so corners join
+    // cleanly, a little more letter spacing, and a soft dark shadow so the text stays readable over the animated backdrop.  `maxWidth` > 0 shrinks the
+    // text (never below 55 %) so a long label cannot run into the control beside it.  x is the left edge (centre when centered), y the vertical centre.
+    void DrawUiText(Renderer& r, const std::wstring& text, float x, float y, float h, const MyColor& col, bool centered = false, float maxWidth = 0.0f);
+
     // Animated banner: letters drop in one after another, then bob, swing about their vertical axis, pulse and flicker like a vector monitor.
     // Each stroke is drawn three times (wide dim glow, body colour, thin white-hot core).
     //   cx, cy = centre of the whole word, h = letter height, time = running clock, age = seconds since the banner first appeared.
@@ -324,4 +334,95 @@ namespace MyVectorText
 
     // 7-segment number built from stroke quads, swaying in 3D.  `digits` columns (leading zeros are dimmed), pop 0..1 enlarges it when points score.
     void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h, const MyColor& col, float time, float pop);
+
+    // ---- DOT-MATRIX DISPLAY (DMD) text (Phase 5, Classic Pinball top HUD) ----
+    // Engine-generic, reusable by any game: a classic pinball dot-matrix display.
+    // Each character is a 5-wide x 7-tall dot grid (the classic DMD grid); each lit dot
+    // is a small filled square with a brighter centre, so it reads as one LED.  Unlit
+    // dots are drawn very dim, so the matrix itself stays visible like a real display.
+    // Characters NOT in the font render as a blank (never garbage); lower case maps to
+    // the capitals.  Layout is uniform: one dot pitch between dot centres, one pitch
+    // between character cells (advance 6 pitches), so every line shares one grid.
+    // `pitch` is the dot-to-dot distance in pixels; `maxWidth` > 0 shrinks the pitch
+    // (never below 55 %) so a line cannot run off the panel.  x is the left edge
+    // (centre when centered), y the TOP of the 7-row grid.
+    //   DotGlyphFor : the 7 row bytes for a character (bit 4 = leftmost dot), or nullptr
+    //                 for a space / unknown character (callers still advance one cell).
+    //   DotTextWidth / DotFitPitch : the width of a line at a pitch, and the pitch a
+    //                 line needs to fit maxWidth (for right-aligned lines).
+    //   DrawDotText : the DMD line itself.  DrawDotNumber : a fixed-digit score, leading
+    //                 zeros dimmed (as DrawNumber does), pop 0..1 enlarges it slightly.
+    struct DotGlyph { wchar_t ch; uint8_t row[7]; };
+    inline const DotGlyph* DotGlyphFor(wchar_t c)
+    {
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+        static const DotGlyph kDotFont[] = {
+        { L'0', { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E } },   // 0
+        { L'1', { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E } },   // 1
+        { L'2', { 0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F } },   // 2
+        { L'3', { 0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E } },   // 3
+        { L'4', { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 } },   // 4
+        { L'5', { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E } },   // 5
+        { L'6', { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E } },   // 6
+        { L'7', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 } },   // 7
+        { L'8', { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E } },   // 8
+        { L'9', { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C } },   // 9
+        { L'A', { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },   // A
+        { L'B', { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E } },   // B
+        { L'C', { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E } },   // C
+        { L'D', { 0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E } },   // D
+        { L'E', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } },   // E
+        { L'F', { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 } },   // F
+        { L'G', { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F } },   // G
+        { L'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },   // H
+        { L'I', { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },   // I
+        { L'J', { 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C } },   // J
+        { L'K', { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 } },   // K
+        { L'L', { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F } },   // L
+        { L'M', { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 } },   // M
+        { L'N', { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 } },   // N
+        { L'O', { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },   // O
+        { L'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },   // P
+        { L'Q', { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D } },   // Q
+        { L'R', { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 } },   // R
+        { L'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },   // S
+        { L'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },   // T
+        { L'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },   // U
+        { L'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },   // V
+        { L'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A } },   // W
+        { L'X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 } },   // X
+        { L'Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 } },   // Y
+        { L'Z', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F } },   // Z
+        { L'/', { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 } },   // /
+        { L'.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },   // .
+        { L'-', { 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00 } },   // -
+        { L',', { 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x08 } },   // ,
+        { L':', { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 } },   // :
+        { L'\'', { 0x0C, 0x0C, 0x08, 0x00, 0x00, 0x00, 0x00 } },   // '
+        };
+        for (size_t i = 0; i < sizeof(kDotFont) / sizeof(kDotFont[0]); ++i)
+            if (kDotFont[i].ch == c) return &kDotFont[i];
+        return nullptr;
+    }
+    inline float DotTextWidth(const std::wstring& text, float pitch)
+    {
+        if (text.empty() || pitch <= 0.0f) return 0.0f;
+        return static_cast<float>(text.size()) * 6.0f * pitch - pitch;   // no trailing gap
+    }
+    inline float DotFitPitch(const std::wstring& text, float pitch, float maxWidth)
+    {
+        if (maxWidth <= 0.0f || text.empty() || pitch <= 0.0f) return pitch;
+        const float w = DotTextWidth(text, pitch);
+        if (w <= maxWidth) return pitch;
+        return (std::max)(pitch * 0.55f, pitch * maxWidth / w);   // fit, never below 55 %
+    }
+    // DrawDotText / DrawDotNumber are declared here and defined in VectorRender.cpp:
+    // they call Renderer methods, and Renderer is only forward-declared in this header,
+    // so an inline body here is a C2027 (use of undefined type 'Renderer').
+    // (DrawUiText / DrawNumber follow the same rule.) The dot helpers above
+    // (DotGlyphFor / DotTextWidth / DotFitPitch) do not touch Renderer and stay inline.
+    void DrawDotText(Renderer& r, const std::wstring& text, float x, float y, float pitch, const MyColor& col,
+                     bool centered = false, float maxWidth = 0.0f);
+    void DrawDotNumber(Renderer& r, int value, int digits, float x, float y, float pitch, const MyColor& col,
+                       bool centered = false, float pop = 0.0f);
 }

@@ -43,6 +43,23 @@ const size_t PUNPACK_BLOWFISH_BLOCK_SIZE = 8;                      // Blowfish b
 const size_t PUNPACK_BLOWFISH_MAX_KEY = 56;                        // Maximum Blowfish key size in bytes
 
 //==============================================================================
+// Instance-free helpers: usable at any time, including during static initialisation (the Configuration global is built
+// BEFORE punPack.Initialize() runs, so it cannot use the instance methods).  Same results as the instance methods.
+//==============================================================================
+namespace PunStatic {
+    uint32_t Crc32(const void* data, size_t size);                                   // standard CRC-32 (zlib / gzip / zip compatible)
+    void StreamCipher(std::vector<uint8_t>& data, const std::vector<uint8_t>& key);  // ChaCha20-style: the same call encrypts and decrypts
+}
+
+//==============================================================================
+// Archive entry (the optional .tar / .zip helpers below)
+//==============================================================================
+struct ArchiveEntry {
+    std::string name;                                               // path inside the archive ('/' separated, up to 99 characters for .tar)
+    std::vector<uint8_t> data;                                      // the file's bytes
+};
+
+//==============================================================================
 // Compression Types and Algorithms
 //==============================================================================
 enum class CompressionType : uint8_t {
@@ -212,6 +229,23 @@ public:
 
     // Decrypt data using XOR cipher with key
     void DecryptData(std::vector<uint8_t>& data, const std::vector<uint8_t>& key) const;
+
+    //==========================================================================
+    // Optional extras - NOT used by any gameplay or save path (see PUNPack.cpp, "OPTIONAL EXTRAS")
+    //==========================================================================
+    // ChaCha20-style stream cipher: the same call encrypts and decrypts; any key length; independent of MathPrecalculation.
+    void StreamCipher(std::vector<uint8_t>& data, const std::vector<uint8_t>& key) const;
+    // .gz (RFC 1952, DEFLATE).  GzipDecompress also reads gz files made elsewhere and verifies CRC32 + size.
+    std::vector<uint8_t> GzipCompress(const std::vector<uint8_t>& input) const;
+    bool GzipDecompress(const std::vector<uint8_t>& gz, std::vector<uint8_t>& output) const;
+    // .tar (ustar) and .zip (stored or deflate) archives of in-memory files; extract verifies header / per-entry checksums.
+    std::vector<uint8_t> TarCreate(const std::vector<ArchiveEntry>& entries) const;
+    bool TarExtract(const std::vector<uint8_t>& tar, std::vector<ArchiveEntry>& out) const;
+    std::vector<uint8_t> ZipCreate(const std::vector<ArchiveEntry>& entries, bool deflate = true) const;
+    bool ZipExtract(const std::vector<uint8_t>& zip, std::vector<ArchiveEntry>& out) const;
+    // Seal any archive (or bytes): StreamCipher + CRC32 + size, key stored in the blob.  OpenArchive verifies before returning.
+    std::vector<uint8_t> SealArchive(const std::vector<uint8_t>& archive, const std::vector<uint8_t>& key) const;
+    bool OpenArchive(const std::vector<uint8_t>& blob, std::vector<uint8_t>& archive) const;
 
     //==========================================================================
     // Blowfish Encryption / Decryption Methods (symmetric, fully reversible)

@@ -479,6 +479,10 @@ public:
     XMLParseResult ParseFileSAX(const std::wstring& filepath, const XMLSAXCallbacks& callbacks);
     XMLParseResult ParseStringSAX(const std::string& xmlContent, const XMLSAXCallbacks& callbacks);
     XMLParseResult ParseBytesSAX(const std::vector<uint8_t>& data, const XMLSAXCallbacks& callbacks);
+    // Zero-copy SAX parse of a caller-owned buffer (large files: OSM extracts, asset packs, Android assets).
+    // UTF-8 / ASCII input without CR characters is parsed in place; anything else falls back to the
+    // ParseBytesSAX conversion path.  The buffer must stay valid until the call returns.
+    XMLParseResult ParseMemorySAX(const uint8_t* data, size_t length, const XMLSAXCallbacks& callbacks);
 
     //--------------------------------------------------------------------------
     // Parser options
@@ -567,8 +571,11 @@ private:
     bool ParseNotationDecl(ParseState& state);
     bool ParseElement(ParseState& state, std::shared_ptr<XMLNode> parent);
     bool ParseContent(ParseState& state, std::shared_ptr<XMLNode> parent);
+    // node != null (DOM): attributes go onto the node.  node == null (SAX): they go into saxOut so the
+    // onStartElement callback receives them.
     bool ParseAttributes(ParseState& state, std::shared_ptr<XMLNode> node,
-                         std::unordered_map<std::string, std::string>& nsLocalMap);
+                         std::unordered_map<std::string, std::string>& nsLocalMap,
+                         std::vector<XMLAttribute>* saxOut = nullptr);
     bool ParseComment(ParseState& state, std::shared_ptr<XMLNode> parent);
     bool ParseCDATA(ParseState& state, std::shared_ptr<XMLNode> parent);
     bool ParseProcessingInstruction(ParseState& state, std::shared_ptr<XMLNode> parent);

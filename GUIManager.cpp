@@ -32,7 +32,7 @@ Dependencies: Includes.h, Renderer.h, DX11Renderer.h, DX12Renderer.h, VulkanRend
 #include "SoundManager.h"
 #include "FXManager.h"
 #include "Debug.h"
-#include "FastTrig.h"       // table sine used by the Hud / Instrument vector windows
+#include "FastTrig.h"       // table sine/cosine: Hud / Instrument vector windows and the per-frame vector backdrops (replaces std::sin/cos; float args stay float, double args fall back to std)
 #include "ThreadManager.h"  // extern ThreadManager threadManager (came transitively on Windows)
 
 extern FXManager fxManager;
@@ -1483,7 +1483,7 @@ void GUIWindow::Render() {
         // FX particles and sweep lines are intentionally allowed to orbit the
         // whole panel, but never beyond it.  The clip is local to this pass so
         // the following controls can establish their own content clip.
-        const float shadowPulse = 0.55f + 0.45f * std::sin(vectorTime * 1.7f + static_cast<float>(vectorSeed & 31u));
+        const float shadowPulse = 0.55f + 0.45f * FastTrig::Sin(vectorTime * 1.7f + static_cast<float>(vectorSeed & 31u));
         for (int layer = 5; layer >= 1; --layer) {
             const float spread = static_cast<float>(layer) * 3.0f;
             const uint8_t alpha = static_cast<uint8_t>(12.0f + shadowPulse * 7.0f + (5 - layer) * 3.0f);
@@ -1505,9 +1505,9 @@ void GUIWindow::Render() {
             r->DrawLine(x, position.y + size.y, x + size.y * 0.32f, position.y,
                 fc(MyColor(vectorAccent.r, vectorAccent.g, vectorAccent.b, 78)), 2.0f, true);
         }
-        const float pulse = 0.5f + 0.5f * std::sin(vectorTime * 2.1f + static_cast<float>(vectorSeed & 15u));
+        const float pulse = 0.5f + 0.5f * FastTrig::Sin(vectorTime * 2.1f + static_cast<float>(vectorSeed & 15u));
         for (int band = 0; band < 4; ++band) {
-            const float y = position.y + size.y * (0.18f + band * 0.22f) + std::sin(vectorTime * 1.25f + band) * 4.0f;
+            const float y = position.y + size.y * (0.18f + band * 0.22f) + FastTrig::Sin(vectorTime * 1.25f + band) * 4.0f;
             r->DrawLine(position.x + 8.0f, y, position.x + size.x - 8.0f, y,
                 fc(MyColor(vectorAccent.r, vectorAccent.g, vectorAccent.b,
                     static_cast<uint8_t>(42.0f + pulse * 34.0f))), 1.5f, true);
@@ -1516,9 +1516,9 @@ void GUIWindow::Render() {
         for (int i = 0; i < 46; ++i) {
             const float fi = static_cast<float>(i);
             const float phase = static_cast<float>((seed >> (i & 15)) & 255u) * 0.0245436926f;
-            const float px = position.x + size.x * (0.5f + 0.47f * std::sin(phase + fi * 2.17f));
-            const float py = position.y + size.y * (0.5f + 0.47f * std::cos(phase * 1.31f + fi * 1.73f));
-            const float twinkle = 0.5f + 0.5f * std::sin(vectorTime * (0.8f + (i % 5) * 0.17f) + phase);
+            const float px = position.x + size.x * (0.5f + 0.47f * FastTrig::Sin(phase + fi * 2.17f));
+            const float py = position.y + size.y * (0.5f + 0.47f * FastTrig::Cos(phase * 1.31f + fi * 1.73f));
+            const float twinkle = 0.5f + 0.5f * FastTrig::Sin(vectorTime * (0.8f + (i % 5) * 0.17f) + phase);
             const float radius = 0.8f + (i % 4) * 0.55f;
             r->DrawCircle(Vector2(px, py), radius,
                 fc(MyColor(vectorAccent.r, static_cast<uint8_t>(vectorAccent.g * 0.55f + twinkle * 120.0f), vectorAccent.b,
@@ -1552,8 +1552,8 @@ void GUIWindow::Render() {
                 for (int seg = 0; seg < 18; ++seg) {
                     const float x0 = position.x + size.x * seg / 18.0f;
                     const float x1 = position.x + size.x * (seg + 1) / 18.0f;
-                    const float y0 = y + std::sin(vectorTime * 1.4f + seg * 0.7f + row) * 5.0f;
-                    const float y1 = y + std::sin(vectorTime * 1.4f + (seg + 1) * 0.7f + row) * 5.0f;
+                    const float y0 = y + FastTrig::Sin(vectorTime * 1.4f + seg * 0.7f + row) * 5.0f;
+                    const float y1 = y + FastTrig::Sin(vectorTime * 1.4f + (seg + 1) * 0.7f + row) * 5.0f;
                     r->DrawLine(x0, y0, x1, y1, fc(MyColor(40, 170, 235, 22)), 1.0f, true);
                 }
             }
@@ -1561,7 +1561,7 @@ void GUIWindow::Render() {
             const float a = vectorTime * 0.7f;
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
             for (int ring = 1; ring <= 4; ++ring) r->DrawCircle(Vector2(cx, cy), ring * 26.0f, fc(MyColor(40, 155, 220, 20)), false);
-            r->DrawLine(cx, cy, cx + std::cos(a) * size.x, cy + std::sin(a) * size.y, fc(MyColor(70, 225, 255, 65)), 1.0f, true);
+            r->DrawLine(cx, cy, cx + FastTrig::Cos(a) * size.x, cy + FastTrig::Sin(a) * size.y, fc(MyColor(70, 225, 255, 65)), 1.0f, true);
         } else if (backgroundStyle == 7u) { // falling data rain
             for (int col = 0; col < 18; ++col) {
                 const float x = position.x + (col + 0.5f) * size.x / 18.0f;
@@ -1577,7 +1577,7 @@ void GUIWindow::Render() {
             }
         } else if (backgroundStyle == 9u) { // breathing vertical columns
             for (int col = 0; col < 16; ++col) {
-                const float h = 18.0f + (0.5f + 0.5f * std::sin(vectorTime * 1.8f + col * 0.55f)) * size.y * 0.42f;
+                const float h = 18.0f + (0.5f + 0.5f * FastTrig::Sin(vectorTime * 1.8f + col * 0.55f)) * size.y * 0.42f;
                 r->DrawRectangle(Vector2(position.x + col * size.x / 16.0f, position.y + size.y - h),
                     Vector2(size.x / 16.0f - 2.0f, h), fc(MyColor(30, 105, 190, 15)), true);
             }
@@ -1586,7 +1586,7 @@ void GUIWindow::Render() {
             for (int node = 0; node < 8; ++node) {
                 const float a = vectorTime * (0.4f + node * 0.03f) + node * 0.785f;
                 const float rr = 28.0f + node * 10.0f;
-                r->DrawCircle(Vector2(cx + std::cos(a) * rr, cy + std::sin(a) * rr * 0.55f), 2.0f + node % 2, fc(MyColor(110, 220, 255, 90)), true);
+                r->DrawCircle(Vector2(cx + FastTrig::Cos(a) * rr, cy + FastTrig::Sin(a) * rr * 0.55f), 2.0f + node % 2, fc(MyColor(110, 220, 255, 90)), true);
             }
         } else if (backgroundStyle == 11u) { // diagonal lattice
             for (int line = -8; line < 18; ++line) {
@@ -1594,13 +1594,13 @@ void GUIWindow::Render() {
                 r->DrawLine(x, position.y, x + size.y * 0.5f, position.y + size.y, fc(MyColor(75, 135, 230, 20)), 1.0f, true);
             }
         } else if (backgroundStyle == 12u) { // pulsing central core
-            const float core = 8.0f + (0.5f + 0.5f * std::sin(vectorTime * 2.3f)) * 22.0f;
+            const float core = 8.0f + (0.5f + 0.5f * FastTrig::Sin(vectorTime * 2.3f)) * 22.0f;
             r->DrawCircle(Vector2(position.x + size.x * 0.5f, position.y + size.y * 0.5f), core, fc(MyColor(55, 170, 255, 30)), true);
             r->DrawCircle(Vector2(position.x + size.x * 0.5f, position.y + size.y * 0.5f), core + 8.0f, fc(MyColor(80, 220, 255, 35)), false);
         } else if (backgroundStyle == 13u) { // side-to-side energy ribbons
             for (int ribbon = 0; ribbon < 5; ++ribbon) {
                 const float y = position.y + size.y * (ribbon + 1) / 6.0f;
-                const float off = std::sin(vectorTime * 1.1f + ribbon) * 18.0f;
+                const float off = FastTrig::Sin(vectorTime * 1.1f + ribbon) * 18.0f;
                 r->DrawLine(position.x, y + off, position.x + size.x * 0.5f, y - off,
                     fc(MyColor(105, 145, 255, 24)), 1.0f, true);
                 r->DrawLine(position.x + size.x * 0.5f, y - off, position.x + size.x, y + off,
@@ -1610,7 +1610,7 @@ void GUIWindow::Render() {
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
             for (int ray = 0; ray < 20; ++ray) {
                 const float a = ray * 0.31415926f + vectorTime * 0.18f;
-                r->DrawLine(cx, cy, cx + std::cos(a) * size.x, cy + std::sin(a) * size.y,
+                r->DrawLine(cx, cy, cx + FastTrig::Cos(a) * size.x, cy + FastTrig::Sin(a) * size.y,
                     fc(MyColor(85, 175, 255, 15)), 1.0f, true);
             }
         } else if (backgroundStyle == 15u) { // slow horizontal scan bands
@@ -1635,14 +1635,14 @@ void GUIWindow::Render() {
                 const float a0 = vectorTime * 0.55f + arm * 2.094f + seg * 0.24f;
                 const float a1 = a0 + 0.24f;
                 const float r0 = 5.0f + seg * 7.0f, r1 = r0 + 7.0f;
-                r->DrawLine(cx + std::cos(a0) * r0, cy + std::sin(a0) * r0,
-                    cx + std::cos(a1) * r1, cy + std::sin(a1) * r1, fc(MyColor(130, 100, 255, 22)), 1.0f, true);
+                r->DrawLine(cx + FastTrig::Cos(a0) * r0, cy + FastTrig::Sin(a0) * r0,
+                    cx + FastTrig::Cos(a1) * r1, cy + FastTrig::Sin(a1) * r1, fc(MyColor(130, 100, 255, 22)), 1.0f, true);
             }
         } else if (backgroundStyle == 18u) { // triangular hologram facets
             for (int facet = 0; facet < 12; ++facet) {
                 const float a = facet * 0.52f + vectorTime * 0.25f;
-                const float x = position.x + size.x * (0.5f + 0.42f * std::cos(a));
-                const float y = position.y + size.y * (0.5f + 0.42f * std::sin(a));
+                const float x = position.x + size.x * (0.5f + 0.42f * FastTrig::Cos(a));
+                const float y = position.y + size.y * (0.5f + 0.42f * FastTrig::Sin(a));
                 r->DrawLine(x, y, position.x + size.x * 0.5f, position.y + size.y * 0.5f,
                     fc(MyColor(65, 205, 255, 28)), 1.0f, true);
             }
@@ -1650,8 +1650,8 @@ void GUIWindow::Render() {
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
             for (int seg = 0; seg < 16; ++seg) {
                 const float a = vectorTime * 0.8f + seg * 0.39f;
-                r->DrawLine(cx + std::cos(a) * 26.0f, cy + std::sin(a) * 18.0f,
-                    cx + std::cos(a + 0.18f) * 26.0f, cy + std::sin(a + 0.18f) * 18.0f,
+                r->DrawLine(cx + FastTrig::Cos(a) * 26.0f, cy + FastTrig::Sin(a) * 18.0f,
+                    cx + FastTrig::Cos(a + 0.18f) * 26.0f, cy + FastTrig::Sin(a + 0.18f) * 18.0f,
                     fc(MyColor(80, 220, 245, 40)), 2.0f, true);
             }
         } else if (backgroundStyle == 20u) { // pulsing circuit traces
@@ -1666,7 +1666,7 @@ void GUIWindow::Render() {
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f, a = vectorTime * 0.4f;
             for (int spoke = 0; spoke < 8; ++spoke) {
                 const float t = a + spoke * 0.785f;
-                r->DrawLine(cx, cy, cx + std::cos(t) * size.x * 0.38f, cy + std::sin(t) * size.y * 0.38f,
+                r->DrawLine(cx, cy, cx + FastTrig::Cos(t) * size.x * 0.38f, cy + FastTrig::Sin(t) * size.y * 0.38f,
                     fc(MyColor(80, 165, 255, 28)), 1.0f, true);
             }
         } else if (backgroundStyle == 22u) { // cascading prism bars
@@ -1679,8 +1679,8 @@ void GUIWindow::Render() {
             for (int row = 0; row < 18; ++row) {
                 const float y = position.y + row * size.y / 18.0f;
                 const float amp = 4.0f + (row % 4) * 2.0f;
-                r->DrawLine(position.x, y + std::sin(vectorTime * 2.0f + row) * amp,
-                    position.x + size.x, y + std::cos(vectorTime * 1.7f + row * 0.6f) * amp,
+                r->DrawLine(position.x, y + FastTrig::Sin(vectorTime * 2.0f + row) * amp,
+                    position.x + size.x, y + FastTrig::Cos(vectorTime * 1.7f + row * 0.6f) * amp,
                     fc(MyColor(85, 150, 240, 18)), 1.0f, true);
             }
         } else if (backgroundStyle == 24u) { // recursive mandala petals
@@ -1688,7 +1688,7 @@ void GUIWindow::Render() {
             for (int layer = 0; layer < 4; ++layer) for (int petal = 0; petal < 12; ++petal) {
                 const float a = vectorTime * (0.15f + layer * 0.04f) + petal * 0.5236f;
                 const float rr = 16.0f + layer * 24.0f;
-                const float px = cx + std::cos(a) * rr, py = cy + std::sin(a) * rr;
+                const float px = cx + FastTrig::Cos(a) * rr, py = cy + FastTrig::Sin(a) * rr;
                 r->DrawCircle(Vector2(px, py), 4.0f + layer * 1.5f, fc(MyColor(120, 90, 255, 25)), false);
                 r->DrawLine(cx, cy, px, py, fc(MyColor(70, 180, 255, 22)), 1.0f, true);
             }
@@ -1698,8 +1698,8 @@ void GUIWindow::Render() {
                 for (int seg = 0; seg < 20; ++seg) {
                     const float x0 = position.x + size.x * seg / 20.0f;
                     const float x1 = position.x + size.x * (seg + 1) / 20.0f;
-                    const float y0 = base + std::sin(vectorTime * 1.7f + seg * 0.45f + ribbon) * (8.0f + ribbon);
-                    const float y1 = base + std::sin(vectorTime * 1.7f + (seg + 1) * 0.45f + ribbon) * (8.0f + ribbon);
+                    const float y0 = base + FastTrig::Sin(vectorTime * 1.7f + seg * 0.45f + ribbon) * (8.0f + ribbon);
+                    const float y1 = base + FastTrig::Sin(vectorTime * 1.7f + (seg + 1) * 0.45f + ribbon) * (8.0f + ribbon);
                     r->DrawLine(x0, y0, x1, y1, fc(MyColor(80, static_cast<uint8_t>(150 + ribbon * 12), 255, 30)), 2.0f, true);
                 }
             }
@@ -1717,40 +1717,40 @@ void GUIWindow::Render() {
         } else if (backgroundStyle == 27u) { // flocking data motes
             for (int mote = 0; mote < 28; ++mote) {
                 const float a = vectorTime * (0.25f + (mote % 5) * 0.06f) + mote * 1.17f;
-                const float px = position.x + size.x * (0.5f + 0.43f * std::sin(a + mote));
-                const float py = position.y + size.y * (0.5f + 0.43f * std::sin(a * 1.31f + mote * 0.4f));
-                const float tx = px + std::cos(a) * 9.0f, ty = py + std::sin(a) * 9.0f;
+                const float px = position.x + size.x * (0.5f + 0.43f * FastTrig::Sin(a + mote));
+                const float py = position.y + size.y * (0.5f + 0.43f * FastTrig::Sin(a * 1.31f + mote * 0.4f));
+                const float tx = px + FastTrig::Cos(a) * 9.0f, ty = py + FastTrig::Sin(a) * 9.0f;
                 r->DrawLine(px, py, tx, ty, fc(MyColor(90, 235, 210, 42)), 1.0f, true);
                 r->DrawCircle(Vector2(px, py), 1.0f + (mote % 3), fc(MyColor(120, 255, 230, 70)), true);
             }
         } else if (backgroundStyle == 28u) { // portal iris
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
             for (int ring = 0; ring < 8; ++ring) {
-                const float rr = 10.0f + ring * 17.0f + std::sin(vectorTime * 1.2f + ring) * 4.0f;
+                const float rr = 10.0f + ring * 17.0f + FastTrig::Sin(vectorTime * 1.2f + ring) * 4.0f;
                 for (int arc = 0; arc < 6; ++arc) {
                     const float a0 = vectorTime * 0.55f + arc * 1.047f + ring * 0.13f;
                     const float a1 = a0 + 0.48f;
-                    r->DrawLine(cx + std::cos(a0) * rr, cy + std::sin(a0) * rr,
-                        cx + std::cos(a1) * rr, cy + std::sin(a1) * rr,
+                    r->DrawLine(cx + FastTrig::Cos(a0) * rr, cy + FastTrig::Sin(a0) * rr,
+                        cx + FastTrig::Cos(a1) * rr, cy + FastTrig::Sin(a1) * rr,
                         fc(MyColor(160, 90, 255, 34)), 1.5f, true);
                 }
             }
         } else if (backgroundStyle == 29u) { // orbiting solar system
             const float cx = position.x + size.x * 0.5f, cy = position.y + size.y * 0.5f;
-            r->DrawCircle(Vector2(cx, cy), 9.0f + std::sin(vectorTime * 2.0f) * 2.0f, fc(MyColor(255, 170, 70, 75)), true);
+            r->DrawCircle(Vector2(cx, cy), 9.0f + FastTrig::Sin(vectorTime * 2.0f) * 2.0f, fc(MyColor(255, 170, 70, 75)), true);
             for (int orbit = 0; orbit < 4; ++orbit) {
                 const float rr = 22.0f + orbit * 19.0f;
                 r->DrawCircle(Vector2(cx, cy), rr, fc(MyColor(80, 150, 230, 22)), false);
                 const float a = vectorTime * (0.5f - orbit * 0.06f) + orbit * 1.4f;
-                r->DrawCircle(Vector2(cx + std::cos(a) * rr, cy + std::sin(a) * rr * 0.6f), 2.0f + orbit, fc(MyColor(115, 225, 255, 75)), true);
+                r->DrawCircle(Vector2(cx + FastTrig::Cos(a) * rr, cy + FastTrig::Sin(a) * rr * 0.6f), 2.0f + orbit, fc(MyColor(115, 225, 255, 75)), true);
             }
         } else if (backgroundStyle == 30u) { // chromatic interference waves
             for (int wave = 0; wave < 5; ++wave) {
                 const float phase = vectorTime * (1.0f + wave * 0.13f);
                 for (int seg = 0; seg < 22; ++seg) {
                     const float x0 = position.x + size.x * seg / 22.0f, x1 = position.x + size.x * (seg + 1) / 22.0f;
-                    const float y0 = position.y + size.y * (0.18f + wave * 0.16f) + std::sin(phase + seg * 0.6f) * 12.0f;
-                    const float y1 = position.y + size.y * (0.18f + wave * 0.16f) + std::sin(phase + (seg + 1) * 0.6f) * 12.0f;
+                    const float y0 = position.y + size.y * (0.18f + wave * 0.16f) + FastTrig::Sin(phase + seg * 0.6f) * 12.0f;
+                    const float y1 = position.y + size.y * (0.18f + wave * 0.16f) + FastTrig::Sin(phase + (seg + 1) * 0.6f) * 12.0f;
                     r->DrawLine(x0, y0, x1, y1, fc(MyColor(static_cast<uint8_t>(80 + wave * 30), 120, 255, 25)), 1.0f, true);
                 }
             }
@@ -1759,10 +1759,10 @@ void GUIWindow::Render() {
             const float pts[8][2] = { {-1,-1},{1,-1},{1,1},{-1,1},{-0.55f,-0.55f},{0.55f,-0.55f},{0.55f,0.55f},{-0.55f,0.55f} };
             for (int edge = 0; edge < 4; ++edge) {
                 const int n = (edge + 1) & 3, in = edge + 4, inn = n + 4;
-                const float x0 = cx + (pts[edge][0] * std::cos(a) - pts[edge][1] * std::sin(a)) * size.x * 0.25f;
-                const float y0 = cy + (pts[edge][0] * std::sin(a) + pts[edge][1] * std::cos(a)) * size.y * 0.25f;
-                const float x1 = cx + (pts[n][0] * std::cos(a) - pts[n][1] * std::sin(a)) * size.x * 0.25f;
-                const float y1 = cy + (pts[n][0] * std::sin(a) + pts[n][1] * std::cos(a)) * size.y * 0.25f;
+                const float x0 = cx + (pts[edge][0] * FastTrig::Cos(a) - pts[edge][1] * FastTrig::Sin(a)) * size.x * 0.25f;
+                const float y0 = cy + (pts[edge][0] * FastTrig::Sin(a) + pts[edge][1] * FastTrig::Cos(a)) * size.y * 0.25f;
+                const float x1 = cx + (pts[n][0] * FastTrig::Cos(a) - pts[n][1] * FastTrig::Sin(a)) * size.x * 0.25f;
+                const float y1 = cy + (pts[n][0] * FastTrig::Sin(a) + pts[n][1] * FastTrig::Cos(a)) * size.y * 0.25f;
                 r->DrawLine(x0, y0, x1, y1, fc(MyColor(70, 215, 255, 42)), 1.5f, true);
                 (void)in; (void)inn;
             }
@@ -1784,7 +1784,7 @@ void GUIWindow::Render() {
                     const float y = head - static_cast<float>(dot) * size.y * 0.032f;
                     if (y < position.y - 4.0f || y > position.y + size.y + 4.0f) continue;
                     const float trail = 1.0f - static_cast<float>(dot) / static_cast<float>(dots);
-                    const float flicker = 0.72f + 0.28f * std::sin(vectorTime * (3.0f + column * 0.07f) + phase * 6.2831853f + dot);
+                    const float flicker = 0.72f + 0.28f * FastTrig::Sin(vectorTime * (3.0f + column * 0.07f) + phase * 6.2831853f + dot);
                     const float radius = 0.8f + (dot == 0 ? 1.0f : 0.35f);
                     r->DrawCircle(Vector2(x, y), radius,
                         fc(MyColor(static_cast<uint8_t>(45.0f + 65.0f * trail),
@@ -1860,11 +1860,11 @@ void GUIWindow::Render() {
                              control.type == GUIControlType::HSlider ||
                              control.type == GUIControlType::ToggleSlider ||
                              control.type == GUIControlType::Panel)) {
-            const float pulse = 0.5f + 0.5f * std::sin(vectorTime * 2.2f + static_cast<float>(ci) * 0.41f);
+            const float pulse = 0.5f + 0.5f * FastTrig::Sin(vectorTime * 2.2f + static_cast<float>(ci) * 0.41f);
             const float hoverPhase = vectorTime * (1.65f + static_cast<float>((vectorSeed + static_cast<uint32_t>(ci) * 13u) % 7u) * 0.11f)
                 + static_cast<float>((vectorSeed >> (ci & 7u)) & 31u) * 0.17f;
             const float hoverPulse = control.isHovered && !control.isDisabled
-                ? 0.5f + 0.5f * std::sin(hoverPhase) : 0.0f;
+                ? 0.5f + 0.5f * FastTrig::Sin(hoverPhase) : 0.0f;
             const float lift = control.isHovered ? (-2.0f - pulse) : 0.0f;
             const Vector2 drawPos(control.position.x, control.position.y + lift);
             // Vector controls are intentionally glass/transparent: the window's
@@ -1938,8 +1938,8 @@ void GUIWindow::Render() {
             case 4: // hover spark field
                 if (control.isHovered) for (int spark = 0; spark < 4; ++spark) {
                     const float a = vectorTime * (1.4f + spark * 0.2f) + spark * 1.57f;
-                    r->DrawCircle(Vector2(ex + ew * (0.18f + 0.64f * (0.5f + 0.5f * std::sin(a))),
-                                          ey + eh * (0.20f + 0.60f * (0.5f + 0.5f * std::cos(a)))),
+                    r->DrawCircle(Vector2(ex + ew * (0.18f + 0.64f * (0.5f + 0.5f * FastTrig::Sin(a))),
+                                          ey + eh * (0.20f + 0.60f * (0.5f + 0.5f * FastTrig::Cos(a)))),
                         1.0f + 0.5f * pulse, fx, true);
                 }
                 break;
@@ -1986,10 +1986,11 @@ void GUIWindow::Render() {
 
             if (control.type == GUIControlType::Button || control.type == GUIControlType::Panel) {
                 if (!control.label.empty())
-                    MyVectorText::DrawVectorText(*r, control.label,
+                    MyVectorText::DrawUiText(*r, control.label,
                         drawPos.x + control.size.x * 0.5f,
                         drawPos.y + control.size.y * 0.5f,
-                        control.lblFontSize * 0.72f, fc(control.txtColor), true);
+                        control.lblFontSize * 0.78f, fc(control.txtColor), true,
+                        control.size.x - 10.0f);
             } else if (control.type == GUIControlType::ToggleSlider) {
                 // Detailed vector toggle: a recessed capsule, state colour,
                 // animated scan line, concentric illuminated thumb and a
@@ -2023,10 +2024,10 @@ void GUIWindow::Render() {
                     fc(MyColor(255, 255, 255, 180)), true);
                 r->DrawCircle(Vector2(kx, ky), radius * 0.86f,
                     fc(on ? MyColor(90, 255, 220, 210) : MyColor(120, 160, 220, 180)), false);
-                MyVectorText::DrawVectorText(*r, on ? L"ON" : L"OFF",
-                    on ? drawPos.x + 5.0f : drawPos.x + control.size.x - 20.0f,
-                    drawPos.y + control.size.y * 0.5f, (std::max)(4.0f, control.size.y * 0.20f),
-                    fc(on ? MyColor(220, 255, 244, 210) : MyColor(175, 200, 235, 180)), false);
+                MyVectorText::DrawUiText(*r, on ? L"ON" : L"OFF",
+                    on ? drawPos.x + 5.0f : drawPos.x + control.size.x - 24.0f,
+                    drawPos.y + control.size.y * 0.5f, (std::max)(7.0f, control.size.y * 0.30f),
+                    fc(on ? MyColor(235, 255, 248, 255) : MyColor(200, 220, 245, 240)), false);
             } else {
                 const float knobW = HSLIDER_KNOB_WIDTH;
                 const float usable = (std::max)(1.0f, control.size.x - knobW);
@@ -2163,10 +2164,12 @@ void GUIWindow::Render() {
                 if (vectorWindow) {
                     // Vector windows never fall back to the renderer font for
                     // labels; use the shared stroke-glyph table instead.
-                    MyVectorText::DrawVectorText(*r, control.label,
+                    // Clear UI text: a larger glyph than before, shrunk to the control's width when the label is long.
+                    MyVectorText::DrawUiText(*r, control.label,
                         control.position.x + 5.0f,
-                        control.position.y + control.lblFontSize * 0.72f,
-                        control.lblFontSize * 0.68f, fc(control.txtColor), false);
+                        control.position.y + control.size.y * 0.5f,                 // DrawUiText's y is the text's vertical CENTRE: centre it in the label's own box (was a fixed offset from the top)
+                        control.lblFontSize * 0.76f, fc(control.txtColor), false,
+                        control.size.x - 8.0f);
                     break;
                 }
 
@@ -2224,10 +2227,11 @@ void GUIWindow::Render() {
                 }
                 if (vectorWindow) {
                     if (!control.label.empty())
-                        MyVectorText::DrawVectorText(*r, control.label,
+                        MyVectorText::DrawUiText(*r, control.label,
                             control.position.x + control.size.x * 0.5f,
                             control.position.y + control.size.y * 0.5f,
-                            control.lblFontSize * 0.72f, fc(control.txtColor), true);
+                            control.lblFontSize * 0.78f, fc(control.txtColor), true,
+                            control.size.x - 40.0f);                               // leave room for the close button
                     break;
                 }
                 // Caption vertical centring: startY = barTop + (barHeight - captionHeight) / 2
@@ -2259,7 +2263,7 @@ void GUIWindow::Render() {
             }
             case GUIControlType::Scrollbar: {
                 if (vectorWindow) {
-                    const float p = 0.5f + 0.5f * std::sin(vectorTime * 2.1f + static_cast<float>(ci));
+                    const float p = 0.5f + 0.5f * FastTrig::Sin(vectorTime * 2.1f + static_cast<float>(ci));
                     // The track is transparent; only the animated thumb and
                     // its light bands are painted over the moving backdrop.
                     r->DrawRectangle(control.position, control.size, fc(MyColor(5, 14, 28, 0)), true);
@@ -3014,8 +3018,8 @@ void GUIWindow::Render() {
         const float fx1 = position.x + size.x - framePad, fy1 = position.y + size.y - framePad;
         for (int seg = 0; seg < kFrameSegments; ++seg) {
             const float phase = vectorTime * 1.55f + static_cast<float>(seg) * 0.52f + (vectorSeed & 15u) * 0.08f;
-            const float wave = 0.5f + 0.5f * std::sin(phase);
-            const float hue = 0.5f + 0.5f * std::sin(phase + 2.1f);
+            const float wave = 0.5f + 0.5f * FastTrig::Sin(phase);
+            const float hue = 0.5f + 0.5f * FastTrig::Sin(phase + 2.1f);
             const MyColor glowEdge(
                 static_cast<uint8_t>(vectorAccent.r * (0.35f + hue * 0.45f)),
                 static_cast<uint8_t>(vectorAccent.g * (0.65f + wave * 0.35f)),
@@ -3042,7 +3046,7 @@ void GUIWindow::Render() {
                 r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, edge, 3.0f, true);
             }
         }
-        const float cornerPulse = 3.0f + 2.0f * (0.5f + 0.5f * std::sin(vectorTime * 3.0f));
+        const float cornerPulse = 3.0f + 2.0f * (0.5f + 0.5f * FastTrig::Sin(vectorTime * 3.0f));
         const MyColor cornerCol(vectorAccent.r, vectorAccent.g, vectorAccent.b,
             static_cast<uint8_t>(170.0f + 80.0f * m_fadeAlpha));
         r->DrawCircle(Vector2(fx0, fy0), cornerPulse, cornerCol, true);
@@ -3081,8 +3085,8 @@ void GUIWindow::Render() {
             for (int ray = 0; ray < 8; ++ray) {
                 const float a = static_cast<float>(ray) * 0.78539816f;
                 const float len = out * (size.x + size.y) * 0.24f;
-                r->DrawLine(cx + std::cos(a) * len, cy + std::sin(a) * len,
-                    cx + std::cos(a) * (len + 14.0f), cy + std::sin(a) * (len + 14.0f), closeFx, 1.5f, true);
+                r->DrawLine(cx + FastTrig::Cos(a) * len, cy + FastTrig::Sin(a) * len,
+                    cx + FastTrig::Cos(a) * (len + 14.0f), cy + FastTrig::Sin(a) * (len + 14.0f), closeFx, 1.5f, true);
             }
             break;
         case 3: // scanline disintegration
@@ -3122,7 +3126,7 @@ namespace {
     MyColor VwA(const MyColor& c, int a) { return MyColor(c.r, c.g, c.b, static_cast<uint8_t>((std::max)(0, (std::min)(255, a)))); }
     void VwRect(Renderer& r, float x, float y, float w, float h, const MyColor& c) { if (w > 0.0f && h > 0.0f) r.DrawRectangle(Vector2(x, y), Vector2(w, h), c, true); }
     float VwFract(float v) { return v - std::floor(v); }
-    float VwWave(float v) { return 0.5f + 0.5f * std::sin(v); }                                       // 0..1 sine
+    float VwWave(float v) { return 0.5f + 0.5f * FastTrig::Sin(v); }                                       // 0..1 sine
 
     // A thick 2D line segment as one filled quad.
     void VwSeg(Renderer& r, float x0, float y0, float x1, float y1, float w, const MyColor& c)
@@ -3206,7 +3210,7 @@ namespace {
             r.DrawRectangle(Vector2(x0 + cut * 1.6f + tx, ty), Vector2(1.0f, th), C(1.0f, 130), true);
             r.DrawRectangle(Vector2(x1 - cut * 1.6f - tx, ty), Vector2(1.0f, th), C(1.0f, 130), true);
         }
-        for (int k = 0; k < 3; ++k)                                                                  // three pulsing status lamps by the inner left corner
+        for (int k = 0; k < 3 && !p.noLamps; ++k)                                                    // three pulsing status lamps by the inner left corner (a game may switch them off)
         {
             const float a = 0.5f + 0.5f * FastTrig::Sin(t * 3.0f + static_cast<float>(k) * 1.4f), s = H * 0.008f, ly = m ? inner + cut * 0.9f - s : inner - cut * 0.9f;
             r.DrawRectangle(Vector2(x0 + cut * 1.4f + static_cast<float>(k) * s * 2.2f, ly), Vector2(s, s), C(1.0f, static_cast<int>(70 + 185 * a)), true);
@@ -3235,7 +3239,7 @@ float GUIManager::VectorEase(float k) { k = (std::max)(0.0f, (std::min)(1.0f, k)
 int GUIManager::VectorRoundRect(Vector2* pts, float x, float y, float w, float h, float rc)
 {
     const float cxs[4] = { x + w - rc, x + w - rc, x + rc, x + rc }, cys[4] = { y + rc, y + h - rc, y + h - rc, y + rc }, a0[4] = { -1.5707963f, 0.0f, 1.5707963f, 3.1415927f }; int n = 0;
-    for (int c = 0; c < 4; ++c) for (int k = 0; k <= 6; ++k) { const float a = a0[c] + 1.5707963f * static_cast<float>(k) / 6.0f; pts[n++] = Vector2(cxs[c] + std::cos(a) * rc, cys[c] + std::sin(a) * rc); }
+    for (int c = 0; c < 4; ++c) for (int k = 0; k <= 6; ++k) { const float a = a0[c] + 1.5707963f * static_cast<float>(k) / 6.0f; pts[n++] = Vector2(cxs[c] + FastTrig::Cos(a) * rc, cys[c] + FastTrig::Sin(a) * rc); }
     return n;
 }
 
@@ -3370,7 +3374,7 @@ void GUIManager::DrawVectorSearchBar(Renderer& r, float x, float y, float w, flo
     VwRect(r, x, y, w, 1.5f, VwA(acc, 200)); VwRect(r, x, y + h - 1.5f, w, 1.5f, VwA(acc, 200)); VwRect(r, x, y, 1.5f, h, VwA(acc, 200)); VwRect(r, x + w - 1.5f, y, 1.5f, h, VwA(acc, 200));
     const float sweep = VwFract(t * 0.35f); VwRect(r, x + sweep * (w - w * 0.18f), y + h - 3.0f, w * 0.18f, 3.0f, MyColor(255, 255, 255, 120));
     // the magnifier rocks gently while it waits for text
-    const float mx = x + h * 0.62f + std::sin(t * 2.0f) * h * 0.05f, my = y + h * 0.44f, mr = h * 0.20f;
+    const float mx = x + h * 0.62f + FastTrig::Sin(t * 2.0f) * h * 0.05f, my = y + h * 0.44f, mr = h * 0.20f;
     r.DrawCircle(Vector2(mx, my), mr, acc, false); r.DrawCircle(Vector2(mx, my), mr * 0.55f, VwA(acc, static_cast<int>(40.0f + 60.0f * GUIAnim::Pulse(t, 3.0f))), true);
     r.DrawLine(mx + mr * 0.7f, my + mr * 0.7f, mx + mr * 1.8f, my + mr * 1.8f, acc, 2.5f);
     const float tx = x + h * 1.35f, ty = y + (h - fontSize * 1.3f) * 0.5f;

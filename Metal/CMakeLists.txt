@@ -167,6 +167,7 @@ set(SOURCES
     ${SRC_DIR}/MyRandomizer.cpp
     ${SRC_DIR}/NetworkManager.cpp
     ${SRC_DIR}/FXManager.cpp
+    ${SRC_DIR}/LoadingScreen.cpp
     ${SRC_DIR}/IOLoaderThread.cpp
     ${SRC_DIR}/Physics.cpp
     ${SRC_DIR}/PUNPack.cpp
@@ -175,6 +176,12 @@ set(SOURCES
     ${SRC_DIR}/ScriptManager.cpp
     ${SRC_DIR}/ScreenRecorder.cpp
     ${SRC_DIR}/SingleInstance.cpp    # one running CPGE game per machine (Apple arm: always succeeds - LaunchServices keeps one copy)
+    ${SRC_DIR}/MidiInput.cpp
+    ${SRC_DIR}/MicInput.cpp
+    ${SRC_DIR}/SongDecoder.cpp
+    ${SRC_DIR}/OSMImporter.cpp
+    ${SRC_DIR}/GPSTracking.cpp
+    ${SRC_DIR}/Collisions.cpp
     ${SRC_DIR}/ShaderLoaders.cpp
     ${SRC_DIR}/ShaderManager.cpp
     ${SRC_DIR}/SoundManager.cpp
@@ -262,6 +269,8 @@ set_target_properties(CrossPlatformGameEngine PROPERTIES
     # hand-written Info.plist is ever added, it must carry the same keys.
     XCODE_ATTRIBUTE_UIRequiresFullScreen YES
     XCODE_ATTRIBUTE_UISupportedInterfaceOrientations "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    # Required by macOS before any app may record (MicInput).
+    XCODE_ATTRIBUTE_INFOPLIST_KEY_NSMicrophoneUsageDescription "CPGE uses the microphone for live audio input."
 )
 if(PLATFORM_LABEL STREQUAL "iOS")
     if(DEFINED DEVELOPMENT_TEAM)
@@ -357,6 +366,8 @@ if(PLATFORM_LABEL STREQUAL "iOS")
 else()
     target_link_libraries(CrossPlatformGameEngine PRIVATE
         "-framework AppKit"
+        "-framework CoreMIDI"          # MidiInput
+        "-framework CoreFoundation"
     )
 endif()
 

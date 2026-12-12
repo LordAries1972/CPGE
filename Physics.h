@@ -696,3 +696,695 @@ namespace GamePhysics
     // Returns false once the body has come to rest (and then keeps it settled on the floor).
     bool TumbleStep(Tumbler& b, float dt, float floorY, float gravity, float restitution, float friction);
 }
+
+//==============================================================================
+// BilliardPhysics: rigid-sphere billiard dynamics (first user: Pool, Alt+F11).  Plain floats, no allocation, no locks: safe to call every frame from a game's update loop.
+// Documented in Docs/Pool-Example-Usage.md and Docs/Physics-Example-Usage.md.
+//
+// THE MODEL (the one the billiards literature uses - Coriolis / Marlow / Alciatore / Han / Mathavan):
+//   * a ball is a solid sphere (inertia I = 2/5 m R^2) with a velocity (x, z) and a full angular velocity (wx, wy, wz): wy is SIDE spin about the vertical, (wx, wz) roll and
+//     top / back spin.  Axes: x and z lie in the table's plane, y is up; the cloth touches the ball at (0, -R, 0), so the slip of the contact point is u = (vx + R wz, vz - R wx).
+//   * SLIDING: while |u| > 0 the cloth drags with kinetic friction mu_s: v and w change so that u shrinks at 3.5 mu_s g and reaches zero after |u| / (3.5 mu_s g) seconds (solved
+//     exactly, so a long step never overshoots).  ROLLING: u = 0, the ball slows by the cloth's rolling resistance mu_r g.  SPIN about the vertical decays by pivoting friction.
+//   * BALL / BALL: an impulse along the line of centres with a restitution that falls with speed (BilliardTables), plus a tangential friction impulse from the ball-to-ball
+//     friction mu(v) - that is what THROWS an object ball off the line of centres on a cut shot and transfers side spin ("English") between balls.
+//   * CUSHIONS: the nose touches the ball ABOVE its centre (cushion height 63.5 % of a diameter), so the contact normal is tilted down by asin(0.27); the full 3D contact impulse
+//     (restitution by speed + Coulomb friction against the contact point's slip) gives the real behaviour: running side spin changes the rebound angle, top / back spin kicks the ball.
+//   * POCKETS: knife-edged jaw tips are small fixed circles; a ball whose centre enters a pocket's capture circle falls (a short drop animation, then it is gone).
+//   * THE CUE STRIKE (Alciatore's model): speed and spin from the cue speed, the tip's offset on the ball's face, and the mass ratio, with a little squirt for side English.
+// All tables (restitution, friction, throw) are BilliardTables in MathPrecalculation.h.
+//==============================================================================
+namespace BilliardPhysics
+{
+    constexpr int   kMaxBalls = 24, kMaxPockets = 6, kMaxJaws = 16, kMaxEvents = 256;
+    constexpr float kGravity = 9.81f, kInertia = 0.4f;                       // inertia = kInertia m R^2
+
+    struct Ball
+    {
+        float x = 0, z = 0, vx = 0, vz = 0;                                  // position of the centre on the cloth (m), velocity (m/s)
+        float wx = 0, wy = 0, wz = 0;                                        // angular velocity (rad/s)
+        float q[4] = { 1.0f, 0.0f, 0.0f, 0.0f };                             // orientation (w, x, y, z), turned by the spin every step: the ball's painted pattern rolls with it
+        float y = 0, vy = 0;                                                 // height above the resting height (only used while it drops into a pocket)
+        int   state = 2;                                                     // 0 on the table, 1 dropping into a pocket, 2 not on the table (off, or not in this game)
+        int   pocket = -1;                                                   // the pocket it fell into
+        float dropT = 0;
+        bool  off = false;                                                   // flew off the table (a jump shot that cleared the rail): event type 4
+    };
+
+    // A cloth: how grabby and how slow.  slide = sliding friction, roll = rolling resistance, spin = vertical spin deceleration (rad/s^2), cushionMu = rubber / ball friction.
+    struct Cloth { float slide = 0.20f, roll = 0.010f, spin = 22.0f, cushionMu = 0.20f; };
+
+    struct Geometry
+    {
+        float hx = 1.27f, hz = 0.635f;                                       // half length (x) and half width (z) of the playing surface between the cushion noses
+        float R = 0.028575f, mass = 0.17f, cueMass = 0.54f;
+        float cushSin = 0.27f, cushCos = 0.9629f;                            // the nose is above the centre: sin(tilt) = (0.635 * 2R - R) / R
+        int   pocketN = 0; float px[kMaxPockets] = {}, pz[kMaxPockets] = {}, pcap[kMaxPockets] = {};     // capture circles
+        int   jawN = 0;    float jx[kMaxJaws] = {}, jz[kMaxJaws] = {}; float jr = 0.0127f;               // jaw-tip circles
+        float cornerSet = 0.08f, sideHalf = 0.065f;                          // the straight cushions stop this far from the corners / this far each side of a side pocket
+        bool  sidePockets = true;                                            // snooker and pool tables have them; a carom table would not
+    };
+
+    struct Event { int type = 0; int a = -1, b = -1; float speed = 0.0f; };  // type 1 ball / ball (a hit b), 2 ball a hit a cushion, 3 ball a pocketed (b = the pocket), 4 ball a flew off the table
+    struct EventLog { Event e[kMaxEvents]; int n = 0; void Add(int type, int a, int b, float speed) { if (n < kMaxEvents) { e[n].type = type; e[n].a = a; e[n].b = b; e[n].speed = speed; ++n; } } };
+
+    // Builds the table geometry: playing surface, ball radius, corner / side pocket mouths (m, measured between the jaw tips), jaw radius.
+    inline void MakeGeometry(Geometry& g, float length, float width, float R, float ballMass, float cornerMouth, float sideMouth, float jawR, float cushionHeightRatio = 0.635f)
+    {
+        g.hx = length * 0.5f; g.hz = width * 0.5f; g.R = R; g.mass = ballMass; g.jr = jawR;
+        g.cushSin = (cushionHeightRatio * 2.0f * R - R) / R; if (g.cushSin < 0.0f) g.cushSin = 0.0f; if (g.cushSin > 0.6f) g.cushSin = 0.6f;
+        g.cushCos = std::sqrt(1.0f - g.cushSin * g.cushSin);
+        const float c = cornerMouth * 0.70710678f;                           // a corner mouth cuts the corner at 45 degrees: each tip lies c from the corner along its cushion
+        g.cornerSet = c; g.sideHalf = sideMouth * 0.5f; g.sidePockets = true;
+        g.pocketN = 6; g.jawN = 0;
+        const float pOut = 0.45f * R;                                        // how far beyond the cushion lines the pocket's drop point lies
+        const float sx[2] = { -1.0f, 1.0f };
+        int k = 0;
+        for (int a = 0; a < 2; ++a)                                          // the four corner pockets
+            for (int b = 0; b < 2; ++b)
+            {
+                g.px[k] = sx[a] * (g.hx + pOut); g.pz[k] = sx[b] * (g.hz + pOut); g.pcap[k] = 0.5f * cornerMouth + 0.55f * R; ++k;
+                g.jx[g.jawN] = sx[a] * (g.hx - c); g.jz[g.jawN] = sx[b] * g.hz; ++g.jawN;       // the tip on the long cushion
+                g.jx[g.jawN] = sx[a] * g.hx;       g.jz[g.jawN] = sx[b] * (g.hz - c); ++g.jawN; // the tip on the short cushion
+            }
+        for (int b = 0; b < 2; ++b)                                          // the two side pockets (middle of each long cushion)
+        {
+            g.px[k] = 0.0f; g.pz[k] = sx[b] * (g.hz + 0.9f * R); g.pcap[k] = 0.5f * sideMouth + 0.20f * R; ++k;
+            g.jx[g.jawN] = -g.sideHalf; g.jz[g.jawN] = sx[b] * g.hz; ++g.jawN;
+            g.jx[g.jawN] =  g.sideHalf; g.jz[g.jawN] = sx[b] * g.hz; ++g.jawN;
+        }
+    }
+
+    // Quaternion step: turns the ball's orientation by its angular velocity over h seconds.
+    inline void TurnBall(Ball& b, float h)
+    {
+        const float w = std::sqrt(b.wx * b.wx + b.wy * b.wy + b.wz * b.wz);
+        if (w < 1.0e-3f) return;
+        const float half = 0.5f * w * h, s = FastTrig::Sin(half) / w, c = FastTrig::Cos(half);
+        const float dw = c, dx = b.wx * s, dy = b.wy * s, dz = b.wz * s;
+        const float qw = b.q[0], qx = b.q[1], qy = b.q[2], qz = b.q[3];
+        float nw = dw * qw - dx * qx - dy * qy - dz * qz, nx = dw * qx + dx * qw + dy * qz - dz * qy;
+        float ny = dw * qy - dx * qz + dy * qw + dz * qx, nz = dw * qz + dx * qy - dy * qx + dz * qw;
+        const float inv = 1.0f / std::sqrt(nw * nw + nx * nx + ny * ny + nz * nz);
+        b.q[0] = nw * inv; b.q[1] = nx * inv; b.q[2] = ny * inv; b.q[3] = nz * inv;
+    }
+
+    // ---- the vertical game (implemented in Physics.cpp): a ball that is struck from above, or lands again, meets the slate.  SlateBounce: b.vy < 0 on entry; the slate returns
+    //      e x the speed and its friction (mu) acts on the slip of the contact point (spin and speed change).  FlyStep: one step of a ball in the air (gravity, spin kept, a landing bounces). ----
+    void SlateBounce(Ball& b, const Geometry& g, float e, float mu);
+    void FlyStep(Ball& b, const Geometry& g, float h);
+    constexpr float kSlateRestitution = 0.50f, kSlateFriction = 0.20f, kMaxJump = 2.5f;      // ball / slate bounce, slate friction, the fastest take-off (m/s)
+
+    // Cloth friction for one step of h seconds: sliding until the contact point stops slipping, then rolling; vertical spin always decays.
+    inline void ClothStep(Ball& b, const Cloth& c, const Geometry& g, float h)
+    {
+        const float R = g.R;
+        float t = h;
+        float ux = b.vx + R * b.wz, uz = b.vz - R * b.wx;
+        float s = std::sqrt(ux * ux + uz * uz);
+        if (s > 1.0e-4f)                                                     // sliding: the slip shrinks at 3.5 mu g, to zero after s / (3.5 mu g)
+        {
+            const float rate = 3.5f * c.slide * kGravity, tSlip = s / rate, dt1 = (tSlip < t) ? tSlip : t;
+            const float ax = -ux / s, az = -uz / s;                          // friction acts against the slip
+            b.vx += ax * c.slide * kGravity * dt1; b.vz += az * c.slide * kGravity * dt1;
+            const float aw = 2.5f * c.slide * kGravity / R;                  // 5 mu g / (2 R)
+            b.wz += ax * aw * dt1;  b.wx += -az * aw * dt1;
+            t -= dt1;
+            if (t > 1.0e-6f) { b.wz = -b.vx / R; b.wx = b.vz / R; }          // the slip ended inside the step: it rolls exactly
+        }
+        else if (s > 0.0f) { b.wz = -b.vx / R; b.wx = b.vz / R; }
+        if (t > 1.0e-6f)                                                     // rolling resistance for the rest of the step
+        {
+            const float sp = std::sqrt(b.vx * b.vx + b.vz * b.vz);
+            if (sp > 1.0e-5f)
+            {
+                // rolling resistance eases off as the ball slows (35% of the full value at a crawl, full above 0.15 m/s): the speed then tails off smoothly to a stop instead of ending on a sudden cut-off
+                const float ns = sp - c.roll * kGravity * (0.35f + 0.65f * (std::min)(1.0f, sp / 0.15f)) * t;
+                if (ns <= 0.0f) { b.vx = b.vz = 0.0f; b.wx = b.wz = 0.0f; }
+                else { const float k = ns / sp; b.vx *= k; b.vz *= k; b.wz = -b.vx / R; b.wx = b.vz / R; }
+            }
+            else { b.vx = b.vz = 0.0f; b.wx = b.wz = 0.0f; }
+        }
+        if (b.wy != 0.0f)                                                    // side spin turns out slowly (pivoting friction)
+        {
+            const float d = c.spin * h;
+            if (b.wy > d) b.wy -= d; else if (b.wy < -d) b.wy += d; else b.wy = 0.0f;
+        }
+    }
+
+    // A cushion (or jaw-tip) contact: n = the horizontal unit normal pointing INTO the table.  Returns the speed that went into the rubber (0 = no contact made).
+    inline float CushionImpulse(Ball& b, float nx, float nz, const Geometry& g, const Cloth& c, float extraLoss)
+    {
+        const float R = g.R, cT = g.cushCos, sT = g.cushSin, m = g.mass, I = kInertia * m * R * R;
+        const float rx = -R * cT * nx, ry = R * sT, rz = -R * cT * nz;       // the contact point relative to the centre
+        const float Nx = cT * nx, Ny = -sT, Nz = cT * nz;                    // the contact normal (from the nose to the centre)
+        const float ux = b.vx + (b.wy * rz - b.wz * ry), uy = (b.wz * rx - b.wx * rz), uz = b.vz + (b.wx * ry - b.wy * rx);       // v + w x r
+        const float un = ux * Nx + uy * Ny + uz * Nz;
+        if (un >= -1.0e-4f) return 0.0f;                                     // already leaving
+        const float e = FAST_BILLIARD.CushionRestitution(-un) * (1.0f - extraLoss);
+        const float jn = -(1.0f + e) * un * m;                               // r is parallel to N for a sphere, so the effective mass is simply m
+        const float tx = ux - un * Nx, ty = uy - un * Ny, tz = uz - un * Nz, tl = std::sqrt(tx * tx + ty * ty + tz * tz);
+        float Px = jn * Nx, Py = jn * Ny, Pz = jn * Nz;
+        if (tl > 1.0e-5f)                                                    // friction against the slip of the contact point
+        {
+            const float jf = (std::min)(c.cushionMu * jn, tl * m / 3.5f), k = -jf / tl;
+            Px += tx * k; Py += ty * k; Pz += tz * k;
+        }
+        b.vx += Px / m; b.vz += Pz / m;                                      // (the vertical part is taken by the slate)
+        b.wx += (ry * Pz - rz * Py) / I; b.wy += (rz * Px - rx * Pz) / I; b.wz += (rx * Py - ry * Px) / I;
+        return -un;
+    }
+
+    // Two balls touching: normal impulse with the speed-dependent restitution, tangential friction (throw and spin transfer).  a and b are overlapping or just touching.
+    inline bool BallPair(Ball& A, Ball& B, const Geometry& g, float& impactOut)
+    {
+        const float R = g.R, dx = B.x - A.x, dz = B.z - A.z, d2 = dx * dx + dz * dz, D = 2.0f * R;
+        if (d2 >= D * D || d2 < 1.0e-12f) return false;
+        const float d = std::sqrt(d2), nx = dx / d, nz = dz / d;
+        const float pen = D - d;                                             // push them apart so the overlap does not persist
+        A.x -= nx * pen * 0.5f; A.z -= nz * pen * 0.5f; B.x += nx * pen * 0.5f; B.z += nz * pen * 0.5f;
+        const float vn = (A.vx - B.vx) * nx + (A.vz - B.vz) * nz;            // approach speed along the line of centres
+        if (vn <= 1.0e-4f) return true;                                      // separating: only the overlap was fixed
+        const float m = g.mass, I = kInertia * m * R * R;
+        const float e = FAST_BILLIARD.BallRestitution(vn);
+        const float jn = (1.0f + e) * m * vn * 0.5f;
+        const float tx = -nz, tz = nx;                                       // horizontal tangent
+        const float ut = (A.vx - B.vx) * tx + (A.vz - B.vz) * tz - R * (A.wy + B.wy);     // slip speed of the contacts (side spin counts)
+        const float mu = FAST_BILLIARD.BallFriction(std::fabs(ut));
+        float jt = ut * m / 7.0f; const float lim = mu * jn; if (jt > lim) jt = lim; else if (jt < -lim) jt = -lim;
+        A.vx -= (jn * nx - jt * tx) / m; A.vz -= (jn * nz - jt * tz) / m;
+        B.vx += (jn * nx + jt * tx) / m; B.vz += (jn * nz + jt * tz) / m;
+        A.wy += R * jt / I; B.wy += R * jt / I;
+        impactOut = vn;
+        return true;
+    }
+
+    // One physics step of h seconds for every ball.  Returns the fastest speed afterwards (m/s).  Events are logged for the referee and the sound.
+    inline float Step(Ball* balls, int n, const Geometry& g, const Cloth& cloth, float h, EventLog* log, int passes)
+    {
+        const float R = g.R; float fastest = 0.0f;
+        for (int i = 0; i < n; ++i)
+        {
+            Ball& b = balls[i];
+            if (b.state == 1)                                                // dropping into a pocket: drawn toward its centre while it falls
+            {
+                b.dropT += h; b.vy -= 9.81f * h; b.y += b.vy * h;
+                const float k = (std::min)(1.0f, h * 14.0f);
+                b.x += (g.px[b.pocket] - b.x) * k * 0.5f; b.z += (g.pz[b.pocket] - b.z) * k * 0.5f;
+                b.wx *= 0.98f; b.wz *= 0.98f; TurnBall(b, h);
+                if (b.dropT > 0.35f) b.state = 2;
+                continue;
+            }
+            if (b.state != 0) continue;
+            if (b.y > 0.0f || b.vy > 0.0f) { FlyStep(b, g, h); continue; }     // in the air (a jump shot, a bounce): no cloth friction until it lands
+            ClothStep(b, cloth, g, h);
+            b.x += b.vx * h; b.z += b.vz * h;
+            TurnBall(b, h);
+        }
+        for (int pass = 0; pass < passes; ++pass)                            // ball / ball (several passes keep a tight rack from squeezing through itself)
+            for (int i = 0; i < n; ++i)
+            {
+                if (balls[i].state != 0) continue;
+                for (int j = i + 1; j < n; ++j)
+                {
+                    if (balls[j].state != 0) continue;
+                    if (std::fabs(balls[i].y - balls[j].y) > 1.2f * R) continue;   // one is flying clear over the other
+                    float imp = 0.0f;
+                    if (BallPair(balls[i], balls[j], g, imp) && imp > 0.0f && log) log->Add(1, i, j, imp);
+                }
+            }
+        for (int i = 0; i < n; ++i)                                          // cushions, jaw tips and pockets
+        {
+            Ball& b = balls[i]; if (b.state != 0) continue;
+            for (int p = 0; p < g.pocketN && b.y < 0.5f * R; ++p)               // the pockets first: a ball whose centre is inside a capture circle falls (not one still flying)
+            {
+                const float dx = b.x - g.px[p], dz = b.z - g.pz[p];
+                if (dx * dx + dz * dz < g.pcap[p] * g.pcap[p])
+                {
+                    b.state = 1; b.pocket = p; b.dropT = 0.0f; b.y = 0.0f; b.vy = -0.4f; b.vx *= 0.35f; b.vz *= 0.35f;
+                    if (log) log->Add(3, i, p, std::sqrt(b.vx * b.vx + b.vz * b.vz));
+                    break;
+                }
+            }
+            if (b.state != 0) continue;
+            const bool flying = b.y > 0.0f || b.vy > 0.0f;
+            const bool overRail = flying && b.y > 0.045f;                    // the ball's underside is above the cushion top: it sails over the rubber (and the jaws)
+            for (int k = 0; k < g.jawN && !overRail; ++k)                    // jaw tips: small fixed circles
+            {
+                const float dx = b.x - g.jx[k], dz = b.z - g.jz[k], rr = R + g.jr, d2 = dx * dx + dz * dz;
+                if (d2 < rr * rr && d2 > 1.0e-10f)
+                {
+                    const float d = std::sqrt(d2), nx = dx / d, nz = dz / d;
+                    b.x = g.jx[k] + nx * rr; b.z = g.jz[k] + nz * rr;
+                    const float sp = CushionImpulse(b, nx, nz, g, cloth, 0.12f);
+                    if (sp > 0.0f && log) log->Add(2, i, -1, sp);
+                }
+            }
+            // straight cushions: long ones (z = +-hz) stop short of the corners and the side pockets, short ones (x = +-hx) of the corners
+            const float limX = g.hx - R, limZ = g.hz - R, ax = std::fabs(b.x), az = std::fabs(b.z);
+            if (!overRail && az > limZ && ax > g.sideHalf && ax < g.hx - g.cornerSet)
+            {
+                const float s = (b.z > 0.0f) ? 1.0f : -1.0f; b.z = s * limZ;
+                const float sp = CushionImpulse(b, 0.0f, -s, g, cloth, 0.0f); if (sp > 0.0f && log) log->Add(2, i, -1, sp);
+            }
+            if (!overRail && ax > limX && az < g.hz - g.cornerSet)
+            {
+                const float s = (b.x > 0.0f) ? 1.0f : -1.0f; b.x = s * limX;
+                const float sp = CushionImpulse(b, -s, 0.0f, g, cloth, 0.0f); if (sp > 0.0f && log) log->Add(2, i, -1, sp);
+            }
+            if (flying && (ax > g.hx + 0.5f * R || az > g.hz + 0.5f * R))    // a flying ball past the cushions: OFF THE TABLE (a foul for the referee), not into a pocket
+            {
+                b.state = 2; b.off = true; b.vx = b.vz = b.vy = 0.0f; if (log) log->Add(4, i, -1, 0.0f);
+                continue;
+            }
+            if (ax > g.hx + 0.2f || az > g.hz + 0.2f)                        // escaped through a gap: count it as the nearest pocket
+            {
+                int best = 0; float bd = 1.0e9f;
+                for (int p = 0; p < g.pocketN; ++p) { const float dx = b.x - g.px[p], dz = b.z - g.pz[p], d2 = dx * dx + dz * dz; if (d2 < bd) { bd = d2; best = p; } }
+                b.state = 1; b.pocket = best; b.dropT = 0.0f; b.y = 0.0f; b.vy = -0.4f; if (log) log->Add(3, i, best, 0.0f);
+            }
+            const float sp2 = b.vx * b.vx + b.vz * b.vz; const float sp = sp2 > 0.0f ? std::sqrt(sp2) : 0.0f; if (sp > fastest) fastest = sp;
+        }
+        return fastest;
+    }
+
+    // Advances one frame: sub-steps so that the fastest ball never moves more than a quarter of its radius in a step (a 10 m/s break is about 20 steps a frame).
+    inline void Advance(Ball* balls, int n, const Geometry& g, const Cloth& cloth, float dt, EventLog* log)
+    {
+        float fastest = 0.0f;
+        for (int i = 0; i < n; ++i) if (balls[i].state == 0) { const float s = std::sqrt(balls[i].vx * balls[i].vx + balls[i].vz * balls[i].vz); if (s > fastest) fastest = s; }
+        int steps = static_cast<int>(fastest * dt / (0.25f * g.R)) + 1;
+        if (steps > 48) steps = 48;
+        const float h = dt / static_cast<float>(steps);
+        const int passes = (fastest > 3.0f) ? 3 : (fastest > 0.5f ? 2 : 1);
+        for (int s = 0; s < steps; ++s) { const float f = Step(balls, n, g, cloth, h, log, passes); if (f > fastest) fastest = f; }
+    }
+
+    // True when nothing on the table moves any more (every ball on the cloth is below `eps` m/s with no meaningful spin and none is falling).
+    inline bool AtRest(const Ball* balls, int n, float eps = 0.004f)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const Ball& b = balls[i];
+            if (b.state == 1) return false;
+            if (b.state != 0) continue;
+            if (b.vx * b.vx + b.vz * b.vz > eps * eps) return false;
+            if (b.y > 0.0f || b.vy > 0.0f) return false;                    // still in the air
+        }
+        return true;
+    }
+
+    // The cue strike.  dir = the aim (unit, in the table plane), speed = the cue tip speed (m/s), offA = the tip's sideways offset on the ball's face (m, + = to the shooter's right),
+    // offB = its offset up the face (m, + = above centre: top spin, - = below: back spin), both measured on the face the cue sees.  Returns the cue ball's horizontal launch speed.
+    // The cue is a real stick with its butt raised by `elev` radians (0 = level, up to about 1.25 = a near-vertical masse stroke): the impulse J travels along the stick, so it also points
+    // DOWN into the slate.  The spin is the true angular impulse (contact point x J) / I.  Consequences, all from that one cross product:
+    //   * level: plain top / back / side English;  * butt raised: side English adds a spin about the horizontal axis, which makes the ball CURVE on the cloth (masse);
+    //   * the downward part drives the ball into the slate, which throws it back up with kSlateRestitution (a JUMP shot) and its friction changes the spin on the way (SlateBounce).
+    // The effective mass of the hit grows with the lever arm, so an off-centre hit launches the ball more slowly (Alciatore's cue-ball model).
+    constexpr float kCueElevation = 0.07f, kMaxCueElevation = 1.25f, kJumpMinElevation = 0.25f;     // 0.25 rad = about 14 degrees: below it the ball cannot leave the cloth
+    inline float Strike(Ball& cue, float dirx, float dirz, float speed, float offA, float offB, const Geometry& g, float elev = kCueElevation)
+    {
+        const float R = g.R, m = g.mass, M = g.cueMass, I = kInertia * m * R * R;
+        const float lim = 0.55f * R, rl = std::sqrt(offA * offA + offB * offB);
+        if (rl > lim) { const float k = lim / rl; offA *= k; offB *= k; }       // the tip cannot hit nearer the edge than that without a miscue
+        if (elev < 0.0f) elev = 0.0f; else if (elev > kMaxCueElevation) elev = kMaxCueElevation;
+        const float ce = std::cos(elev), se = std::sin(elev);
+        const float rx = dirz, rz = -dirx;                                     // the shooter's right, as seen on the screen
+        const float nx = dirx * ce, ny = -se, nz = dirz * ce;                  // unit direction of the impulse along the cue (forward and down)
+        const float ux = dirx * se, uy = ce, uz = dirz * se;                   // "up the ball's face" as the cue sees it (perpendicular to the cue, in its vertical plane)
+        const float depth = std::sqrt((std::max)(0.0f, R * R - offA * offA - offB * offB));   // how far back along the cue axis the contact point lies
+        const float px = -nx * depth + rx * offA + ux * offB, py = -ny * depth + uy * offB, pz = -nz * depth + rz * offA + uz * offB;   // contact point relative to the centre
+        const float lx = py * nz - pz * ny, ly = pz * nx - px * nz, lz = px * ny - py * nx;    // lever = contact point x impulse direction
+        const float F = 2.0f * m * speed / (1.0f + m / M + (m / I) * (lx * lx + ly * ly + lz * lz));   // impulse magnitude (N s)
+        const float squirt = 0.040f * (offA / R);                              // a little deflection AWAY from the side the tip hit
+        float dx = dirx - rx * squirt, dz = dirz - rz * squirt; const float dl = std::sqrt(dx * dx + dz * dz); dx /= dl; dz /= dl;
+        const float vh = F * ce / m;                                           // the horizontal part of the impulse launches the ball
+        cue.vx = dx * vh; cue.vz = dz * vh;
+        cue.wx = lx * F / I; cue.wy = ly * F / I; cue.wz = lz * F / I;         // top / back spin, side spin and the elevated-cue masse spin in one cross product
+        cue.y = 0.0f; cue.vy = -F * se / m;                                    // the downward part: into the slate ...
+        if (cue.vy < -1.0e-3f && elev > kJumpMinElevation)                     // only a steep stroke can throw the ball up; at a normal low cue the slate simply absorbs the downward part (no hop, even on a break)
+        {
+            SlateBounce(cue, g, kSlateRestitution, kSlateFriction);            // ... which throws the ball back up (a jump) and bites the spin on the way
+            if (cue.vy > kMaxJump) cue.vy = kMaxJump;
+        }
+        else cue.vy = 0.0f;
+        return vh;
+    }
+}
+
+//==============================================================================
+// TablePhysics: 2D table-game physics (first user: Classic Pinball).  Plain floats, no allocation, no locks: safe to call every frame from a game's update loop.
+// Documented in Docs/Physics-Example-Usage.md (chapter to be added in the docs phase).
+//
+// THE MODEL (the pieces a ball-on-a-table game needs, in generic form):
+//   * a ball is a circle in the 2D plane; the table is segments (walls, rails, gates) and fixed circles (posts, bumpers).  CircleVsSegment is the one collision
+//     primitive: closest point on the segment, unit normal out of it, penetration depth.  The caller pushes the ball out and asks DampedBounce2D for the response.
+//   * CONTACT RESPONSE: DampedBounce2D damps ONLY the normal component by the restitution and the tangential component by a separate keep factor.  That is the
+//     difference from Physics::CalculateReflection2D, which scales the WHOLE velocity by the restitution: a ball rolling along a rail keeps its tangential speed here,
+//     and a slow contact does not bounce at all (restSpeed), so a ball can rest on a surface.  A moving surface (a pivot arm) hands its own velocity to the ball.
+//   * a PIVOT ARM is a tapered arm on a hinge: rest and up angles, a constant-rate sweep in each direction (a critically damped spring - GamePhysics::SpringStep -
+//     starts too slowly to throw a ball), and the surface velocity at any point along the arm from its angular velocity.  CircleVsPivotArm is the arm's collision test.
+//   * a ONE-WAY GATE is a segment with a blocking normal: a ball on the side the normal points to collides with it, a ball on the other side passes through.
+//   * a CHARGED LAUNCHER is a 1D spring: hold to charge (charge rate), release for a launch speed lerped between a min and a max.  The caller picks the launch direction.
+//   * a TILT METER charges a nudge impulse with a cost, decays with time, and reports when the meter crosses its warn and tilt levels; the costs and levels are
+//     parameters of the meter, not constants - the policy stays with the caller.
+//   * BALL / BALL is the equal-mass impulse of BilliardPhysics::BallPair without the spin: separate the overlap, exchange the normal velocity with a restitution.
+//   * a PATH RIDER moves a body along a CurvedPath2D at speed, with a height profile (one height per path coordinate): gravity projected onto the path's slope
+//     speeds it up downhill and slows it uphill, so a weak rider rolls back off the start and a strong one runs off the end.  The caller reads the exit tangent
+//     and turns the rider's speed back into a free velocity.
+//   * a HEIGHT TRANSITION eases a body between two heights (a ramp onto a raised floor, a drop off its edge) with the precalculated ease-in-out table, so it
+//     never snaps and ends exactly on its target; a CEILING test says whether a body resting on a surface of height `h` would touch a ceiling at `ceilingH`.
+// All arm angles are degrees, measured from +x (FAST_SINCOS_DEG does the lookup, so no std::sin / std::cos runs in the step loop).
+//==============================================================================
+namespace TablePhysics
+{
+    // ---- circle vs segment ----
+    // The one collision primitive: the closest point on segment a-b to `centre`, the unit normal from the segment toward the centre, and how far the circle of
+    // `radius` overlaps the segment.  False when the circle does not touch the segment, or when its centre lies exactly on the segment (no normal exists).
+    // The caller pushes the centre out by outPenetration along outNormal, then asks DampedBounce2D for the response (the approach speed it returns is the hit strength).
+    inline bool CircleVsSegment(const PhysicsVector2D& centre, float radius, const PhysicsVector2D& a, const PhysicsVector2D& b,
+                                PhysicsVector2D& outNormal, float& outPenetration)
+    {
+        const float dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+        float t = (len2 > 0.0f) ? ((centre.x - a.x) * dx + (centre.y - a.y) * dy) / len2 : 0.0f;
+        t = (std::clamp)(t, 0.0f, 1.0f);
+        float nx = centre.x - (a.x + dx * t), ny = centre.y - (a.y + dy * t);
+        const float d2 = nx * nx + ny * ny;
+        if (d2 >= radius * radius || d2 <= 1.0e-8f) return false;
+        const float d = std::sqrt(d2);
+        outNormal.x = nx / d; outNormal.y = ny / d; outPenetration = radius - d;
+        return true;
+    }
+
+    // ---- contact response ----
+    // Reflects a 2D velocity off a surface with unit normal (nx, ny), damping ONLY the normal component by `restitution` and the tangential component by
+    // `tangentialKeep` (1 = no tangential loss; 0.9992 keeps a ball rolling along a rail almost untouched).  (surfaceVx, surfaceVy) is the velocity of the
+    // surface at the contact point (0 for a static wall; a moving arm hands its own speed to the ball).  A contact whose normal approach speed is below
+    // `restSpeed` does not bounce at all, so a ball can rest on a surface instead of jittering.  Returns the normal approach speed (0 when the ball is
+    // already separating).  Compare Physics::CalculateReflection2D, which scales the WHOLE velocity by the restitution: use this one when the tangential
+    // speed must survive the hit.
+    inline float DampedBounce2D(float& vx, float& vy, float nx, float ny, float restitution, float tangentialKeep,
+                                float surfaceVx = 0.0f, float surfaceVy = 0.0f, float restSpeed = 0.0f)
+    {
+        const float rx = vx - surfaceVx, ry = vy - surfaceVy;
+        const float vn = rx * nx + ry * ny;
+        if (vn >= 0.0f) return 0.0f;
+        const float e = (std::clamp)(restitution, 0.0f, 1.0f);
+        const float keep = (std::clamp)(tangentialKeep, 0.0f, 1.0f);
+        const float bounce = (-vn > restSpeed) ? e : 0.0f;
+        const float tx = rx - vn * nx, ty = ry - vn * ny;
+        vx = surfaceVx + tx * keep - nx * vn * bounce;
+        vy = surfaceVy + ty * keep - ny * vn * bounce;
+        return -vn;
+    }
+
+    // ---- pivot / hinge arm ----
+    // A tapered arm on a hinge: `restDeg` / `upDeg` are its travel limits (degrees, from +x), `angleDeg` its current angle, `angularVelDeg` its angular
+    // velocity in degrees / second (set by the sweep step).  `radiusBase` / `radiusTip` are the arm's half-width at the pivot and at the tip (linear taper).
+    // `driven` selects the sweep direction: true sweeps toward `upDeg`, false returns toward `restDeg`.
+    struct PivotArm2D
+    {
+        float px = 0.0f, py = 0.0f;                // pivot position
+        float length = 0.0f;                       // pivot to tip
+        float restDeg = 0.0f, upDeg = 0.0f;        // travel limits, degrees
+        float angleDeg = 0.0f;                     // current angle, degrees
+        float angularVelDeg = 0.0f;                // degrees / second (signed, set by PivotSweepStep)
+        float radiusBase = 0.0f, radiusTip = 0.0f; // arm half-width at the pivot and at the tip
+        bool driven = false;                       // true = sweeping toward upDeg, false = returning toward restDeg
+    };
+
+    // Sweeps the arm toward its up angle (driven) or back toward its rest angle at a CONSTANT rate (degrees / second) - full speed at once, unlike a
+    // critically damped spring (GamePhysics::SpringStep), so the arm can throw a ball.  Sets angularVelDeg from the angle actually moved (0 at a limit).
+    inline void PivotSweepStep(PivotArm2D& arm, float dt, float upRateDeg, float downRateDeg)
+    {
+        if (dt <= 0.0f) { arm.angularVelDeg = 0.0f; return; }
+        const float target = arm.driven ? arm.upDeg : arm.restDeg;
+        const float rate = arm.driven ? upRateDeg : downRateDeg;
+        const float before = arm.angleDeg;
+        if (arm.angleDeg < target) arm.angleDeg = (std::min)(target, arm.angleDeg + rate * dt);
+        else if (arm.angleDeg > target) arm.angleDeg = (std::max)(target, arm.angleDeg - rate * dt);
+        arm.angularVelDeg = (arm.angleDeg - before) / dt;
+    }
+
+    // The surface velocity of the arm at fraction `t` along it (0 = pivot, 1 = tip), in units / second: the arm's angular velocity times the radius there,
+    // perpendicular to the arm.  Feed the contact fraction from CircleVsPivotArm so the ball is hit with the speed of the face it actually touched.
+    inline void PivotSurfaceVelocity(const PivotArm2D& arm, float t, float& outVx, float& outVy)
+    {
+        float s = 0.0f, c = 0.0f;
+        FAST_SINCOS_DEG(arm.angleDeg, s, c);
+        const float wr = arm.angularVelDeg * 0.01745329252f, r = arm.length * (std::clamp)(t, 0.0f, 1.0f);
+        outVx = -s * r * wr; outVy = c * r * wr;
+    }
+
+    // Circle vs the (tapered) arm: the closest point on the arm's centreline, with the arm's half-width lerped from radiusBase to radiusTip there, plus the
+    // circle's radius.  False when not touching, when the arm has no length, or when the centre lies exactly on the centreline.  outT is the fraction along
+    // the arm of the contact (0 pivot, 1 tip) - pass it to PivotSurfaceVelocity for the surface speed at the hit, then to DampedBounce2D as the surface velocity.
+    inline bool CircleVsPivotArm(float cx, float cy, float radius, const PivotArm2D& arm,
+                                 float& outNx, float& outNy, float& outPenetration, float& outT)
+    {
+        if (arm.length <= 0.0f) return false;
+        float s = 0.0f, c = 0.0f;
+        FAST_SINCOS_DEG(arm.angleDeg, s, c);
+        float t = ((cx - arm.px) * c + (cy - arm.py) * s) / arm.length;
+        t = (std::clamp)(t, 0.0f, 1.0f);
+        const float qx = arm.px + c * arm.length * t, qy = arm.py + s * arm.length * t;
+        const float rad = arm.radiusBase + (arm.radiusTip - arm.radiusBase) * t + radius;
+        float nx = cx - qx, ny = cy - qy;
+        const float d2 = nx * nx + ny * ny;
+        if (d2 >= rad * rad || d2 <= 1.0e-8f) return false;
+        const float d = std::sqrt(d2);
+        outNx = nx / d; outNy = ny / d; outPenetration = rad - d; outT = t;
+        return true;
+    }
+
+    // ---- one-way gate ----
+    // A segment with a pass direction: `blockNx` / `blockNy` is the unit normal pointing toward the side the segment BLOCKS from.  A circle on that side
+    // collides with it (resolve with CircleVsSegment + DampedBounce2D); a circle on the other side passes through untouched.  A ball that has already
+    // passed can never come back through the gate.
+    struct OneWaySegment2D
+    {
+        float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;   // endpoints
+        float blockNx = 0.0f, blockNy = 0.0f;               // unit normal toward the blocked side
+    };
+
+    // Circle vs a one-way gate: false when the circle is on the pass side (it goes through), otherwise the same test as CircleVsSegment.
+    inline bool CircleVsOneWaySegment(float cx, float cy, float radius, const OneWaySegment2D& gate,
+                                      float& outNx, float& outNy, float& outPenetration)
+    {
+        if ((cx - gate.ax) * gate.blockNx + (cy - gate.ay) * gate.blockNy < 0.0f) return false;
+        PhysicsVector2D n; float pen = 0.0f;
+        if (!CircleVsSegment(PhysicsVector2D(cx, cy), radius, PhysicsVector2D(gate.ax, gate.ay), PhysicsVector2D(gate.bx, gate.by), n, pen)) return false;
+        outNx = n.x; outNy = n.y; outPenetration = pen;
+        return true;
+    }
+
+    // ---- charged spring launcher ----
+    // A 1D launcher: hold to charge, release to fire.  `chargeRate` is the charge gained per second held; the launch speed is `minSpeed` at charge 0
+    // and `maxSpeed` at charge 1.  The caller picks the launch direction and applies the speed along it.
+    struct ChargedLauncher1D
+    {
+        float charge = 0.0f;                   // 0..1
+        float chargeRate = 1.0f;               // charge gained per second held
+        float minSpeed = 0.0f, maxSpeed = 0.0f; // launch speed at charge 0 and 1
+    };
+
+    // One step of charging while `held` (no charge accumulates when released - the release itself is LauncherRelease, called by the caller).
+    inline void LauncherChargeStep(ChargedLauncher1D& l, bool held, float dt)
+    {
+        if (!held || dt <= 0.0f) return;
+        l.charge = (std::min)(1.0f, l.charge + l.chargeRate * dt);
+    }
+
+    // The launch speed for the current charge (minSpeed + (maxSpeed - minSpeed) * charge), then the charge resets to 0.
+    inline float LauncherRelease(ChargedLauncher1D& l)
+    {
+        const float speed = l.minSpeed + (l.maxSpeed - l.minSpeed) * (std::clamp)(l.charge, 0.0f, 1.0f);
+        l.charge = 0.0f;
+        return speed;
+    }
+
+    // ---- nudge impulse + tilt meter ----
+    // A nudge is an impulse along (dx, dy) of `strength`, charged against a meter that decays with time.  The costs, the decay, and the warn / tilt levels
+    // are parameters of the meter - the policy (what a nudge costs, when the machine warns, when it tilts) stays with the caller.
+    struct TiltMeter
+    {
+        float meter = 0.0f;            // 0..tiltLevel (1 = tilt, by convention)
+        float decayPerSec = 0.0f;      // meter lost per second
+        float warnLevel = 0.6f;        // above this the machine warns (while not tilted)
+        float tiltLevel = 1.0f;        // at or above this the machine tilts
+        bool tilted = false;
+    };
+
+    // The meter fades toward 0 (never below it; a tilted machine stays tilted until the caller clears it).
+    inline void TiltMeterDecay(TiltMeter& m, float dt)
+    {
+        if (dt <= 0.0f) return;
+        m.meter = (std::max)(0.0f, m.meter - m.decayPerSec * dt);
+    }
+
+    // Charges the meter by `cost`.  Returns true only when this nudge just tilted the machine (sets tilted); the caller reads TiltMeterWarns for the warning.
+    inline bool TiltMeterAdd(TiltMeter& m, float cost)
+    {
+        if (m.tilted) return false;
+        m.meter += cost;
+        if (m.meter < m.tiltLevel) return false;
+        m.tilted = true;
+        return true;
+    }
+
+    // True when the meter is past its warn level but the machine has not tilted yet.
+    inline bool TiltMeterWarns(const TiltMeter& m) { return !m.tilted && m.meter > m.warnLevel; }
+
+    // The nudge impulse itself: adds (dx, dy) * strength to a 2D velocity.  (dx, dy) need not be unit - the strength scales with it.
+    inline void ApplyNudge2D(float& vx, float& vy, float dx, float dy, float strength)
+    {
+        vx += dx * strength; vy += dy * strength;
+    }
+
+    // ---- ball vs ball (2D) ----
+    // Two equal-mass discs in the 2D plane.  The normal impulse is the same equal-mass model as BilliardPhysics::BallPair, without the spin: separate any
+    // overlap, then exchange the normal velocity with restitution `e` (1 = perfectly elastic).  No tangential friction, no spin transfer - a table game
+    // that needs those uses BilliardPhysics.  Returns the approach speed along the line of centres (0 when not touching or already separating).
+    struct Disc2D
+    {
+        float x = 0.0f, y = 0.0f;      // centre
+        float vx = 0.0f, vy = 0.0f;    // velocity
+    };
+
+    inline float BallPair2D(Disc2D& a, Disc2D& b, float radius, float restitution)
+    {
+        float nx = b.x - a.x, ny = b.y - a.y;
+        const float d2 = nx * nx + ny * ny, dMax = 2.0f * radius;
+        if (d2 >= dMax * dMax || d2 <= 1.0e-8f) return 0.0f;
+        const float d = std::sqrt(d2);
+        nx /= d; ny /= d;
+        const float push = (dMax - d) * 0.5f;                  // separate the overlap half each
+        a.x -= nx * push; a.y -= ny * push; b.x += nx * push; b.y += ny * push;
+        const float vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (vn >= 0.0f) return 0.0f;                           // separating: only the overlap was fixed
+        const float e = (std::clamp)(restitution, 0.0f, 1.0f);
+        const float j = -(1.0f + e) * 0.5f * vn;                // equal masses: each takes half the impulse
+        a.vx -= nx * j; a.vy -= ny * j; b.vx += nx * j; b.vy += ny * j;
+        return -vn;
+    }
+
+    // ---- path rider ----
+    // A body riding a CurvedPath2D at speed, with a height profile: `heights` holds one height per path coordinate (path.coordinates.size() entries;
+    // pass nullptr for a flat path).  Gravity projected onto the path's slope speeds the rider up downhill and slows it uphill, so a weak rider rolls
+    // back off the start and a strong one runs off the end - the crest behaviour falls out of the height profile, it is not a special case.
+    // NOTE for the caller: CreateCurvedPath2D appends the raw control points after its samples, so heights must be built against path.coordinates.size(),
+    // not against the sampling resolution; or build the path by AddPoint-ing the samples directly.
+    struct PathRider2D
+    {
+        float dist = 0.0f;   // distance along the path from its start
+        float speed = 0.0f;  // units / second along the path (positive = forward)
+    };
+
+    // Which segment of the path holds `dist` (segment i runs from coordinates[i-1] to coordinates[i]); outFrac is the fraction along it, outSegLen its length.
+    // -1 when the path has fewer than two points or no length.  The walk is linear in the point count - paths are short (tens of points), so this stays cheap at 600 Hz.
+    inline int PathSegmentAtDistance(const CurvedPath2D& path, float dist, float& outFrac, float& outSegLen)
+    {
+        const size_t n = path.coordinates.size();
+        if (n < 2 || path.totalLength <= 0.0f) { outFrac = 0.0f; outSegLen = 0.0f; return -1; }
+        dist = (std::clamp)(dist, 0.0f, path.totalLength);
+        float walked = 0.0f;
+        for (size_t i = 1; i < n; ++i)
+        {
+            const PhysicsVector2D seg = path.coordinates[i] - path.coordinates[i - 1];
+            const float len = seg.Magnitude();
+            if (len <= 0.0f) continue;
+            if (walked + len >= dist)
+            {
+                outSegLen = len; outFrac = (dist - walked) / len;
+                return static_cast<int>(i);
+            }
+            walked += len;
+        }
+        outSegLen = 0.0f; outFrac = 1.0f;
+        return static_cast<int>(n - 1);
+    }
+
+    // Samples a point on the path at arc-length distance `dist`: position, height (lerped from `heights`, one per path coordinate; nullptr = flat) and the
+    // unit tangent there.  The caller uses it every step to place the riding body, and at an exit to read the tangent it leaves along.
+    inline void PathPointAtDistance(const CurvedPath2D& path, const float* heights, float dist,
+                                    float& outX, float& outY, float& outH, float& outTx, float& outTy)
+    {
+        const size_t n = path.coordinates.size();
+        if (n == 0) { outX = outY = outH = 0.0f; outTx = 1.0f; outTy = 0.0f; return; }
+        if (n == 1) { outX = path.coordinates[0].x; outY = path.coordinates[0].y; outH = heights ? heights[0] : 0.0f; outTx = 1.0f; outTy = 0.0f; return; }
+        float frac = 0.0f, segLen = 0.0f;
+        const int i = PathSegmentAtDistance(path, dist, frac, segLen);
+        if (i < 1) { outX = path.coordinates[0].x; outY = path.coordinates[0].y; outH = heights ? heights[0] : 0.0f; outTx = 1.0f; outTy = 0.0f; return; }
+        const PhysicsVector2D& p0 = path.coordinates[static_cast<size_t>(i) - 1];
+        const PhysicsVector2D& p1 = path.coordinates[static_cast<size_t>(i)];
+        outX = p0.x + (p1.x - p0.x) * frac; outY = p0.y + (p1.y - p0.y) * frac;
+        outH = heights ? heights[static_cast<size_t>(i) - 1] + (heights[static_cast<size_t>(i)] - heights[static_cast<size_t>(i) - 1]) * frac : 0.0f;
+        if (segLen > 0.0f) { outTx = (p1.x - p0.x) / segLen; outTy = (p1.y - p0.y) / segLen; }
+        else { outTx = 1.0f; outTy = 0.0f; }
+    }
+
+    // One step of the rider along `path` under gravity projected onto the height profile (dv/dt = -gravity * dh/ds): climbing slows the rider, falling
+    // speeds it up.  Returns 0 while riding, +1 when the rider reaches the end of the path, -1 when it rolls back off the start.  On an exit the rider
+    // is left at the endpoint (dist clamped); the caller reads the exit tangent with PathPointAtDistance and turns the rider's speed back into a free
+    // velocity.  A minimum speed over a crest, if the game wants one, is the caller's policy (clamp rider.speed after the step) - not part of the rider.
+    inline int PathRiderStep(PathRider2D& rider, const CurvedPath2D& path, const float* heights, float gravity, float dt)
+    {
+        const size_t n = path.coordinates.size();
+        if (n < 2 || path.totalLength <= 0.0f || dt <= 0.0f) return 0;
+        rider.dist = (std::clamp)(rider.dist, 0.0f, path.totalLength);
+        if (heights && gravity != 0.0f)
+        {
+            float frac = 0.0f, segLen = 0.0f;
+            const int i = PathSegmentAtDistance(path, rider.dist, frac, segLen);
+            if (i >= 1 && segLen > 0.0f)
+            {
+                const float slope = (heights[static_cast<size_t>(i)] - heights[static_cast<size_t>(i) - 1]) / segLen;
+                rider.speed -= gravity * slope * dt;
+            }
+        }
+        rider.dist += rider.speed * dt;
+        if (rider.dist >= path.totalLength) { rider.dist = path.totalLength; return 1; }
+        if (rider.dist <= 0.0f) { rider.dist = 0.0f; return -1; }
+        return 0;
+    }
+
+    // ---- height transitions and ceilings (raised levels / upper floors) ----
+    // A body moving between two heights (a ramp onto a raised floor, a drop off its edge) eases from `from` to `target` over `dur` seconds with the
+    // precalculated ease-in-out table (FAST_EASE_IN_OUT), so the height never snaps and ends exactly on its target.  The caller starts the transition
+    // once (on the level change) and steps it every frame until it settles; stepping a settled transition just returns the target.  Heights are
+    // surface heights under the body (its centre is height + radius), never a snap: from and target differ by the step the body is climbing or dropping.
+    struct HeightTransition
+    {
+        float from = 0.0f, target = 0.0f;  // start / end surface heights
+        float t = 1.0f;                    // elapsed fraction 0..1 (1 = settled, exactly on target)
+        float dur = 0.45f;                 // seconds for the whole ease
+    };
+
+    // Starts (or restarts) a transition.  from == target settles at once - no step runs.
+    inline void HeightTransitionStart(HeightTransition& tr, float from, float target, float dur = 0.45f)
+    {
+        tr.from = from; tr.target = target; tr.dur = (dur > 0.0f) ? dur : 0.45f;
+        tr.t = (from == target) ? 1.0f : 0.0f;
+    }
+
+    // One step of the transition: advances the elapsed fraction by dt and returns the eased height.  Never overshoots the target; at t = 1 the
+    // returned height is exactly the target and stays there.  A non-positive dt returns the current eased height without advancing.
+    inline float HeightTransitionStep(HeightTransition& tr, float dt)
+    {
+        if (tr.t >= 1.0f) return tr.target;
+        if (dt <= 0.0f) return FAST_EASE_IN_OUT(tr.from, tr.target, tr.t);
+        tr.t = (std::min)(1.0f, tr.t + dt / tr.dur);
+        return FAST_EASE_IN_OUT(tr.from, tr.target, tr.t);
+    }
+
+    // True when the transition has run out (t = 1): the height is exactly the target.
+    inline bool HeightTransitionSettled(const HeightTransition& tr) { return tr.t >= 1.0f; }
+
+    // True when a body resting on a surface of height `h` would touch a ceiling at `ceilingH`: its centre is h + radius, its top h + 2 * radius.
+    // A body on the lower playfield (h = 0) under a floor at 6 with radius 1.4 clears it (top 2.8 < 6); a body riding a ramp under that floor
+    // touches it once its ramp height passes ceilingH - 2 * radius.  The caller decides what to do about it (transfer, block, ignore).
+    inline bool CeilingIntersects(float h, float radius, float ceilingH)
+    {
+        return h + 2.0f * radius > ceilingH;
+    }
+}

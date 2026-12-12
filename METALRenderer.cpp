@@ -1135,6 +1135,7 @@ void MetalRenderer::DestroyMetalTexture(MetalTexture& tex)
 
 bool MetalRenderer::LoadTexture(int textureId, const std::wstring& filename, bool is2D)
 {
+    LoadTrack::Note(is2D ? LoadTrack::kImage2D : LoadTrack::kTexture3D, filename);   // loading-screen registry
     const int maxIdx = is2D ? MAX_TEXTURE_BUFFERS : MAX_TEXTURE_BUFFERS_3D;
     if (textureId < 0 || textureId >= maxIdx)
     {
@@ -2810,23 +2811,47 @@ bool MetalRenderer::CreateRenderAngleResources()
         const std::string src =
             "#include <metal_stdlib>\n"
             "using namespace metal;\n"
-            "#define ANGLE " + std::to_string(m_angle) + "\n"
+            "#define ANGLE " + std::to_string(m_angle & 3) + "\n"
             "struct AngleVOut { float4 pos [[position]]; };\n"
             "vertex AngleVOut angleVS(uint vid [[vertex_id]])\n"
             "{\n"
             "    float2 uv = float2(float((vid << 1) & 2), float(vid & 2));\n"
             "    AngleVOut o; o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); return o;\n"
             "}\n"
-            "fragment float4 angleFS(AngleVOut in [[stage_in]], texture2d<float> canvas [[texture(0)]])\n"
+            // rect = the picture rectangle in window pixels (x, y, w, h); w <= 0 = the unscaled exact copy
+            "fragment float4 angleFS(AngleVOut in [[stage_in]], texture2d<float> canvas [[texture(0)]], constant float4& rect [[buffer(0)]])\n"
             "{\n"
             "    int cw = int(canvas.get_width()), ch = int(canvas.get_height());\n"
-            "    int2 p = int2(in.pos.xy);\n"
+            "    if (rect.z > 0.0)\n"                                           // BASE RESOLUTION: letterboxed bilinear scale (4 reads)
+            "    {\n"
+            "        float2 uv = (in.pos.xy - rect.xy) / rect.zw;\n"
+            "        if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return float4(0.0, 0.0, 0.0, 1.0);\n"
+            "#if ANGLE == 1\n"
+            "        float2 st = float2(uv.y, 1.0 - uv.x);\n"
+            "#elif ANGLE == 2\n"
+            "        float2 st = float2(1.0 - uv.x, 1.0 - uv.y);\n"
+            "#elif ANGLE == 3\n"
+            "        float2 st = float2(1.0 - uv.y, uv.x);\n"
+            "#else\n"
+            "        float2 st = uv;\n"
+            "#endif\n"
+            "        float2 q = st * float2(float(cw), float(ch)) - 0.5;\n"
+            "        int2 q0 = int2(floor(q)); float2 f = q - float2(q0);\n"
+            "        int2 mx = int2(cw - 1, ch - 1);\n"
+            "        int2 a = clamp(q0, int2(0), mx), b = clamp(q0 + 1, int2(0), mx);\n"
+            "        float4 c00 = canvas.read(uint2(a.x, a.y)), c10 = canvas.read(uint2(b.x, a.y));\n"
+            "        float4 c01 = canvas.read(uint2(a.x, b.y)), c11 = canvas.read(uint2(b.x, b.y));\n"
+            "        return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);\n"
+            "    }\n"
+            "    int2 p = int2(in.pos.xy);\n"                                    // exact 1:1 copy, rotated by ANGLE (0 = plain copy)
             "#if ANGLE == 1\n"
             "    int2 c = int2(p.y, ch - 1 - p.x);\n"                            // 90 CW : canvas top -> window right
             "#elif ANGLE == 2\n"
             "    int2 c = int2(cw - 1 - p.x, ch - 1 - p.y);\n"
-            "#else\n"
+            "#elif ANGLE == 3\n"
             "    int2 c = int2(cw - 1 - p.y, p.x);\n"                            // 270 CW: canvas top -> window left
+            "#else\n"
+            "    int2 c = p;\n"
             "#endif\n"
             "    return canvas.read(uint2(c));\n"
             "}\n";
@@ -2863,7 +2888,7 @@ bool MetalRenderer::CreateRenderAngleResources()
 
     debug.logLevelMessage(LogLevel::LOG_ERROR, L"[MetalRenderer] Render Angle resources unavailable - rendering unrotated.");
     ReleaseRenderAngleResources();
-    m_angle = RenderAngle::Latch(0);
+    m_angle = RenderAngle::Disable();                                           // no canvas: angle AND base resolution off for this run
     ApplyRenderAngleSize(m_anglePhysW, m_anglePhysH);                           // back to the physical size
     return false;
 }
@@ -2883,6 +2908,11 @@ void MetalRenderer::EncodeRenderAngle(void* commandBuffer, void* drawableTexture
     if (!enc) return;
     enc->setRenderPipelineState(static_cast<MTL::RenderPipelineState*>(m_anglePipeline));
     enc->setFragmentTexture(static_cast<MTL::Texture*>(m_angleCanvas), 0);
+    {   // base resolution: the letterboxed picture rectangle in drawable pixels (w = 0: the unscaled exact copy).  Same maths as RenderAngle::GetLayout.
+        const RenderAngle::Layout lay = RenderAngle::GetLayout(static_cast<int>(m_anglePhysW), static_cast<int>(m_anglePhysH), m_angle);
+        const float rect[4] = { static_cast<float>(lay.rectX), static_cast<float>(lay.rectY), lay.scaled ? static_cast<float>(lay.rectW) : 0.0f, static_cast<float>(lay.rectH) };
+        enc->setFragmentBytes(rect, sizeof(rect), 0);
+    }
     enc->drawPrimitives(MTL::PrimitiveTypeTriangle, NS::UInteger(0), NS::UInteger(3));
     enc->endEncoding();
 }
@@ -2894,7 +2924,7 @@ void MetalRenderer::ApplyRenderAngleChange()
 {
     if (m_anglePhysW == 0 || m_anglePhysH == 0) return;
     WaitForGPUToFinish();
-    m_angle = RenderAngle::Get();
+    m_angle = RenderAngle::Mode();                                              // angle + base-resolution bit
     ReleaseRenderAngleResources();
     ApplyRenderAngleSize(m_anglePhysW, m_anglePhysH);
     CreateDepthResources();                                                     // depth + MSAA + canvas (CreateRenderAngleResources)

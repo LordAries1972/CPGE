@@ -3018,7 +3018,7 @@ HRESULT DX12Renderer::AcquireFrameBuffer(UINT i)
     if (FAILED(hr))
     {
         debug.logDebugMessage(LogLevel::LOG_ERROR, L"DX12Renderer: Render Angle canvas %ux%u failed (0x%08X) - rendering unrotated.", cw, ch, hr);
-        m_angle = RenderAngle::Latch(0);
+        m_angle = RenderAngle::Disable();                                   // no canvas: angle AND base resolution off for this run
         fc.renderTarget = fc.swapBuffer;
         return S_OK;
     }
@@ -3063,15 +3063,22 @@ bool DX12Renderer::CreateRenderAnglePipeline()
     range.BaseShaderRegister                = 0;
     range.OffsetInDescriptorsFromTableStart = 0;
 
-    D3D12_ROOT_PARAMETER rootParam = {};
-    rootParam.ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    rootParam.DescriptorTable.NumDescriptorRanges = 1;
-    rootParam.DescriptorTable.pDescriptorRanges   = &range;
-    rootParam.ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+    // Parameter 0: the canvas SRV.  Parameter 1: four root constants (b0) = the picture rectangle for the base-resolution scale
+    // (x, y, w, h in window pixels; w = 0 means "unscaled exact copy").  Root constants change per frame / per resize with no PSO rebuild.
+    D3D12_ROOT_PARAMETER rootParam[2] = {};
+    rootParam[0].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParam[0].DescriptorTable.NumDescriptorRanges = 1;
+    rootParam[0].DescriptorTable.pDescriptorRanges   = &range;
+    rootParam[0].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParam[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParam[1].Constants.ShaderRegister            = 0;
+    rootParam[1].Constants.RegisterSpace             = 0;
+    rootParam[1].Constants.Num32BitValues            = 4;
+    rootParam[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc = {};
-    rsDesc.NumParameters = 1;
-    rsDesc.pParameters   = &rootParam;
+    rsDesc.NumParameters = 2;
+    rsDesc.pParameters   = rootParam;
     rsDesc.Flags         = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
                            D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
                            D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
@@ -3090,20 +3097,44 @@ bool DX12Renderer::CreateRenderAnglePipeline()
         "}\n";
     static const char kPS[] =
         "Texture2D<float4> canvasTex : register(t0);\n"
+        "cbuffer PictureRect : register(b0) { float4 rect; };\n"
         "float4 main(float4 pos : SV_Position) : SV_Target\n"
         "{\n"
         "    uint cw, ch; canvasTex.GetDimensions(cw, ch);\n"
+        "    if (rect.z > 0.0)\n"
+        "    {\n"
+        "        float2 uv = (pos.xy - rect.xy) / rect.zw;\n"
+        "        if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return float4(0.0, 0.0, 0.0, 1.0);\n"
+        "#if ANGLE == 1\n"
+        "        float2 st = float2(uv.y, 1.0 - uv.x);\n"
+        "#elif ANGLE == 2\n"
+        "        float2 st = float2(1.0 - uv.x, 1.0 - uv.y);\n"
+        "#elif ANGLE == 3\n"
+        "        float2 st = float2(1.0 - uv.y, uv.x);\n"
+        "#else\n"
+        "        float2 st = uv;\n"
+        "#endif\n"
+        "        float2 q = st * float2((float)cw, (float)ch) - 0.5;\n"
+        "        int2 q0 = (int2)floor(q); float2 f = q - (float2)q0;\n"
+        "        int2 mx = int2((int)cw - 1, (int)ch - 1);\n"
+        "        int2 a = clamp(q0, int2(0, 0), mx), b = clamp(q0 + 1, int2(0, 0), mx);\n"
+        "        float4 c00 = canvasTex.Load(int3(a.x, a.y, 0)), c10 = canvasTex.Load(int3(b.x, a.y, 0));\n"
+        "        float4 c01 = canvasTex.Load(int3(a.x, b.y, 0)), c11 = canvasTex.Load(int3(b.x, b.y, 0));\n"
+        "        return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);\n"
+        "    }\n"
         "    int2 p = int2(pos.xy);\n"
         "#if ANGLE == 1\n"
         "    int2 c = int2(p.y, (int)ch - 1 - p.x);\n"
         "#elif ANGLE == 2\n"
         "    int2 c = int2((int)cw - 1 - p.x, (int)ch - 1 - p.y);\n"
-        "#else\n"
+        "#elif ANGLE == 3\n"
         "    int2 c = int2((int)cw - 1 - p.y, p.x);\n"
+        "#else\n"
+        "    int2 c = p;\n"
         "#endif\n"
         "    return canvasTex.Load(int3(c, 0));\n"
         "}\n";
-    char angleText[2] = { static_cast<char>('0' + m_angle), 0 };
+    char angleText[2] = { static_cast<char>('0' + (m_angle & 3)), 0 };
     const D3D_SHADER_MACRO defines[] = { { "ANGLE", angleText }, { nullptr, nullptr } };
 
     ComPtr<ID3DBlob> vsBlob, psBlob;
@@ -3174,7 +3205,7 @@ void DX12Renderer::ApplyRenderAngleChange()
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     if (FAILED(m_swapChain->GetDesc1(&sd)) || sd.Width == 0 || sd.Height == 0) return;
     WaitForGPUToFinish();
-    m_angle = RenderAngle::Get();
+    m_angle = RenderAngle::Mode();                                              // angle + base-resolution bit
     m_anglePSO.Reset();
     m_angleRS.Reset();
     m_angleCanvasW = m_angleCanvasH = 0;
@@ -3226,6 +3257,11 @@ void DX12Renderer::PresentRenderAngle()
     ID3D12DescriptorHeap* heaps[] = { m_cbvSrvUavHeap.heap.Get() };
     m_commandList->SetDescriptorHeaps(1, heaps);
     m_commandList->SetGraphicsRootDescriptorTable(0, m_angleSrv[m_frameIndex]);
+    {   // base resolution: the letterboxed picture rectangle (w = 0: the unscaled exact copy).  Window pixels, same maths as RenderAngle::GetLayout.
+        const RenderAngle::Layout lay = RenderAngle::GetLayout(static_cast<int>(m_anglePresentW), static_cast<int>(m_anglePresentH), m_angle);
+        const float rect[4] = { static_cast<float>(lay.rectX), static_cast<float>(lay.rectY), lay.scaled ? static_cast<float>(lay.rectW) : 0.0f, static_cast<float>(lay.rectH) };
+        m_commandList->SetGraphicsRoot32BitConstants(1, 4, rect, 0);
+    }
     m_commandList->RSSetViewports(1, &vp);
     m_commandList->RSSetScissorRects(1, &scissor);
     m_commandList->OMSetRenderTargets(1, &m_angleSwapRtv[m_frameIndex], FALSE, nullptr);
@@ -4467,6 +4503,7 @@ void DX12Renderer::Cleanup() {
 // Load Texture for DirectX 12 (2D and 3D)
 //-----------------------------------------
 bool DX12Renderer::LoadTexture(int textureIndex, const std::wstring& filename, bool is2D) {
+    LoadTrack::Note(is2D ? LoadTrack::kImage2D : LoadTrack::kTexture3D, filename);   // loading-screen registry
 #if defined(_DEBUG_DX12RENDERER_) && defined(_DEBUG)
     debug.logDebugMessage(LogLevel::LOG_INFO, L"DX12Renderer: Loading texture %d from file: %s (2D: %s)",
         textureIndex, filename.c_str(), is2D ? L"Yes" : L"No");
@@ -6113,6 +6150,40 @@ bool DX12Renderer::Place2DBlitObjectToQueue(BlitObj2DIndexType iIndex, BlitPhase
 //-----------------------------------------
 // Draw Texture for DirectX 12
 //-----------------------------------------
+// Perspective texture quad (Direct2D 1.1): the bitmap part is drawn into a square which a projective
+// transform maps onto the screen quad.
+bool DX12Renderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    Gpu2DFlush();                                                   // keep painter's order
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_d2dTextures[textureId]) return false;
+    ID2D1DeviceContext* dc = m_d2dContext.Get();
+    if (!dc) return false;
+    float m[8];
+    QuadHomography(quad, m);
+    constexpr float kS = 256.0f;                                    // size of the intermediate square
+    D2D1_MATRIX_4X4_F p = {};
+    p._11 = m[0] / kS; p._12 = m[3] / kS; p._14 = m[6] / kS;
+    p._21 = m[1] / kS; p._22 = m[4] / kS; p._24 = m[7] / kS;
+    p._33 = 1.0f;
+    p._41 = m[2];      p._42 = m[5];      p._44 = 1.0f;
+    const D2D1_SIZE_F sz = m_d2dTextures[textureId]->GetSize();
+    const D2D1_RECT_F dst = D2D1::RectF(0.0f, 0.0f, kS, kS);
+    const D2D1_RECT_F src = D2D1::RectF(u0 * sz.width, v0 * sz.height, u1 * sz.width, v1 * sz.height);
+    const D2D1_ANTIALIAS_MODE aa = dc->GetAntialiasMode();
+    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);              // no hairline seams between neighbouring tiles
+    dc->DrawBitmap(m_d2dTextures[textureId].Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, &p);
+    dc->SetAntialiasMode(aa);
+    return true;
+}
+
+bool DX12Renderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    const std::filesystem::path file = AssetsDir / assetName;
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) return false;
+    return LoadTexture(slot, file.wstring(), true);
+}
+
 void DX12Renderer::DrawTexture(int textureIndex, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) {
     Gpu2DFlush();                                                            // keep painter's order with any queued GPU shapes
 #if defined(_DEBUG_DX12RENDERER_) && defined(_DEBUG)
@@ -7073,9 +7144,10 @@ bool DX12Renderer::SetFullScreen(void)
         Clean2DTextures();
 
         // Release DX12 back-buffer resources held by frame contexts
-        for (UINT i = 0; i < FrameCount; ++i)
+        for (UINT i = 0; i < FrameCount; ++i) {
             m_frameContexts[i].renderTarget.Reset();
             m_frameContexts[i].swapBuffer.Reset();                              // Render Angle: real swap-chain buffer ref
+        }
         m_depthStencilBuffer.Reset();
 
         WaitForGPUToFinish();
@@ -7288,9 +7360,10 @@ bool DX12Renderer::SetFullExclusive(uint32_t width, uint32_t height)
         }
         Clean2DTextures();
 
-        for (UINT i = 0; i < FrameCount; ++i)
+        for (UINT i = 0; i < FrameCount; ++i) {
             m_frameContexts[i].renderTarget.Reset();
             m_frameContexts[i].swapBuffer.Reset();                              // Render Angle: real swap-chain buffer ref
+        }
         m_depthStencilBuffer.Reset();
 
         WaitForGPUToFinish();
@@ -7495,9 +7568,10 @@ bool DX12Renderer::SetWindowedScreen(void)
         Clean2DTextures();
 
         // Release DX12 back-buffer and depth resources
-        for (UINT i = 0; i < FrameCount; ++i)
+        for (UINT i = 0; i < FrameCount; ++i) {
             m_frameContexts[i].renderTarget.Reset();
             m_frameContexts[i].swapBuffer.Reset();                              // Render Angle: real swap-chain buffer ref
+        }
         m_depthStencilBuffer.Reset();
 
         WaitForGPUToFinish();
@@ -7713,9 +7787,10 @@ bool DX12Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
                 m_pixelBrush.Reset();
                 m_generalBrush.Reset();
 
-                for (UINT i = 0; i < FrameCount; ++i)
+                for (UINT i = 0; i < FrameCount; ++i) {
                     m_frameContexts[i].renderTarget.Reset();
                     m_frameContexts[i].swapBuffer.Reset();                              // Render Angle: real swap-chain buffer ref
+                }
                 m_depthStencilBuffer.Reset();
 
                 WaitForGPUToFinish();

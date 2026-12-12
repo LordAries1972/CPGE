@@ -156,6 +156,10 @@ namespace SoundSystem {
         };
         void RegisterBankSoundsAsync(std::vector<BankSoundDef> defs);
         bool IsBankLoadingDone() const { return !m_bankLoading.load(std::memory_order_acquire); }   // true when no batch is loading (also when none was ever started)
+        int  BankLoadedCount() const { return m_bankDone.load(std::memory_order_acquire); }        // entries of the current batch processed so far
+        int  BankLoadTotal() const { return m_bankTotal.load(std::memory_order_acquire); }         // entries in the current batch (0 = none started)
+        // File the loader worker is on right now (for the loading screen); copied under a tiny lock, so call it once per frame, not per sample.
+        std::wstring BankLoadCurrent() const { std::lock_guard<std::mutex> lk(m_bankCurMx); return m_bankCur; }
         void WaitForBankLoad();                                 // blocks until the current batch is in (use at shut-down or a loading screen, not in the frame loop)
         void UpdateBankSounds();                                // cuts samples that ran past maxPlayMs; the playback thread calls it ten times a second
 
@@ -236,6 +240,8 @@ namespace SoundSystem {
         std::vector<BankSound> m_bank;
         std::thread m_bankLoader;                               // RegisterBankSoundsAsync's worker
         std::atomic<bool> m_bankLoading{ false };               // a batch is being loaded
+        mutable std::mutex m_bankCurMx; std::wstring m_bankCur;   // name of the file being decoded (BankLoadCurrent)
+        std::atomic<int> m_bankDone{ 0 }, m_bankTotal{ 0 };     // loading-screen progress for that batch
         std::atomic<bool> m_bankAbort{ false };                 // CleanUp asks the worker to stop
         std::mutex m_bankMutex;                                 // the game thread plays, the options window changes volume, the playback thread cuts samples
         void ApplyBankVoiceVolume(BankVoice& v);                // bank mutex must be held

@@ -357,6 +357,8 @@ public:
     void DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, const std::wstring& fontName); // Render text with specific font
     void DrawMyTextStyled(const std::wstring& text, const Vector2& position, const MyColor& color, const TextRenderStyle& style) override; // Render text with full font style attributes
 
+    bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1) override;
+    bool LoadSlotImage(int slot, const std::wstring& assetName) override;
     void DrawTexture(int textureId, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) override; // Render textured quad
     void RendererName(std::string sThisName) override;                          // Set renderer identification name
 
@@ -583,6 +585,7 @@ private:
     GLuint          m_angleTex      = 0;                                        // RGBA8 canvas colour
     GLuint          m_angleDepthRB  = 0;                                        // DEPTH24_STENCIL8 canvas depth
     GLuint          m_angleProg     = 0;                                        // rotate copy (angle baked in)
+    GLint           m_angleRectLoc  = -1;                                       // uRect uniform of the present program (base-resolution picture rectangle)
     GLuint          m_angleVAO      = 0;                                        // empty VAO (core profile needs one bound)
     int             m_angleCanvasW  = 0, m_angleCanvasH = 0;
     int             m_anglePhysW    = 0, m_anglePhysH   = 0;

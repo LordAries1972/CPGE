@@ -890,3 +890,106 @@ for table-driven arc tangents and tangents use `FAST_ATAN2`, `FAST_ATAN` and `FA
 * `FastSqrt` / `FAST_SQRT` is now an inline exact square root (negative input gives 0). The old table had no interpolation and returned 0 for inputs below about 0.03; it has been removed (128 KB saved).
 * `Physics.cpp` takes its square roots through `FAST_SQRT`, its tangent through `FAST_TAN`, sine / cosine through `FAST_SIN` / `FAST_COS`, and the black-hole exponential through `FastDecay`.
 * Space Invaders, Galaxian and Galaga use `FastTrig` for sine / cosine, `FAST_ATAN2` for headings and `FAST_TAN` for the camera lens.
+
+## BilliardTables
+Precomputed tables used by `BilliardPhysics` (Pool, Alt+F11); see `Docs/Pool-Example-Usage.md`.
+
+## Pinball: no new tables (8 Dec 2026)
+
+Phase 1 of the Classic Pinball build deliberately added **no new
+precomputed tables** to `MathPrecalculation.h/.cpp`. The decision, and
+the reuse it rests on, is recorded here so nobody re-invents it later.
+
+**Why no flipper-sweep table.** A dedicated table of sin / cos over the
+flipper's rest-to-up range was considered (`BilliardTables` shape, one
+struct + `Get()` singleton + `FAST_` macro). It was not built, because
+the generic lookup already covers it: `FAST_SINCOS_DEG` is a
+65,536-entry table (`TRIG_TABLE_SIZE = 65536`, `MathPrecalculation.h`),
+interpolates between entries, wraps in O(1) for angles of any size, and
+is called at most twice per flipper per 600 Hz step — once in
+`TablePhysics::CircleVsPivotArm` and once in
+`TablePhysics::PivotSurfaceVelocity`. At that rate a dedicated flipper
+table could not be measurably faster, and it would have duplicated the
+generic table's storage and build cost. If a profiler ever shows the
+flipper path hot, the table to add is a `BilliardTables`-shaped struct
+built once at system start — not a per-frame computation.
+
+**What the pinball path actually uses.** Every trig call in the 600 Hz
+loop goes through the existing lookups; no `std::sin` / `std::cos` /
+`std::sqrt` runs in it:
+
+| Need in the pinball path | Call | Where |
+|---|---|---|
+| Flipper angle -> sin / cos | `FAST_SINCOS_DEG(angleDeg, s, c)` | `TablePhysics::PivotSurfaceVelocity`, `TablePhysics::CircleVsPivotArm` (`Physics.h`) |
+| Ball speed / distance | `FAST_SQRT(v)` | `PhysicsVector2D::Magnitude`, trigger distance tests (`PnTriggers`, `PnStepBall`) |
+| Ball heading from velocity | `FAST_ATAN2(vy, vx)` | Ramp tangents via `CurvedPath2D` (`CalculateTangentsAndCurvatures`) |
+
+```cpp
+// The flipper tip velocity, from the one lookup — this is the whole trig cost
+// of a flipper per step. (TablePhysics::PivotSurfaceVelocity, Physics.h.)
+float s = 0.0f, c = 0.0f;
+FAST_SINCOS_DEG(arm.angleDeg, s, c);                        // degrees in, sin + cos out
+const float wr = arm.angularVelDeg * 0.01745329252f;        // deg/s -> rad/s
+const float r = arm.length * t;                             // t = contact fraction along the arm
+outVx = -s * r * wr; outVy = c * r * wr;                    // perpendicular to the arm
+```
+
+**`FAST_REFLECTION_VECTOR` / `FAST_COLLISION_RESPONSE`: not used by
+pinball.** Both exist and are documented above (`FastReflectionVector`,
+`FastCollisionResponse` — the table forms of
+`Physics::CalculateReflection` / the 3D collision response). Pinball does
+not call them, because they express the 3D model: `FAST_REFLECTION_VECTOR`
+scales the whole velocity by the restitution, exactly like
+`Physics::CalculateReflection2D`. The pinball plane needs normal-only
+damping, which is `TablePhysics::DampedBounce2D` (`Physics.h`, documented
+with a working example in `Docs/Physics-Example-Usage.md`, chapter
+"TablePhysics"). Do not "optimise" a pinball contact onto
+`FAST_REFLECTION_VECTOR` — it changes the physics (a plunged ball stops
+in the top arch). The 3D forms stay available for the 3D path (multiball
+in 3D, ramps rendered in 3D); the 2D table plane is not that path.
+
+**Table-geometry arcs** (the 28-segment top arch, the 72-point ramp
+samples) are likewise not `MathPrecalculation` tables: they are built
+once per table selection by `PnBuildLayout` / `PnBuildRamp`
+(`PinballTables.inl`) into the flat `PnLayout` arrays and the ramp's
+`CurvedPath2D` — the same "build once, read during play" shape as
+`BilliardTables`, but the data is per-table, not global, so it lives in
+the layout, not in the singleton.
+
+## FAST_EASE_IN_OUT — precalculated ease-in-out (8 Dec 2026)
+
+One line, added in the Classic Pinball finish so the engine-generic
+height transitions (`TablePhysics::HeightTransition`, `Physics.h`) have
+a table lookup to ease on — no new table was built; the macro rides
+the existing precalculated ease table. `FastEaseInOut(start, end, t)`
+eases from `start` to `end` over `t` in 0..1 and ends exactly on `end`
+at `t = 1` — a transition that settles on its target, never past it.
+
+```cpp
+// MathPrecalculation.h
+float FastEaseInOut(float start, float end, float t) const;
+#define FAST_EASE_IN_OUT(start, end, t) FAST_MATH.FastEaseInOut(start, end, t)   // precalculated ease-in-out table (ends exactly on `end`)
+```
+
+```cpp
+// Ease a height from the playfield (0) to a raised floor (6.0) over
+// 0.45 s, at 600 Hz — the same shape HeightTransitionStep uses.
+float h = 0.0f, t = 0.0f;
+const float dur = 0.45f;
+while (t < 1.0f)
+{
+    t = (std::min)(1.0f, t + (1.0f / 600.0f) / dur);
+    h = FAST_EASE_IN_OUT(0.0f, 6.0f, t);
+}
+// h is now exactly 6.0f.  At t = 0.5 the height is 3.0 (the midpoint
+// of an ease-in-out is the linear midpoint); near the ends it moves
+// slowly, so the ball never snaps onto or off the floor.
+```
+
+**Caveat (inspection only).** The real `MathPrecalculation.h` needs
+DirectXMath, so this macro was verified by reading the file, not by
+compiling it — the signature above is copied from the file
+(`MathPrecalculation.h:350`, macro at line 598). The first real compile
+on Daniel's Windows machine is the proof that it builds; the host
+stub harnesses that exercise it go through the `TablePhysics`
+transition, which they pass.

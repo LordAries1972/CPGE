@@ -19,6 +19,7 @@
    DO NOT INCLUDE THIS FILE!!! THE PROJECT ITSELF SCOPES THIS FILE!
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
+#include "LoadingScreen.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -212,7 +213,7 @@ void DX11Renderer::RenderFrame()
             // RENDER ANGLE, EVERY FRAME (inside the render loop - RenderFrame is entered once and loops while the thread runs):
             //   a live change from the Video tab (preview / Close restores) rebuilds the frame targets in place, then the canvas sync keeps
             //   depth / viewport / iOrig on the canvas after any resize or mode switch.  Both are two compares when nothing changed.
-            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();
+            if (m_angle != RenderAngle::Mode()) ApplyRenderAngleChange();
             SyncRenderAngleTargets();
             RenderAngle::SetShown(m_angle);                             // the angle on screen now: the pointer mapping follows it
 
@@ -556,6 +557,7 @@ void DX11Renderer::RenderFrame()
 
                    // Optional app-supplied 2D overlay (e.g. the 3D vector demo in main.cpp); no-op when unset.
                    if (gameplayPlaybackActive) RenderIntroMovie();
+                   LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight);      // animated loading scene (only while loading)
                    if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
                    // Render FPS display and debug information (if enabled)

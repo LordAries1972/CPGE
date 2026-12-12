@@ -1180,13 +1180,9 @@ Creates the full-screen right-side game menu panel (named `"GameMenuWindow"`) wi
 guiManager.CreateConfigWindow();
 ```
 
-Opens the tabbed System Configuration dialog (named `"ConfigWindow"`) covering Game Play, Audio, Video, Controls, and Key Mapping settings. Modal. Since 2026-12-04 the engine uses the Vector Demo system's version of the window: it is a `GUIWindowType::Vector` window, so GUIManager draws the animated vector frame (`DrawVectorWindow`) and the controls take the vector style (gradient buttons, gold-thumb scrollbar, separators). Includes live scrolling, per-tab clip rects, a video-restart notification flow, and:
+Opens the tabbed System Configuration dialog (named `"ConfigWindow"`) covering Game Play, Audio, Video, Controls, and Key Mapping settings. Modal. Includes live scrolling, per-tab clip rects, a custom-rendered 3D title bar, a circular close button, and a video-restart notification flow.
 
-* **Measured scroll range:** before the scrollbar callbacks are set, each tab's content height is raised to the bottom of its lowest control whose id has the form `tN_...` (N = tab index). Give every new row a `tN_` id so the tab can always scroll to it, and still raise the estimate constants (`kVideoRows` etc.).
-* **Enable Recording** (Game Play tab): shown on Android / macOS / iOS only (`RecordingGate::kMobileRecordingLimits`). Windows and Linux always allow recording.
-* **Render Angle** (first Video row, desktop builds only, see `RenderAngle-Example-Usage.md`): every slider step applies at once. After 5 s a 30 s "Keep this angle?" countdown (`t2_rang_cd`, Keep / Revert buttons) runs and reverts by itself if there is no answer. Close also cancels a previewed angle. While an angle is in use, a **Reset Angle** button (`btn_angle0`) calls `RenderAngleResetAndRestart()` (angle 0, save, restart). The same reset is on **Ctrl+Shift+Alt+0** in `main.cpp`. If the angle turns the screen, the window re-centres itself on the next frame.
-
-The **Video** tab is divided into ten titled groups - Display and Renderer, Camera and Field of View, Anti-Aliasing, 3D Model Management, Shadowing, Lighting and Emission, Scene Reflections, Planar Reflections, Image Adjustment, Vector System - each introduced by a gold title row (`addSep`, controls `t2_sepN_lbl`) with an animated separator bar (a travelling pulse and a pulsing end diamond) drawn by the window's `onCustomRender`; the bars follow the tab's scrolling and are skipped when scrolled out of view.
+The **Game Play** tab has an **Auto Fire** toggle (holding fire keeps firing, or one shot per press). The **Video** tab is divided into ten titled groups - Display and Renderer, Camera and Field of View, Anti-Aliasing, 3D Model Management, Shadowing, Lighting and Emission, Scene Reflections, Planar Reflections, Image Adjustment, Vector System - each introduced by a gold title row (`addSep`, controls `t2_sepN_lbl`) with an animated separator bar (a travelling pulse and a pulsing end diamond) drawn by the window's `onCustomRender`; the bars follow the tab's scrolling and are skipped when scrolled out of view.
 
 ---
 
@@ -1905,3 +1901,114 @@ grow and shrink.
 
 New game code should call the engine directly rather than add another local frame helper.
 
+
+
+## Clear vector text (2026-12-07, not compiled yet)
+
+Vector windows (System Configuration and the other `IsVectorWindow()` windows) draw their labels, button captions, title bar captions and the ON / OFF legend with `MyVectorText::DrawUiText` (VectorRender.cpp) instead of `DrawVectorText`. It uses the same stroke glyph table but is tuned to read well at small sizes:
+
+* origin snapped to whole pixels, so strokes do not shimmer;
+* thinner strokes at small sizes (half width = max(0.65, 5.6 % of the height)) so the counters in B, 8 and E stay open;
+* square stroke caps, so corners join without notches;
+* a little more letter spacing (0.84 of the height; spaces 0.62 of a cell);
+* a soft dark shadow pass, so text stays readable over the animated backdrop;
+* `maxWidth`: a long label shrinks (never below 55 %) to fit its control instead of running into the next one.
+
+`DrawVectorText` is unchanged and still used by the games and HUDs.
+
+
+## Classic Pinball start window — a worked example of a managed Vector window (8 Dec 2026)
+
+Classic Pinball's start window (`PinballUI.inl`, `PnUiOpenStartWindow`) is
+the worked example of a managed `GUIWindowType::Vector` window whose
+content is drawn by `onCustomRender`. **No kit addition was needed:**
+every piece it uses — the `Vector` window type, `CreateMyWindow`, the
+hide-during-setup step, `GUIAnim::Stagger`, `DrawVectorControl`,
+`MyVectorText::DrawUiText` with `maxWidth` — already existed in the kit,
+so `GUIManager.h/.cpp` and the GUIWindow system are untouched by the
+pinball build. A pinball-themed background is not a kit addition either:
+it is drawn in the pinball `onCustomRender` using the kit's primitives.
+
+The window is created exactly on the System Configuration precedent
+(`GUIConfigWindow.cpp:403`), **including the hide-during-setup step**:
+create as `GUIWindowType::Vector` via `CreateMyWindow`, then set
+`isVisible = false` before adding controls, so the render thread cannot
+snapshot the window mid-setup (its snapshot-build iterates the controls
+vector; an `AddControl` reallocation during that iteration is a dangling
+iterator). The window is modal, and it is made visible only once all
+controls are added.
+
+```cpp
+// PinballUI.inl: PnUiOpenStartWindow (abridged) — the whole pattern in one place.
+static void PnUiOpenStartWindow(GUIManager& gui, int screenW, int screenH)
+{
+    if (gui.GetWindow("PinballStart")) return;              // re-open is a no-op
+    if (!g_pn.ready) PnReset(g_pn);                         // builds the layout so the preview has something to draw
+
+    const float WW = (std::min)(880.0f, static_cast<float>(screenW) - 40.0f);
+    const float WH = (std::min)(660.0f, static_cast<float>(screenH) - 40.0f);
+    const float WX = (static_cast<float>(screenW) - WW) * 0.5f;
+    const float WY = (static_cast<float>(screenH) - WH) * 0.5f;
+
+    gui.CreateMyWindow("PinballStart", GUIWindowType::Vector,
+        Vector2(WX, WY), Vector2(WW, WH),
+        MyColor(0, 0, 0, 220), int(BlitObj2DIndexType::NONE));
+
+    std::shared_ptr<GUIWindow> win = gui.GetWindow("PinballStart");
+    if (!win) return;
+    win->isVisible = false;                                 // hide during setup (GUIConfigWindow.cpp:414)
+    win->isModal = true;
+
+    // ... add the controls: a TitleBar ("CLASSIC PINBALL"), then one label + ComboBox
+    // per option — MODE, BALLS, VIEW, TABLE SLOPE, BALL SAVE, TILT, BALL (7 ComboBoxes) —
+    // each ComboBox's onSelectionChanged writes straight into the PnGame cfg* field, and
+    // three buttons (START / ATTRACT / EXIT). The geometry is list left, options middle,
+    // preview right, all relative to the window origin.
+    win->isVisible = true;                                  // visible only once fully built
+}
+```
+
+The table itself is drawn in `onCustomRender`, not by controls — the
+kit draws the generic controls (title bar, ComboBoxes, buttons) first,
+and the callback draws only the two custom regions, which no control
+overlaps:
+
+```cpp
+// PinballUI.inl: PnUiStartCustomRender (abridged).
+static void PnUiStartCustomRender(Renderer& r)
+{
+    // The 54-row table list, clipped to its rectangle; rows reveal one after another.
+    r.PushClipRect(listX, listY, listW, listH);
+    for (int i = 0; i < visible; ++i)
+    {
+        const int t = first + i;
+        const float prog = GUIAnim::Stagger(age, t, 0.03f, 0.35f);   // 0 = not yet revealed
+        if (prog <= 0.0f) continue;
+        GUIManager::DrawVectorControl(r, listX + slide, ry, listW, rowH - 2.0f,
+                                      accent, false, selected, time);
+        // DrawUiText(..., maxWidth): a long table name shrinks (never below 55%)
+        // so it cannot run into the control beside it.
+        MyVectorText::DrawUiText(r, rowText, listX + 8.0f + slide, ry + rowH * 0.5f,
+                                 11.0f, colour, false, listW - 16.0f);
+    }
+    r.PopClipRect();
+    // Table art preview + the selected table's facts (name, theme, slope, 3 missions)
+    // under the options column's right edge, same DrawUiText-with-maxWidth pattern.
+}
+```
+
+The same pattern covers the other two pinball windows: the Bonus window
+(`"PinballBonus"`, opened by `PnUiTick` when the game enters the Bonus
+stage, closed when it leaves) and the Game Over window
+(`"PinballGameOver"`, modal, with the name-entry `TextInput` when the
+score hook is wired) are both created with `CreateMyWindow` as
+`GUIWindowType::Vector` and hidden during setup the same way. The start
+window's table list is also where the 54 tables are chosen: a list click
+selects the row and rebuilds the layout for that table, and the mouse
+wheel scrolls the list (`onMouseWheel`).
+
+What the window does **not** do: it never writes the running game
+fields. It edits only the `cfg*` fields (`cfgMode`, `cfgBalls`,
+`cfgTable`, `cfgView`, `cfgSlope`, `cfgSave`, `cfgTilt`, `cfgBall`);
+`PnStartGame` copies them into the running game. Attract mode relies on
+this — it overwrites the `cfg*` fields, starts a game, and restores them.

@@ -18,16 +18,22 @@
     <application
         android:label="CPGE"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <!-- Lets adb's simpleperf sample the release build (no effect on the app itself). -->
+        <profileable android:shell="true" />
         <!-- hasCode is true (the default): the APK carries classes.dex
              with the CpgeTts Java helper for Android TTS (Phase D step 3).
              The activity itself is still NativeActivity; the Java class
              is only ever reached through JNI from the native engine. -->
+        <!-- android:exported is mandatory from targetSdk 31 for any
+             component with an intent filter (the install is rejected
+             without it). true: the launcher must be able to start it. -->
         <activity
             android:name="android.app.NativeActivity"
+            android:exported="true"
             android:label="CPGE"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|uiMode"
             android:launchMode="singleTask"
-            android:screenOrientation="landscape">
+            android:screenOrientation="fullUser">
             <meta-data android:name="android.app.lib_name" android:value="CPGE" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

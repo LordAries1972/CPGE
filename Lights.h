@@ -602,6 +602,8 @@ public:
     const std::vector<VectorLight>& GetVectorLights() const { return vecLights; }
     // How strongly the registered lights reach `worldPos`, 0..1 (smooth squared fall-off to zero at each light's radius, summed, clamped).  Use it to brighten the models near a lamp.
     float VectorLightAt(const MyVector& worldPos) const;
+    // Same fall-off, but per colour channel (each 0..1): what colour the nearby lamps cast on something at `worldPos`.
+    void VectorLightColourAt(const MyVector& worldPos, float& r, float& g, float& b) const;
     // Converts a vector light to a POINT LightStruct for the 3D model pipeline (position, colour, range and intensity carried over).
     LightStruct MakePointLightStruct(const VectorLight& l) const;
 

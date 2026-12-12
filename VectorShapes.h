@@ -152,7 +152,7 @@ namespace MyShapes
 
 
     // ----------------------------------------------------------------------------------------------------
-    //  PRIMITIVES (cube, octahedron, disc, ball, rock, arrow, voxels)
+    //  PRIMITIVES (cube, octahedron, disc, ball, capsule, rock, arrow, voxels)
     // ----------------------------------------------------------------------------------------------------
     // Unit arrow along +X: tail cap, shaft, a step ring and a cone head with the tip at x = 1 (ring points come from the precalculated unit circle).
     Mesh BuildArrowMesh();
@@ -183,6 +183,52 @@ namespace MyShapes
 
     // A smooth ball (162 vertices, 320 faces); the instance colour paints it.
     Mesh BuildBallMesh();
+
+    // A tapered capsule: a frustum bar from the origin (the base centre) to +X (the tip centre)
+    // with a hemisphere at each end - a round rod when the two radii match, a flat bar when they
+    // taper.  `flat` squashes the cross-section vertically (Z): 1.0 is a round rod, ~0.35 a flat
+    // bat.  The origin is the base centre, so a part that hinges at its base (a flipper bat, a
+    // lever, a gun barrel) rotates about the origin.  `segments` is the ring count: it snaps
+    // down to the nearest precomputed unit-circle count (8, 10, 12, 16, 20, 24, 32); each
+    // hemisphere gets a third as many latitude bands.  Length 0 with equal radii is a sphere.
+    // The instance colour paints it, with the top faces lightest.
+    Mesh BuildCapsuleMesh(float length, float radiusBase, float radiusTip, int segments = 12, float flat = 1.0f);
+
+    // A plain cone, apex along +X: the base disc is at x = -0.5 * height and the tip at
+    // x = +0.5 * height, base radius `radius` (default 0.5, so the unit cone is 1 long and
+    // 1 across).  `segments` is the ring count (snaps down to a precomputed unit-circle
+    // count: 8, 10, 12, 16, 20, 24, 32).  Spires, roofs, nose cones, volcanoes, pine trees,
+    // wizard hats - anything that tapers to a point.  The instance colour paints it; the
+    // side faces are toned round the cone so the sunlit side is lightest.
+    Mesh BuildConeMesh(float height = 1.0f, float radius = 0.5f, int segments = 12);
+
+    // A right wedge (a triangular prism): 1 long in X, 0.5 tall in Y, 1 wide in Z, with the
+    // low edge at x = -0.5 and the high ridge at x = +0.5 (the ridge runs along Z at
+    // y = +0.25).  Roofs, ramps, fins, chisels, doorstops, castle crenellation slopes -
+    // anything with one sloped face.  The instance colour paints it; the slope is the
+    // lightest face, the underside the darkest.
+    Mesh BuildWedgeMesh();
+
+    // A torus (a doughnut ring) in the XY plane, hole along Z: major radius 0.5, tube
+    // radius `tube` (default 0.22, so the unit torus is 1.44 across and 0.44 thick).
+    // `major` is the ring count round the hole, `minor` the count round the tube; both
+    // snap down to precomputed unit-circle counts (8 at the smallest).  Tyres, lifebelts,
+    // halos, porthole rims, Saturn-style rings (flat), washers.  The instance colour
+    // paints it; the top of the tube is lightest.
+    Mesh BuildTorusMesh(float tube = 0.22f, int major = 12, int minor = 8);
+
+    // A hemisphere dome, base in the XZ plane (y = 0) and the crown at y = +0.5, radius
+    // 0.5.  `segments` is the ring count, `bands` the latitude bands (3 is a smooth
+    // dome, 1 a faceted cap).  Cupolas, helmets, lampshades, hills, radar domes, the
+    // crown of a mushroom.  Rotate it 90 degrees about X to face the viewer (a bumper
+    // cap, a shield boss).  The instance colour paints it; the crown is lightest.
+    Mesh BuildDomeMesh(int segments = 12, int bands = 3);
+
+    // A flat annulus (a washer) in the XZ plane (normal +Y), outer radius 0.5 and inner
+    // radius `inner` (default 0.3), `segments` quads round the ring.  Like BuildDiscMesh
+    // with the middle cut out: bezels, rims, halos, target rings, tyre sidewalls.
+    // The instance colour paints it.
+    Mesh BuildRingMesh(float inner = 0.3f, int segments = 16);
 
 
     // ----------------------------------------------------------------------------------------------------

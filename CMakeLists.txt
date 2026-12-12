@@ -75,6 +75,7 @@ set(SOURCES
     GUIManager.cpp
     GUITemplates.cpp
     GUIWindows.cpp
+    LoadingScreen.cpp
     IOLoaderThread.cpp
     Joystick.cpp
     KBHandlersCode.cpp
@@ -107,6 +108,12 @@ set(SOURCES
     SceneManager.cpp
     ScriptManager.cpp
     ScreenRecorder.cpp
+    MidiInput.cpp
+    MicInput.cpp
+    SongDecoder.cpp
+    OSMImporter.cpp
+    GPSTracking.cpp
+    Collisions.cpp
     SingleInstance.cpp
     ShaderLoaders.cpp
     ShaderManager.cpp

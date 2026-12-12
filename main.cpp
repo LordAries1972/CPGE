@@ -73,11 +73,14 @@
 #endif
 
 #include "PUNPack.h"
+#include "AssetCache.h"
 #include "GamePlayer.h"
 #include "GamingAI.h"
 #include "MyRandomizer.h"
+#include "SingleInstance.h"                         // one running CPGE game per machine
+#include "VectorPlatform.h"                         // Linux / Android: pointer and touch state for the games
 
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
     #include "TTSManager.h"
 #endif
 
@@ -222,9 +225,8 @@ extern ConsoleWindow consoleWindow;
 #endif
 
 // If we are using Text To Speech, we need to include the TTSManager
-// (Windows SAPI, Linux eSpeak-ng, Apple AVSpeechSynthesizer; Android uses
-// the platform TTS via JNI in Phase D, so it is not included there yet).
-#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+// (Windows SAPI, Linux eSpeak-ng, Android platform TTS via JNI, Apple AVSpeechSynthesizer via apple-tts.mm).
+#if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
     TTSManager ttsManager;
 #endif
 
@@ -322,7 +324,11 @@ static void RenderAnglePointerToCanvas(Vector2& m, float px, float py)
         #endif
     #endif
     if (cw < 1.0f || ch < 1.0f) return;
-    const float u = (std::max)(0.0f, (std::min)(px / cw, 1.0f)), v = (std::max)(0.0f, (std::min)(py / ch, 1.0f));
+    // Fractions of the PICTURE rectangle (the whole client area unless the base-resolution picture is letterboxed inside it), clamped so the
+    // pointer stays on screen over the black bars.
+    const RenderAngle::Layout lay = RenderAngle::GetLayout(static_cast<int>(cw + 0.5f), static_cast<int>(ch + 0.5f), RenderAngle::ShownRef());
+    const float u = (std::max)(0.0f, (std::min)((px - static_cast<float>(lay.rectX)) / static_cast<float>(lay.rectW), 1.0f));
+    const float v = (std::max)(0.0f, (std::min)((py - static_cast<float>(lay.rectY)) / static_cast<float>(lay.rectH), 1.0f));
     float s = u, t = v;
     RenderAngle::CanvasUv(RenderAngle::ShownRef(), u, v, s, t);
     const float W = static_cast<float>(renderer->iOrigWidth), H = static_cast<float>(renderer->iOrigHeight);
@@ -599,6 +605,20 @@ static void HandleLinuxMouseWheel(int delta)
 // is therefore a known Phase A gap — see the Phase A report.)
 static void HandleLinuxEvent(const XEvent& ev)
 {
+    // The games read the pointer from VectorPlatform; record it before any early return below.
+    if (ev.type == MotionNotify)
+    {
+        VectorPlatform::g_pointer.x = static_cast<float>(ev.xmotion.x);
+        VectorPlatform::g_pointer.y = static_cast<float>(ev.xmotion.y);
+    }
+    else if (ev.type == ButtonPress || ev.type == ButtonRelease)
+    {
+        VectorPlatform::g_pointer.x = static_cast<float>(ev.xbutton.x);
+        VectorPlatform::g_pointer.y = static_cast<float>(ev.xbutton.y);
+        VectorPlatform::SetButton(static_cast<int>(ev.xbutton.button), ev.type == ButtonPress);
+    }
+    else if (ev.type == FocusIn || ev.type == FocusOut) VectorPlatform::g_pointer.focused = (ev.type == FocusIn);
+
     switch (ev.type)
     {
         case MotionNotify:
@@ -910,6 +930,21 @@ static bool CreateLinuxWindow()
     XStoreName(g_linuxDisplay, window, "CPGE by Daniel J. Hobson of Australia 2023-2026");
     g_wmDeleteWindow = XInternAtom(g_linuxDisplay, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(g_linuxDisplay, window, &g_wmDeleteWindow, 1);
+    // CURSOR POLICY (matches Windows' WM_SETCURSOR): the system cursor is hidden over OUR window only - the game area, where the engine
+    // draws its own cursor.  An X cursor defined on a window applies inside that window alone, and the title bar, its close / minimise
+    // buttons and the borders belong to the window manager's frame around it, so the system cursor still shows there.  The cursor is a
+    // 1 x 1 bitmap with an all-zero mask (fully transparent); the server keeps it while the window uses it, so our handles are freed at once.
+    {
+        static const char kBlankBits[1] = { 0 };
+        const Pixmap blankMap = XCreateBitmapFromData(g_linuxDisplay, window, kBlankBits, 1, 1);
+        if (blankMap != None)
+        {
+            XColor black{};
+            const ::Cursor blankCursor = XCreatePixmapCursor(g_linuxDisplay, blankMap, blankMap, &black, &black, 0, 0);
+            if (blankCursor != None) { XDefineCursor(g_linuxDisplay, window, blankCursor); XFreeCursor(g_linuxDisplay, blankCursor); }
+            XFreePixmap(g_linuxDisplay, blankMap);
+        }
+    }
     XMapWindow(g_linuxDisplay, window);
     XFlush(g_linuxDisplay);
 
@@ -963,12 +998,16 @@ static void HandleAndroidAppCmd(struct android_app* app, int32_t cmd)
             g_cpgeQuitRequested.store(true);
             break;
 
+        case APP_CMD_LOST_FOCUS:
+        case APP_CMD_GAINED_FOCUS:
+            VectorPlatform::g_pointer.focused = (cmd == APP_CMD_GAINED_FOCUS);
+            VectorPlatform::ClearTouches();         // a finger lifted while unfocused is never reported
+            break;
+
         case APP_CMD_PAUSE:
         case APP_CMD_RESUME:
         case APP_CMD_START:
         case APP_CMD_STOP:
-        case APP_CMD_GAINED_FOCUS:
-        case APP_CMD_LOST_FOCUS:
         case APP_CMD_WINDOW_RESIZED:
         case APP_CMD_CONTENT_RECT_CHANGED:
             // Lifecycle/focus/resize notifications have no engine hook yet:
@@ -1016,6 +1055,44 @@ static int32_t HandleAndroidInputEvent(struct android_app* app, AInputEvent* eve
             const float x = AMotionEvent_getX(event, 0);
             const float y = AMotionEvent_getY(event, 0);
             const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+            // ENGINE CONSOLE GESTURES: while it is up, two fingers pinch its text larger or smaller and one finger dragged over the log scrolls it.
+            // Neither reaches the game underneath.  conPinch stays set until every finger has lifted, so the finger left behind does nothing.
+            static bool conPinch = false, conDrag = false;
+            static float conSpread = 0.0f, conDragY = 0.0f;
+            if (action == AMOTION_EVENT_ACTION_DOWN)
+            {
+                conPinch = false; conSpread = 0.0f;
+                conDrag = consoleWindow.ContainsTextPoint(x, y);
+                conDragY = y;
+            }
+            if (consoleWindow.bIsVisible && AMotionEvent_getPointerCount(event) >= 2)
+            {
+                const float dx = AMotionEvent_getX(event, 1) - x, dy = AMotionEvent_getY(event, 1) - y;
+                const float spread = std::sqrt(dx * dx + dy * dy);
+                // Only movement zooms; a finger arriving or leaving just sets a new starting distance.
+                if (action == AMOTION_EVENT_ACTION_MOVE && conSpread > 1.0f && spread > 1.0f) consoleWindow.PinchZoom(spread / conSpread);
+                conSpread = (action == AMOTION_EVENT_ACTION_POINTER_UP) ? 0.0f : spread;
+                conPinch = true; conDrag = false;
+            }
+            if (conPinch)
+            {
+                VectorPlatform::ClearTouches();
+                if (isLeftClicked) { isLeftClicked = false; guiManager.HandleAllInput(myMouseCoords, isLeftClicked); }
+                if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) conPinch = false;
+                return 1;
+            }
+            if (conDrag && action == AMOTION_EVENT_ACTION_MOVE) { consoleWindow.DragScroll(y - conDragY); conDragY = y; }
+            // Every finger goes to the games' touch controls (except one that is scrolling the console).
+            if (conDrag || action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL)
+                VectorPlatform::ClearTouches();
+            else
+            {
+                const size_t lifted = (action == AMOTION_EVENT_ACTION_POINTER_UP)
+                    ? static_cast<size_t>((AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                    : static_cast<size_t>(-1);
+                for (size_t i = 0; i < AMotionEvent_getPointerCount(event); ++i)
+                    VectorPlatform::SetTouch(AMotionEvent_getPointerId(event, i), AMotionEvent_getX(event, i), AMotionEvent_getY(event, i), i != lifted);
+            }
             switch (action)
             {
                 case AMOTION_EVENT_ACTION_DOWN:
@@ -1110,11 +1187,23 @@ static bool PumpPlatformMessages() { return false; }
 #if defined(PLATFORM_WINDOWS)
 int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
 {
+    // No Windows "Critical Error ... Unknown Hard Error" boxes: winmm's joystick driver can raise one when a pad is unplugged / re-found while it is being probed (it loads or touches the
+    // device's driver mid-enumeration).  With SEM_FAILCRITICALERRORS the failed call simply returns an error, which the Joystick class already handles.
+    SetErrorMode(SetErrorMode(0) | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    // Only one CPGE game may run: checked before any file, window or device is touched.
+    if (!CpgeSingleInstance::Acquire())
+    {
+        CpgeSingleInstance::ShowAlreadyRunning();
+        return EXIT_FAILURE;
+    }
     // Initialize local Buffers.
     SecureZeroMemory(&winMetrics, sizeof(WindowMetrics));
     SecureZeroMemory(&errorMsg, sizeof(errorMsg));
 
     baseDir = sysUtils.Get_Current_Directory();
+
+    // PUNPack first: the configuration file is stored encrypted and checksummed, so the library must be ready before it is read.
+    punPack.Initialize();
 
     // Load in our Configuration file.
     config.loadConfig();
@@ -1212,6 +1301,13 @@ int main(int argc, char* argv[])
     (void)argc;
     (void)argv;
 
+    // Only one CPGE game may run: checked before any file, window or device is touched.
+    if (!CpgeSingleInstance::Acquire())
+    {
+        CpgeSingleInstance::ShowAlreadyRunning();
+        return EXIT_FAILURE;
+    }
+
     // Initialize local Buffers.
     SecureZeroMemory(&winMetrics, sizeof(WindowMetrics));
     SecureZeroMemory(&errorMsg, sizeof(errorMsg));
@@ -1261,6 +1357,48 @@ int main(int argc, char* argv[])
 // ----------------------------------------------------------------------------------------------
 void android_main(struct android_app* app)
 {
+    // Only one CPGE game may run. A refused entry shows the dialog and only pumps its own
+    // events until the activity is gone; no engine global is touched.
+    if (!CpgeSingleInstance::Acquire())
+    {
+        CpgeSingleInstance::ShowAlreadyRunning(app);
+        while (!app->destroyRequested)
+        {
+            int events = 0;
+            struct android_poll_source* source = nullptr;
+            if (ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0 && source)
+                source->process(app, source);
+        }
+        return;
+    }
+    // Released on every way out, so the next launch in this process can start.
+    struct InstanceRelease { ~InstanceRelease() { CpgeSingleInstance::Release(); } } instanceRelease;
+
+    // Every way out of the engine must close the activity: returning from android_main alone leaves a dead
+    // window that Android reports as "not responding".  The process is then ended, because the engine's
+    // globals are not built to start a second time in the same process.  Declared after instanceRelease
+    // so it runs first, and releases the instance itself (_exit runs no destructors).
+    struct ActivityClose
+    {
+        struct android_app* app;
+        ~ActivityClose()
+        {
+            app->onAppCmd = nullptr;                            // the engine is shut down: its handlers must not run
+            app->onInputEvent = nullptr;
+            if (!app->destroyRequested)
+                ANativeActivity_finish(app->activity);
+            while (!app->destroyRequested)                      // answer the shutdown commands until destroyed
+            {
+                int events = 0;
+                struct android_poll_source* source = nullptr;
+                if (ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0 && source)
+                    source->process(app, source);
+            }
+            CpgeSingleInstance::Release();
+            _exit(0);
+        }
+    } activityClose{ app };
+
     // The glue's android_app is the single source of truth for the activity
     // (asset manager, internal-storage path, window, input queue); every other
     // subsystem reads it through AndroidApp.
@@ -1292,6 +1430,32 @@ void android_main(struct android_app* app)
     // WinSystemAndroid::Get_Current_Directory). Read-only game data comes
     // from the APK asset manager (FileIO), never from here.
     baseDir = sysUtils.Get_Current_Directory();
+
+    // Copy the game data out of the APK and run from internal storage (the games open files by path).
+    const bool assetsReady = AndroidApp::InstallAssets([app]()
+    {
+        int pending = 0;
+        struct android_poll_source* next = nullptr;
+        while (!app->destroyRequested && ALooper_pollOnce(0, nullptr, &pending, reinterpret_cast<void**>(&next)) >= 0)
+            if (next) next->process(app, next);
+    });
+    if (!assetsReady)
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Android] Game assets could not be fully installed to internal storage.");
+    if (app->destroyRequested)
+        return;
+
+    // WAIT FOR THE WINDOW AGAIN.  The asset copy above pumps the activity's commands while it runs (after an update it copies the whole game
+    // data, which takes a while), and if the screen goes off or the app is sent to the background meanwhile, APP_CMD_TERM_WINDOW clears
+    // app->window.  Starting the renderer with no window crashed in VulkanRenderer::CreateSurface (a null ANativeWindow); so block here until
+    // the window is back (the user returns to the app), exactly as before the copy.
+    while (!app->window)
+    {
+        ident = ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source));
+        if (ident >= 0 && source)
+            source->process(app, source);
+        if (app->destroyRequested)
+            return;
+    }
 
     // GameConfig.cfg lives in internal storage (writable); a missing file
     // falls back to defaults and is saved there by loadConfig().
@@ -1341,11 +1505,27 @@ int main(int argc, char* argv[])
 // (HWND is void* on Apple — see Platform.h).
 extern "C" int AppleApp_RunEngine(void* metalLayer)
 {
+    // Only one CPGE game may run (same check as WinMain / Linux main() / android_main()).  SingleInstance.cpp's
+    // Apple arm always succeeds today - LaunchServices already keeps one copy of a macOS / iOS app - but the call keeps
+    // the entry points identical, so a future Apple lock needs no change here.
+    if (!CpgeSingleInstance::Acquire())
+    {
+        CpgeSingleInstance::ShowAlreadyRunning();
+        return EXIT_FAILURE;
+    }
+
     // Initialize local Buffers.
     SecureZeroMemory(&winMetrics, sizeof(WindowMetrics));
     SecureZeroMemory(&errorMsg, sizeof(errorMsg));
 
+    // Writable home (Application Support on macOS, Documents on iOS - see WinSystemMacOS / WinSystemIOS); AppleApp::Run
+    // already made it the working directory, so relative paths resolve here too.
     baseDir = sysUtils.Get_Current_Directory();
+
+    // Copy the game data out of the read-only bundle and run from the writable home (the games open AND write files by
+    // path: high scores, replays, AI history, saves) - the Apple twin of AndroidApp::InstallAssets.
+    if (!AppleApp::InstallAssets())
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Apple] Game assets could not be fully installed to the writable data directory.");
 
     // Load in our Configuration file.
     config.loadConfig();
@@ -1387,6 +1567,12 @@ extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action)
         isLeftClicked = true;
     else if (action == 1)
         isLeftClicked = false;
+    // The vector games read the pointer from VectorPlatform on every non-Windows platform (PollGameInput, the arcade menu,
+    // How To Play ...), exactly as HandleLinuxEvent feeds it: position always, the left button on down / up.
+    VectorPlatform::g_pointer.x = x;
+    VectorPlatform::g_pointer.y = y;
+    if (action == 0 || action == 1)
+        VectorPlatform::SetButton(1, action == 0);
     // Clamp to the window (mirrors the Linux motion handler).
     if (cursorPos.x >= winMetrics.width)
         myMouseCoords.x = static_cast<float>(winMetrics.width - 1);
@@ -1508,7 +1694,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         }
 
         // Initialize our Packer / UNPacker class
-        if (!punPack.Initialize())
+        if (!punPack.IsInitialized() && !punPack.Initialize())    // normally already initialised above, before the configuration was read
         {
             debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[Initialization] Failed to initialize PUNPack!");
             CloseEngineWindow(hInstance);
@@ -1523,7 +1709,19 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                 CloseEngineWindow(hInstance);
                 return EXIT_FAILURE;
             }
+            // Keep the legacy behavioral analyzer alive alongside the bounded
+            // game-history worker so live strategy snapshots are produced
+            // during play, not only after a session has completed.
+            if (!gamingAI.StartMonitoring())
+                debug.logLevelMessage(LogLevel::LOG_WARNING, L"[GamingAI] Live monitoring could not be started; using history strategy fallback.");
+            // Development aid (Includes.h): the strategic AI self test - every scenario plus the benchmark, results in the log.
+            #if defined(DEFINE_SIALS_SELFTEST)
+                GamingAI::RunStrategySelfTest(true);
+            #endif
         #endif
+
+        // Vector game recording uses GamingAI's bounded event interface below.
+        // Legacy SCENE_GAMEPLAY monitoring remains explicitly controlled by its API.
 
         // Obtain Window Metrics
         sysUtils.GetWindowMetrics(hwnd, winMetrics);
@@ -1601,9 +1799,24 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         //   Windowed / Borderless — OS cursor visible on title bar or outside the window;
         //                           hidden inside the client area by WM_SETCURSOR in WindowProc.
         //   Exclusive fullscreen  — OS cursor fully suppressed; engine renders its own cursor.
-        if (config.myConfig.displayMode == 2)
-            sysUtils.DisableMouseCursor();
-        renderer->SetDisplayMode();
+        if (!renderer->SetDisplayMode()) {
+            debug.logLevelMessage(LogLevel::LOG_WARNING, L"[SYSTEM]: Requested display mode failed; restoring a bordered window.");
+            if (!renderer->SetDisplayMode(DisplayMode::Windowed, config.myConfig.resolutionWidth,
+                config.myConfig.resolutionHeight, config.myConfig.refreshRate)) {
+            #if defined(PLATFORM_WINDOWS)
+                MessageBox(hwnd, L"Unable to initialise the requested display mode or recover a windowed renderer.",
+                    L"Display mode failed", MB_OK | MB_ICONERROR);
+            #else
+                // Linux / Android have no engine message box: the log is the report.
+                debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[SYSTEM]: Unable to initialise the requested display mode or recover a windowed renderer.");
+            #endif
+                return EXIT_FAILURE;
+            }
+            config.myConfig.displayMode = 0;
+        }
+        // A rejected exclusive request must not leave a windowed fallback with
+        // the OS cursor globally suppressed.
+        if (winMetrics.isFullScreen) sysUtils.DisableMouseCursor();
 
         #if defined(_DEBUG)
             // Enable hot-reloading in debug builds
@@ -1630,8 +1843,8 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         // Initialise our FX Manager
         fxManager.Initialize();
 
-        // Initialize TTSManager (Text To Speech: Windows SAPI, Linux eSpeak-ng)
-        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+        // Initialize TTSManager (Text To Speech: Windows SAPI, Linux eSpeak-ng, Android JNI, Apple AVSpeechSynthesizer)
+        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
             // Initialise our TTS Manager
             if (!ttsManager.Initialize()) {
                 debug.logLevelMessage(LogLevel::LOG_WARNING, L"TTS system initialization failed - continuing without TTS");
@@ -1704,26 +1917,11 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
             return EXIT_FAILURE;
         }
 
-        // Apply window geometry now that threads are running (Windows only:
-        // on Linux the X11 window is created at the configured size by
-        // CreateLinuxWindow() and the renderer owns its own geometry).
-    #if defined(PLATFORM_WINDOWS)
-        // Apply window geometry now that threads are running.
-        if (winMetrics.isBorderless)
-        {
-            int monW = GetSystemMetrics(SM_CXSCREEN);
-            int monH = GetSystemMetrics(SM_CYSCREEN);
-            SetWindowPos(hwnd, HWND_TOP, 0, 0, monW, monH, SWP_FRAMECHANGED);
-        }
-        else if (!winMetrics.isFullScreen)
-        {
-            RECT rc = { 0, 0, config.myConfig.resolutionWidth, config.myConfig.resolutionHeight };
-            AdjustWindowRect(&rc, WS_WINDOWED_FIXED, FALSE);
-            SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
-            sysUtils.CenterSystemWindow(hwnd);
-        }
-    #endif
+        // Linux: the X11 window is created at the configured size by CreateLinuxWindow()
+        // and the renderer owns its own geometry; Android uses the native window.
+        // SetDisplayMode has already placed the window and sized the render
+        // targets. Reapplying config geometry here would undo work-area fitting
+        // or move a borderless window back onto the primary monitor.
 
 //        std::wstring alert = L"This is an alert status message.\n\n"
 //        L"Congratulations if you're seeing this window!\n"
@@ -1788,7 +1986,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
 
             screenRecorder.SetMicMonitorGain(static_cast<float>(cfg.microphoneVolume));
             screenRecorder.SetMicRecordGain (static_cast<float>(cfg.microphoneVolume));
-            #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+            #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
                 // Always hand the volume to the speech engine, whether or not Text-to-Speech is switched on right now: the manager remembers it, so a line spoken after the
                 // switch is turned on already uses the slider's value (it used to keep the old volume until the slider was moved again).
                 if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR)
@@ -1797,8 +1995,8 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         });
 
         // Add TTS announcement for Startup Splash Screen (Windows SAPI,
-        // Linux eSpeak-ng, Apple AVSpeechSynthesizer; Android uses the platform TTS in Phase D).
-    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+        // Linux eSpeak-ng, Android platform TTS, Apple AVSpeechSynthesizer).
+    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
         if (config.myConfig.UseTTS)
         {
             if (ttsManager.GetPlaybackState() != TTSPlaybackState::STATE_ERROR) {
@@ -1814,13 +2012,15 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         //  --------------------------------------------------------------------------
         sysUtils.StartTimer();                                  // Start the system timer
         OpenStartMovieAndPlay();                                // Start the opening movie
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
-        // From here the main loop is running: fatal errors may now request
-        // a quit (see Debug::EmitMessage). Startup errors above this point
-        // are logged only, so a missing intro movie cannot kill the engine
-        // before its first frame.
-        g_cpgeMainLoopActive.store(true);
-#endif
+
+        #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
+            // From here the main loop is running: fatal errors may now request
+            // a quit (see Debug::EmitMessage). Startup errors above this point
+            // are logged only, so a missing intro movie cannot kill the engine
+            // before its first frame.
+            g_cpgeMainLoopActive.store(true);
+        #endif
+        
         while (!g_cpgeQuitRequested.load())
         {
             // PumpPlatformMessages() dispatches ONE pending OS message (or X11
@@ -2073,7 +2273,8 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                     // when OFF, neither the menu entry nor HOME can start a
                     // recording — the request is consumed and ignored.  The menu
                     // entry is hidden in that state; HOME is a silent no-op.
-                    if (!config.myConfig.enableRecording)
+                    // (The master switch only applies on mobile / Apple: on Windows / Linux HOME always works - RecordingGate::kMobileRecordingLimits.)
+                    if (RecordingGate::kMobileRecordingLimits && !config.myConfig.enableRecording)
                     {
                         debug.logLevelMessage(LogLevel::LOG_INFO, L"[REC] Recording is disabled in Game Play options — toggle ignored.");
                     }
@@ -2597,10 +2798,16 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                     renderer->RenderFrame();
                 #endif
             }
+            #if !defined(PLATFORM_WINDOWS) && defined(RENDERER_IS_THREAD)
+                // Linux / Android: the render thread draws, so this loop only pumps events and watches scenes.  Without a pause it
+                // spins a whole core, which heats a phone and slows the render thread through throttling.
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            #endif
         } // End of main loop (exits when g_cpgeQuitRequested is set)
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
-        g_cpgeMainLoopActive.store(false);
-#endif
+
+        #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
+            g_cpgeMainLoopActive.store(false);
+        #endif
     }
     catch (const std::exception& e)
     {
@@ -2642,7 +2849,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
     scene.CleanUp();
 
     // TTS Stop
-    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+    #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID) || defined(PLATFORM_APPLE)
         if (config.myConfig.UseTTS)
         {
             ttsManager.Stop();                          // Stop immediately
@@ -2724,6 +2931,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
     soundManager.StopPlaybackThread();
     soundManager.CleanUp();
 
+    AssetCache::Flush();                                    // finish any decoded-image cache write before PUNPack goes away
     // Destory our PUNPack Class.
     punPack.Cleanup();
 
@@ -2808,6 +3016,10 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
 }
 
 #if defined(PLATFORM_WINDOWS)
+// THE LAST GOOD OUTER SIZE of the windowed / borderless window (see WM_GETMINMAXINFO and WM_SIZE below).  WM_GETMINMAXINFO used to lock the window to whatever GetWindowRect returned AT THAT
+// MOMENT.  A MINIMISED window reports a tiny rectangle (about 160 x 28 at -32000,-32000: just a title bar), so when the message arrived while the window was iconic (minimise / restore, Alt+Tab,
+// a display going to sleep) the window was locked to that size and came back as "a small title with no client area".  The size is now remembered only from sane, non-iconic rectangles.
+static int g_wndLockW = 0, g_wndLockH = 0;
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
     switch (uMsg)
@@ -2820,11 +3032,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             // For borderless there is no non-client area, so this always fires for HTCLIENT.
             // For fullscreen the cursor was suppressed globally via ShowCursor(FALSE) so this
             // message is irrelevant, but we guard it anyway for correctness.
-            if (!winMetrics.isFullScreen && LOWORD(lParam) == HTCLIENT) {
+            if (LOWORD(lParam) == HTCLIENT) {                                              // (fullscreen too: the counter fix below may have left it at 0)
                 SetCursor(nullptr);
                 return TRUE;
             }
-            return DefWindowProc(hwnd, uMsg, wParam, lParam);
+            // NON-CLIENT (title bar, minimise / maximise / close buttons, resize borders) in a window: every renderer calls
+            // sysUtils.DisableMouseCursor() (ShowCursor(FALSE)) when it starts, and that display counter hides the cursor over
+            // the WHOLE window, title bar included - so the close / minimise buttons could not be seen.  Bring the counter
+            // back to exactly 0 (shown) here; the client area stays hidden by SetCursor(nullptr) above, and exclusive
+            // fullscreen re-hides it through its own DisableMouseCursor call.  Two ShowCursor calls per WM_SETCURSOR: trivial.
+            if (!winMetrics.isFullScreen && LOWORD(lParam) != HTNOWHERE) {
+                int shown = ShowCursor(TRUE);
+                while (shown < 0) shown = ShowCursor(TRUE);
+                while (shown > 0) shown = ShowCursor(FALSE);
+            }
+            return DefWindowProc(hwnd, uMsg, wParam, lParam);                              // the right arrow / resize cursor for the spot
         }
 
         case WM_MOUSEMOVE:
@@ -2946,18 +3168,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 
         case WM_GETMINMAXINFO:
         {
+            if (threadManager.threadVars.bSettingFullScreen.load())
+                return DefWindowProc(hwnd, uMsg, wParam, lParam);
             // Prevent the window from being resized or maximised in Windowed and Borderless modes.
             // Fullscreen is handled by the OS/exclusive mode; no restriction needed there.
             if (!winMetrics.isFullScreen)
             {
                 MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
 
-                // Calculate the required outer window size for the configured client resolution.
-                RECT rc = { 0, 0, config.myConfig.resolutionWidth, config.myConfig.resolutionHeight };
-                if (!winMetrics.isBorderless)
-                    AdjustWindowRect(&rc, WS_WINDOWED_FIXED, FALSE);
-                const int totalW = rc.right  - rc.left;
-                const int totalH = rc.bottom - rc.top;
+                // Lock the actual fitted outer size, not an oversized config mode.
+                // It already includes this monitor's DPI-specific non-client frame.
+                // Refresh the remembered size only from a SANE rectangle: not while iconic / maximised, not the minimised parking spot, not a title-bar-sized rectangle.  Otherwise lock to the
+                // last good size; with none yet, lock nothing (never lock to a bogus size).
+                RECT rc = {};
+                if (!IsIconic(hwnd) && !IsZoomed(hwnd) && GetWindowRect(hwnd, &rc) && rc.left > -30000 && rc.top > -30000 && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 200)
+                { g_wndLockW = rc.right - rc.left; g_wndLockH = rc.bottom - rc.top; }
+                if (g_wndLockW <= 0 || g_wndLockH <= 0) return DefWindowProc(hwnd, uMsg, wParam, lParam);
+                const int totalW = g_wndLockW;
+                const int totalH = g_wndLockH;
 
                 // Lock both min and max to the same size to prevent any resize.
                 mmi->ptMinTrackSize.x = totalW;
@@ -3007,6 +3235,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             // --- Restore from minimise ---
             if (renderer && renderer->bIsInitialized.load())
                 renderer->bIsMinimized.store(false);
+
+            // --- SELF-HEAL: a restored window that has collapsed to a title bar (no client area) is put back to its last good size.  (This was the "small title, no client area" bug; the cause is
+            //     fixed in WM_GETMINMAXINFO above, this repairs any other path that leaves the window tiny.)  SetWindowPos re-enters WM_SIZE, which bResizeInProgress turns away.
+            if (!winMetrics.isFullScreen && g_wndLockW > 0 && g_wndLockH > 0)
+            {
+                RECT cr = {};
+                if (GetClientRect(hwnd, &cr) && !IsIconic(hwnd) && ((cr.right - cr.left) < 200 || (cr.bottom - cr.top) < 120))
+                    SetWindowPos(hwnd, nullptr, 0, 0, g_wndLockW, g_wndLockH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
 
             // --- Sync winMetrics from the renderer's confirmed back-buffer dimensions ---
             // The renderer's SetFullExclusive / SetWindowedScreen / Resize() methods own the
@@ -3140,6 +3377,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
             // main loop to exit, and Cleanup() blocks waiting for them indefinitely.
             StopMusicPlayback();
             threadManager.threadVars.bIsShuttingDown.store(true);
+            {
+                // Let a frame already in flight finish while its window (and so its swap chain surface) still exists.  Bounded, so a
+                // stuck frame cannot hang the close; the PeekMessage call lets messages the render thread SENDS to this window through.
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (threadManager.threadVars.bIsRendering.load() && std::chrono::steady_clock::now() < until)
+                {
+                    MSG pending;
+                    PeekMessage(&pending, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             DestroyWindow(hwnd);
             return 0;
         }

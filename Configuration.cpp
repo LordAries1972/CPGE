@@ -2,6 +2,53 @@
 #include "Configuration.h"
 #include "Debug.h"
 #include "WinSystem.h"
+#include "RenderAngle.h"
+#include "PUNPack.h"
+#include <random>
+
+// ---- the config FILE is stored sealed: encrypted and checksummed (PunStatic: usable here, the global Configuration is built before punPack) ----
+// Layout: "CFG1" | CRC32 of the plain JSON | plain size | key length | random key | encrypted JSON.  The key is stored with the data, so this keeps
+// the settings from being read or edited casually and detects corruption / tampering; it is not a secret held elsewhere.  A plain JSON file
+// (older versions, or hand-edited) is still accepted and is rewritten sealed by the next save.
+extern PUNPack punPack;                                   // the game's PUNPack (main.cpp); initialised at the top of main(), before the first config.loadConfig()
+
+namespace
+{
+    // Use the initialised PUNPack instance when there is one; during static initialisation (the Configuration global is built before main runs) the
+    // instance-free PunStatic versions give identical results, so the file can be read at any time.
+    inline uint32_t CfgCrc(const void* d, size_t n) { return punPack.IsInitialized() ? punPack.CalculateChecksum(d, n) : PunStatic::Crc32(d, n); }
+    inline void CfgCipher(std::vector<uint8_t>& d, const std::vector<uint8_t>& k) { if (punPack.IsInitialized()) punPack.StreamCipher(d, k); else PunStatic::StreamCipher(d, k); }
+    constexpr uint8_t kCfgMagic[4] = { 'C', 'F', 'G', '1' };
+    inline void CfgPut32(std::vector<uint8_t>& v, uint32_t x) { for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i))); }
+    inline uint32_t CfgGet32(const uint8_t* p) { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); }
+    // Plain JSON text -> sealed bytes.
+    std::vector<uint8_t> CfgSeal(const std::string& text)
+    {
+        std::random_device rd; std::vector<uint8_t> key(32);
+        for (uint8_t& b : key) b = static_cast<uint8_t>(rd() & 0xFFu);        // a fresh key every save
+        std::vector<uint8_t> body(text.begin(), text.end());
+        std::vector<uint8_t> blob(kCfgMagic, kCfgMagic + 4);
+        CfgPut32(blob, CfgCrc(body.data(), body.size())); CfgPut32(blob, static_cast<uint32_t>(body.size())); CfgPut32(blob, static_cast<uint32_t>(key.size()));
+        blob.insert(blob.end(), key.begin(), key.end());
+        CfgCipher(body, key);
+        blob.insert(blob.end(), body.begin(), body.end());
+        return blob;
+    }
+    // Sealed bytes -> JSON text.  Returns 0 = opened and the checksum matched, 1 = not sealed (plain text: caller parses it as is), 2 = sealed but corrupt.
+    int CfgOpen(const std::vector<uint8_t>& raw, std::string& text)
+    {
+        if (raw.size() < 4 || std::memcmp(raw.data(), kCfgMagic, 4) != 0) { text.assign(raw.begin(), raw.end()); return 1; }
+        if (raw.size() < 16) return 2;
+        const uint32_t crc = CfgGet32(&raw[4]), size = CfgGet32(&raw[8]), keyLen = CfgGet32(&raw[12]);
+        if (keyLen == 0 || keyLen > 4096 || 16 + static_cast<size_t>(keyLen) + size != raw.size()) return 2;     // exact layout
+        const std::vector<uint8_t> key(raw.begin() + 16, raw.begin() + 16 + keyLen);
+        std::vector<uint8_t> body(raw.begin() + 16 + keyLen, raw.end());
+        CfgCipher(body, key);
+        if (CfgCrc(body.data(), body.size()) != crc) return 2;                                       // checksum verification
+        text.assign(body.begin(), body.end());
+        return 0;
+    }
+}
 
 extern Debug debug;
 extern SystemUtils sysUtils;
@@ -27,9 +74,9 @@ MyConfig Configuration::GetConfig() const {
 // Instance method to load the configuration from a file
 bool Configuration::loadConfig() {
 #if defined(PLATFORM_WINDOWS)
-    std::ifstream configStream(configFile);
+    std::ifstream configStream(configFile, std::ios::binary);
 #else
-    std::ifstream configStream(NarrowPathForFstream(configFile));
+    std::ifstream configStream(NarrowPathForFstream(configFile), std::ios::binary);
 #endif
     if (!configStream.is_open()) {
         debug.logLevelMessage(LogLevel::LOG_WARNING,
@@ -39,7 +86,7 @@ bool Configuration::loadConfig() {
         // saved defaults must already name a renderer this binary was built with.
         myConfig.rendererType = ValidateRendererForPlatform(myConfig.rendererType);
         if (!saveConfig()) {
-            debug.logLevelMessage(LogLevel::LOG_CRITICAL,
+            debug.logLevelMessage(LogLevel::LOG_WARNING,
                 L"[Configuration] Failed to save default GameConfig.cfg!");
         }
         return true;
@@ -47,8 +94,13 @@ bool Configuration::loadConfig() {
 
     // Deserialize the configuration from JSON
     try {
-        json j;
-        configStream >> j;
+        // Read the whole file; open it if sealed (decrypt + verify the file checksum), or take it as plain JSON (older / hand-edited file).
+        const std::vector<uint8_t> raw((std::istreambuf_iterator<char>(configStream)), std::istreambuf_iterator<char>());
+        std::string text;
+        const int sealState = CfgOpen(raw, text);
+        if (sealState == 2) throw std::runtime_error("GameConfig.cfg failed its checksum (corrupt or tampered)");   // handled below: log and keep the defaults
+        if (sealState == 1) debug.logLevelMessage(LogLevel::LOG_INFO, L"[Configuration] GameConfig.cfg is plain text: it will be saved encrypted from now on.");
+        json j = json::parse(text);
         myConfig.current_money = j["current_money"];
         myConfig.level = j["level"];
         myConfig.playMusic = j["playMusic"];
@@ -117,6 +169,8 @@ bool Configuration::loadConfig() {
         myConfig.brightness       = std::clamp(j.value("brightness", 1.0), 0.5, 1.5);
         myConfig.contrast         = std::clamp(j.value("contrast",   1.0), 0.5, 1.5);
         myConfig.renderAngle      = std::clamp(j.value("renderAngle", 0), 0, 3);   // Render Angle: 0 / 90 / 180 / 270 deg
+        myConfig.baseResolution   = std::clamp(j.value("baseResolution", 1), 0, 1);  // fixed 1176 x 864 internal resolution (RenderAngle.h)
+        RenderAngle::BaseOnRef()  = (myConfig.baseResolution != 0);                // read by every renderer when it latches its mode
         myConfig.emissionEnabled   = j.value("emissionEnabled", true);
         myConfig.emissionIntensity = std::clamp(j.value("emissionIntensity", 1.0), 0.0, 3.0);
         // Vector system quality: optional keys (older configs do not have them), clamped to the ranges the Video tab offers.
@@ -131,15 +185,21 @@ bool Configuration::loadConfig() {
         myConfig.chksum = j["chksum"];
     }
     catch (const std::exception& e) {
-        std::wstring msg = L"Error loading configuration: " + sysUtils.widen(e.what());
-        debug.logLevelMessage(LogLevel::LOG_ERROR, msg);
-        return false;
+        // An empty, unreadable, corrupt or tampered file must NEVER stop the program: log it as a warning (an error would close the application),
+        // reset every setting to its default and write a fresh sealed file, then carry on.
+        std::wstring msg = L"[Configuration] GameConfig.cfg could not be used (" + sysUtils.widen(e.what()) + L") - resetting ALL settings to defaults.";
+        debug.logLevelMessage(LogLevel::LOG_WARNING, msg);
+        configStream.close();
+        myConfig = MyConfig();
+        myConfig.rendererType = ValidateRendererForPlatform(myConfig.rendererType);
+        if (!saveConfig()) debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Configuration] Could not save the default configuration; continuing with defaults in memory.");
+        return true;
     }
 
     // Validate checksum, if fails, reset to defaults and force save
     if (!validateChecksum(myConfig)) 
     {
-        debug.logLevelMessage(LogLevel::LOG_ERROR, L"Checksum validation failed / Tamper Proof Protection detected - RESETTING!!!!");
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"Checksum validation failed / Tamper Proof Protection detected - RESETTING!!!!");   // a warning, not an error: an error dialog would close the program
 
         // Set to default base configuration
         myConfig = MyConfig();  // Default initialization
@@ -147,7 +207,7 @@ bool Configuration::loadConfig() {
 
         // Save default config immediately
         if (!saveConfig()) {
-            debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"Failed to save default configuration after checksum failure!");
+            debug.logLevelMessage(LogLevel::LOG_WARNING, L"Failed to save default configuration after checksum failure!");
         }
         else {
             #if defined(_DEBUG_CONFIGURATION_)
@@ -184,9 +244,13 @@ bool Configuration::loadConfig() {
 // Instance method to save the current configuration to a file
 bool Configuration::saveConfig() {
 #if defined(PLATFORM_WINDOWS)
-    std::ofstream configStream(configFile);
+    // Written to GameConfig.cfg.tmp first and renamed over the real file only after a complete write, so a failed or interrupted save can never leave an
+    // empty or half-written GameConfig.cfg behind (that was the cause of the empty-input startup error).
+    const std::wstring tmpFile = configFile + L".tmp";
+    std::ofstream configStream(tmpFile, std::ios::binary | std::ios::trunc);   // binary: the file is sealed bytes, not text
 #else
-    std::ofstream configStream(NarrowPathForFstream(configFile));
+    const std::wstring tmpFile = configFile + L".tmp";
+    std::ofstream configStream(NarrowPathForFstream(tmpFile), std::ios::binary | std::ios::trunc);
 #endif
     if (!configStream.is_open()) {
         std::wstring msg = L"Error opening config file for saving: " + configFile;
@@ -258,6 +322,7 @@ bool Configuration::saveConfig() {
         j["brightness"]       = myConfig.brightness;
         j["contrast"]         = myConfig.contrast;
         j["renderAngle"]      = myConfig.renderAngle;
+        j["baseResolution"]   = myConfig.baseResolution;
         j["emissionEnabled"]   = myConfig.emissionEnabled;
         j["emissionIntensity"] = myConfig.emissionIntensity;
         j["vectorQuality"]     = myConfig.vectorQuality;
@@ -270,7 +335,14 @@ bool Configuration::saveConfig() {
         j["vectorEffects"]     = myConfig.vectorEffects;
         j["chksum"] = calculateChecksum(myConfig);
 
-        configStream << j.dump(4);  // Pretty print the JSON with 4 spaces
+        const std::vector<uint8_t> sealed = CfgSeal(j.dump(4));                  // encrypt + checksum before it touches the disk
+        configStream.write(reinterpret_cast<const char*>(sealed.data()), static_cast<std::streamsize>(sealed.size()));
+        configStream.flush();
+        if (!configStream.good()) throw std::runtime_error("write failed");
+        configStream.close();
+        std::error_code renameEc;
+        std::filesystem::rename(std::filesystem::path(tmpFile), std::filesystem::path(configFile), renameEc);   // replaces the old file in one step
+        if (renameEc) throw std::runtime_error("could not replace GameConfig.cfg");
     }
     catch (const std::exception& e) {
 		std::wstring msg = L"Error saving configuration: " + sysUtils.widen(e.what());

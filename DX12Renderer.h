@@ -456,6 +456,8 @@ public:
         const std::wstring& fontName) override;                                 // Draw text with custom font
     void DrawMyTextStyled(const std::wstring& text, const Vector2& position,
         const MyColor& color, const TextRenderStyle& style) override;           // Draw styled text (bold/italic/etc)
+    bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1) override;
+    bool LoadSlotImage(int slot, const std::wstring& assetName) override;
     void DrawTexture(int textureId, const Vector2& position, const Vector2& size,
         const MyColor& tintColor, bool is2D) override;                          // Draw texture
     void RendererName(std::string sThisName) override;                          // Set renderer name

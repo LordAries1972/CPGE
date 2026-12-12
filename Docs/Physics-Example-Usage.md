@@ -13341,3 +13341,454 @@ See [Arcade setup, score/time records and Player Play-back](Arcade-Playback-Exam
 ## Road vehicle helpers (2026-11-20)
 
 `Physics::VehicleYawRate` (bicycle model, yaw rate capped by lateral grip so a car understeers), `Physics::FrictionCircleLateral` (braking / accelerating uses up grip that cornering then lacks), `Physics::CornerSpeed`, `Physics::PursuitCornerSpeed` (speed the tyres can hold on the arc to a pure-pursuit aim point) and `Physics::StopSpeed` (sqrt(2 decel distance)). Street Thug uses them in `StCarPhysics` and in the traffic driver (`StTrafficDrive`): sweeping bends and junction turns are taken at a speed the tyres can hold, and a car that brakes hard in a bend slides more.
+
+
+## Pool (Alt+F11)
+`BilliardPhysics` is driven by `Pool.inl`: `MakeGeometry` (6 pockets), `Strike(cue, dir, tipSpeed, offA, offB)`, `Advance` and `AtRest`, with `BilliardTables` from MathPrecalculation.h. See `Docs/Pool-Example-Usage.md`.
+
+### BilliardPhysics: cue elevation, masse and jump (Physics.h / Physics.cpp)
+
+`Strike(cue, dirx, dirz, speed, offA, offB, geometry, elev)`: `elev` is the cue's butt angle in radians (0 to `kMaxCueElevation` = 1.25). The impulse (forward and down) acts at the contact point, so the spin is the cross product (contact point x impulse) / I. A raised cue plus side spin makes the ball curve (masse), and the downward part is thrown back up by the slate (a jump). `SlateBounce(ball, geometry, e, mu)` and `FlyStep(ball, geometry, h)` live in Physics.cpp and are used by `Step` for any ball with `y > 0` or `vy > 0`. Ball pairs more than 1.2 R apart in height do not collide, and `AtRest` waits for landing.
+
+## TablePhysics: 2D table-game physics (Classic Pinball, Alt+Shift+F1; 8 Dec 2026)
+
+`TablePhysics` (`Physics.h`, namespace `TablePhysics`) is the generic 2D
+table-game layer. First user: Classic Pinball (`PinballTables.inl` /
+`PinballPlay.inl`), which runs its ball at a fixed 600 Hz step through it.
+Everything here is plain floats, no allocation, no locks: safe to call every
+frame from a game's update loop. Nothing in this namespace knows about
+pinball — no `Pn*` types, no table constants, no bumper / flipper / plunger
+semantics. The game keeps its own policy (restitution values, sweep rates,
+tilt costs, launch speeds) and passes it in as parameters.
+
+The model, in one paragraph: a ball is a circle in the 2D plane; the table
+is segments (walls, rails, gates) and fixed circles (posts, bumpers).
+`CircleVsSegment` is the one collision primitive — closest point on the
+segment, unit normal out of it, penetration depth. The caller pushes the
+ball out by the penetration along the normal, then asks `DampedBounce2D`
+for the response. A pivot arm is a tapered arm on a hinge with a
+constant-rate sweep; a one-way gate is a segment with a blocking normal; a
+charged launcher is a 1D spring; a tilt meter charges a nudge impulse with
+a cost, decays with time, and reports its warn / tilt levels; ball-vs-ball
+is the equal-mass impulse of `BilliardPhysics::BallPair` without the spin;
+a path rider moves a body along a `CurvedPath2D` at speed with a height
+profile (one height per path coordinate). All arm angles are degrees,
+measured from +x (`FAST_SINCOS_DEG` does the lookup, so no `std::sin` /
+`std::cos` runs in the step loop).
+
+```cpp
+#include "Physics.h"   // TablePhysics lives here; needs MathPrecalculation.h (FAST_ lookups)
+using namespace TablePhysics;
+```
+
+### DampedBounce2D vs CalculateReflection2D — which one to use
+
+```cpp
+// TablePhysics::DampedBounce2D — normal-only damping (the table-game response).
+inline float DampedBounce2D(float& vx, float& vy, float nx, float ny, float restitution,
+                            float tangentialKeep, float surfaceVx = 0.0f, float surfaceVy = 0.0f,
+                            float restSpeed = 0.0f);
+// Physics::CalculateReflection2D — scales the WHOLE velocity (Physics.h).
+PhysicsVector2D CalculateReflection2D(const PhysicsVector2D& incomingVelocity,
+                                      const PhysicsVector2D& surfaceNormal,
+                                      float restitution = DEFAULT_RESTITUTION);
+```
+
+Use `DampedBounce2D` when the tangential speed must survive the hit: a
+ball rolling along a rail keeps almost all of its tangential speed (the
+`tangentialKeep` factor, 1 = no tangential loss), and only the normal
+component is damped by the restitution. A contact whose normal approach
+speed is below `restSpeed` does not bounce at all, so a ball can rest on a
+surface instead of jittering — that is how a ball cradles on a flipper.
+The return value is the normal approach speed (0 when the ball is already
+separating); callers use it as the hit strength.
+
+Use `CalculateReflection2D` when the whole velocity should be scaled by
+the restitution — the classic mirror bounce. Do **not** use it for a ball
+on a table: scaling the whole velocity stops a plunged ball dead in the
+top arch, because the arch turns the ball through 180 degrees and every
+contact along it would eat the tangential speed. That is the documented
+reason Classic Pinball does not use it (`PinballPlay.inl` header comment):
+its `PnBounce` is `DampedBounce2D` with `tangentialKeep` 0.9992 and
+`restSpeed` 9.0.
+
+```cpp
+// A ball rolling along a rail: the tangential speed survives, the normal speed bounces.
+float vx = 60.0f, vy = -20.0f;                       // moving right and up, into a floor (normal (0, 1))
+const float hit = TablePhysics::DampedBounce2D(vx, vy, 0.0f, 1.0f, 0.35f, 0.9992f, 0.0f, 0.0f, 9.0f);
+// hit == 20 (the approach speed); vx is ~59.95 (tangential, kept), vy is +7 (normal, damped by 0.35).
+// The same hit through CalculateReflection2D would have scaled vx down to 21 — the ball would stop rolling.
+
+// A slow contact does not bounce: the ball rests.
+float svx = 3.0f, svy = -5.0f;
+TablePhysics::DampedBounce2D(svx, svy, 0.0f, 1.0f, 0.35f, 0.9992f, 0.0f, 0.0f, 9.0f);
+// svy is now 0 (normal component removed, no bounce) and svx is ~3 — the ball sits on the surface.
+```
+
+### CircleVsSegment — the one collision primitive
+
+```cpp
+inline bool CircleVsSegment(const PhysicsVector2D& centre, float radius,
+                            const PhysicsVector2D& a, const PhysicsVector2D& b,
+                            PhysicsVector2D& outNormal, float& outPenetration);
+```
+
+The closest point on segment `a`-`b` to `centre`, the unit normal from the
+segment toward the centre, and how far the circle of `radius` overlaps the
+segment. False when the circle does not touch the segment, or when its
+centre lies exactly on the segment (no normal exists). The caller pushes
+the centre out by `outPenetration` along `outNormal`, then asks
+`DampedBounce2D` for the response. A fixed circle (a post, a bumper) is
+the same primitive with a zero-length segment: the closest point is the
+circle's centre and the radius is the post / bumper radius plus the ball
+radius — that is how `PnCollideStatic` tests bumpers. Put an AABB reject
+around the call in the caller (broad phase) when the table has many
+segments; the primitive itself is the narrow phase.
+
+```cpp
+// Wall bounce: push out, then respond. (This is PnCollideStatic's segment path, generalised.)
+PhysicsVector2D n; float pen = 0.0f;
+if (TablePhysics::CircleVsSegment(PhysicsVector2D(ballX, ballY), ballR,
+                                  PhysicsVector2D(ax, ay), PhysicsVector2D(bx, by), n, pen))
+{
+    ballX += n.x * pen; ballY += n.y * pen;                       // push out of the wall
+    const float hit = TablePhysics::DampedBounce2D(ballVx, ballVy, n.x, n.y,
+                                                   wallRestitution, 0.9992f, 0.0f, 0.0f, 9.0f);
+    if (hit > 12.0f) { /* a hard hit: flash the wall, play the sound */ }
+}
+
+// A bumper as a zero-length segment: centre (cx, cy), radius bumperR + ballR.
+PhysicsVector2D bn; float bpen = 0.0f;
+if (TablePhysics::CircleVsSegment(PhysicsVector2D(ballX, ballY), bumperR + ballR,
+                                  PhysicsVector2D(cx, cy), PhysicsVector2D(cx, cy), bn, bpen))
+{
+    ballX += bn.x * bpen; ballY += bn.y * bpen;
+    TablePhysics::DampedBounce2D(ballVx, ballVy, bn.x, bn.y, 0.7f, 0.9992f, 0.0f, 0.0f, 9.0f);
+    ballVx += bn.x * 66.0f; ballVy += bn.y * 66.0f;              // the bumper's own kick, on top of the bounce
+}
+```
+
+### PivotArm2D / PivotSweepStep / PivotSurfaceVelocity / CircleVsPivotArm — a hinged arm
+
+```cpp
+struct PivotArm2D
+{
+    float px = 0.0f, py = 0.0f;                // pivot position
+    float length = 0.0f;                       // pivot to tip
+    float restDeg = 0.0f, upDeg = 0.0f;        // travel limits, degrees
+    float angleDeg = 0.0f;                     // current angle, degrees
+    float angularVelDeg = 0.0f;                // degrees / second (signed, set by PivotSweepStep)
+    float radiusBase = 0.0f, radiusTip = 0.0f; // arm half-width at the pivot and at the tip
+    bool driven = false;                       // true = sweeping toward upDeg, false = returning toward restDeg
+};
+inline void PivotSweepStep(PivotArm2D& arm, float dt, float upRateDeg, float downRateDeg);
+inline void PivotSurfaceVelocity(const PivotArm2D& arm, float t, float& outVx, float& outVy);
+inline bool CircleVsPivotArm(float cx, float cy, float radius, const PivotArm2D& arm,
+                             float& outNx, float& outNy, float& outPenetration, float& outT);
+```
+
+A tapered arm on a hinge. `PivotSweepStep` sweeps the arm toward its up
+angle (`driven`) or back toward its rest angle at a **constant** rate
+(degrees / second) — full speed at once, unlike a critically damped spring
+(`GamePhysics::SpringStep`), which starts too slowly to throw a ball. It
+sets `angularVelDeg` from the angle actually moved (0 at a limit).
+`PivotSurfaceVelocity` is the surface velocity at fraction `t` along the
+arm (0 = pivot, 1 = tip): the arm's angular velocity times the radius
+there, perpendicular to the arm. `CircleVsPivotArm` is the arm's collision
+test: the closest point on the arm's centreline, with the arm's half-width
+lerped from `radiusBase` to `radiusTip` there, plus the circle's radius.
+False when not touching, when the arm has no length, or when the centre
+lies exactly on the centreline. `outT` is the fraction along the arm of
+the contact — pass it to `PivotSurfaceVelocity` for the surface speed at
+the hit, then to `DampedBounce2D` as the surface velocity, so the moving
+face hands its own speed to the ball.
+
+```cpp
+// A flipper: 8.2 long, rest 28 deg, up -28 deg, tapering 1.5 -> 0.85 half-width.
+TablePhysics::PivotArm2D flipper;
+flipper.px = 17.2f; flipper.py = 107.0f; flipper.length = 8.2f;
+flipper.restDeg = 28.0f; flipper.upDeg = -28.0f; flipper.angleDeg = 28.0f;
+flipper.radiusBase = 1.5f; flipper.radiusTip = 0.85f;
+
+// Once per fixed step: sweep it. Held = sweeping up at 1150 deg/s, released = back at 620 deg/s.
+flipper.driven = buttonHeld;
+TablePhysics::PivotSweepStep(flipper, dt, 1150.0f, 620.0f);
+
+// Ball vs the arm: test, push out, hand it the surface velocity at the contact point.
+float nx = 0.0f, ny = 0.0f, pen = 0.0f, t = 0.0f;
+if (TablePhysics::CircleVsPivotArm(ballX, ballY, ballR, flipper, nx, ny, pen, t))
+{
+    ballX += nx * pen; ballY += ny * pen;
+    float sx = 0.0f, sy = 0.0f;
+    TablePhysics::PivotSurfaceVelocity(flipper, t, sx, sy);
+    TablePhysics::DampedBounce2D(ballVx, ballVy, nx, ny, 0.28f, 0.9992f, sx, sy, 9.0f);
+}
+```
+
+### OneWaySegment2D / CircleVsOneWaySegment — a one-way gate
+
+```cpp
+struct OneWaySegment2D
+{
+    float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;   // endpoints
+    float blockNx = 0.0f, blockNy = 0.0f;               // unit normal toward the blocked side
+};
+inline bool CircleVsOneWaySegment(float cx, float cy, float radius, const OneWaySegment2D& gate,
+                                  float& outNx, float& outNy, float& outPenetration);
+```
+
+A segment with a pass direction: `blockNx` / `blockNy` is the unit normal
+pointing toward the side the segment blocks from. A circle on that side
+collides with it (resolve with `CircleVsSegment` + `DampedBounce2D`); a
+circle on the other side passes through untouched. A ball that has already
+passed can never come back through the gate. Classic Pinball's plunger-lane
+gate is the first user: its blocking normal is `(dy, -dx) / length` of the
+gate segment, which points up-left toward the playfield, and the plunged
+ball is additionally skipped while `inLane` — so a plunged ball can never
+be caught by its own gate.
+
+```cpp
+// A gate from (53.5, 30) to (59, 24): blocks from the playfield side, lets the lane side through.
+const float gdx = 59.0f - 53.5f, gdy = 24.0f - 30.0f, gl = std::sqrt(gdx * gdx + gdy * gdy);
+TablePhysics::OneWaySegment2D gate{ 53.5f, 30.0f, 59.0f, 24.0f, gdy / gl, -gdx / gl };
+float nx = 0.0f, ny = 0.0f, pen = 0.0f;
+if (TablePhysics::CircleVsOneWaySegment(ballX, ballY, ballR, gate, nx, ny, pen))
+{
+    ballX += nx * pen; ballY += ny * pen;
+    TablePhysics::DampedBounce2D(ballVx, ballVy, nx, ny, 0.30f, 0.9992f, 0.0f, 0.0f, 9.0f);
+}
+// A ball on the lane side: CircleVsOneWaySegment returns false and the ball passes untouched.
+```
+
+### ChargedLauncher1D / LauncherChargeStep / LauncherRelease — a charged spring launcher
+
+```cpp
+struct ChargedLauncher1D
+{
+    float charge = 0.0f;                   // 0..1
+    float chargeRate = 1.0f;               // charge gained per second held
+    float minSpeed = 0.0f, maxSpeed = 0.0f; // launch speed at charge 0 and 1
+};
+inline void LauncherChargeStep(ChargedLauncher1D& l, bool held, float dt);
+inline float LauncherRelease(ChargedLauncher1D& l);
+```
+
+A 1D launcher: hold to charge, release to fire. `chargeRate` is the charge
+gained per second held; the launch speed is `minSpeed` at charge 0 and
+`maxSpeed` at charge 1. The caller picks the launch direction and applies
+the speed along it. `LauncherChargeStep` adds charge only while `held`;
+`LauncherRelease` returns the launch speed for the current charge and
+resets the charge to 0 — call it once, on the release edge. Classic
+Pinball's plunger is the first user: charge rate 0.85/s, launch
+118..196 units/s straight up the lane. (The gamepad's analog stick is a
+separate path: the stick position *is* the charge, so the game writes
+`launcher.charge` directly instead of stepping it — see
+`Docs/ClassicPinball-Example-Usage.md` chapter 14.5.)
+
+```cpp
+// Hold to wind back, release to fire. 0.5 s held at 0.85/s = charge 0.425 -> speed 118 + 78 * 0.425 = 151.15.
+TablePhysics::ChargedLauncher1D launcher{ 0.0f, 0.85f, 118.0f, 196.0f };
+if (buttonHeld) TablePhysics::LauncherChargeStep(launcher, true, dt);
+else if (wasHeld)
+{
+    const float speed = TablePhysics::LauncherRelease(launcher);   // charge resets to 0 here
+    ballVy = -speed;                                               // caller picks the direction: straight up the lane
+}
+```
+
+### TiltMeter / TiltMeterDecay / TiltMeterAdd / TiltMeterWarns / ApplyNudge2D — nudge and tilt
+
+```cpp
+struct TiltMeter
+{
+    float meter = 0.0f;            // 0..tiltLevel (1 = tilt, by convention)
+    float decayPerSec = 0.0f;      // meter lost per second
+    float warnLevel = 0.6f;        // above this the machine warns (while not tilted)
+    float tiltLevel = 1.0f;        // at or above this the machine tilts
+    bool tilted = false;
+};
+inline void TiltMeterDecay(TiltMeter& m, float dt);
+inline bool TiltMeterAdd(TiltMeter& m, float cost);        // true only when this nudge just tilted the machine
+inline bool TiltMeterWarns(const TiltMeter& m);
+inline void ApplyNudge2D(float& vx, float& vy, float dx, float dy, float strength);
+```
+
+A nudge is an impulse along (`dx`, `dy`) of `strength`, charged against a
+meter that decays with time. The costs, the decay, and the warn / tilt
+levels are parameters of the meter — the policy (what a nudge costs, when
+the machine warns, when it tilts) stays with the caller. `TiltMeterDecay`
+fades the meter toward 0 (never below it; a tilted machine stays tilted
+until the caller clears it) — call it every frame. `TiltMeterAdd` charges
+the meter by `cost` and returns true only when this nudge just tilted the
+machine (sets `tilted`); the caller reads `TiltMeterWarns` for the warning.
+`ApplyNudge2D` is the impulse itself: it adds (`dx`, `dy`) * `strength`
+to a 2D velocity — (`dx`, `dy`) need not be unit, the strength scales with
+it. Classic Pinball's policy: impulse 20, decay 0.22/s, warn 0.6, tilt
+1.0, costs 0.26 / 0.38 / 0.55 per nudge for RELAXED / STANDARD / STRICT —
+three STANDARD nudges tilt the machine (0.38 * 3 = 1.14).
+
+```cpp
+// Nudge on an input edge (never once per frame), while the game is live and not tilted.
+TablePhysics::TiltMeter meter{ tiltMeterValue, 0.22f, 0.6f, 1.0f, tilted };
+TablePhysics::TiltMeterDecay(meter, dt);                    // every frame: the meter fades
+// ... on a nudge input with direction (dx, dy):
+for (Ball& b : balls) if (b.live) TablePhysics::ApplyNudge2D(b.vx, b.vy, dx, dy, 20.0f);
+const bool justTilted = TablePhysics::TiltMeterAdd(meter, 0.38f);   // STANDARD cost
+if (justTilted) { /* tilt: flippers dead, no scoring, show T I L T */ }
+else if (TablePhysics::TiltMeterWarns(meter)) { /* show DANGER - DO NOT TILT */ }
+tiltMeterValue = meter.meter; tilted = meter.tilted;
+```
+
+### Disc2D / BallPair2D — ball vs ball
+
+```cpp
+struct Disc2D
+{
+    float x = 0.0f, y = 0.0f;      // centre
+    float vx = 0.0f, vy = 0.0f;    // velocity
+};
+inline float BallPair2D(Disc2D& a, Disc2D& b, float radius, float restitution);
+```
+
+Two equal-mass discs in the 2D plane. The normal impulse is the same
+equal-mass model as `BilliardPhysics::BallPair`, without the spin:
+separate any overlap (half each), then exchange the normal velocity with
+restitution `e` (1 = perfectly elastic). No tangential friction, no spin
+transfer — a table game that needs those uses `BilliardPhysics`. Returns
+the approach speed along the line of centres (0 when not touching or
+already separating). Classic Pinball's `PnCollideBalls` is this call with
+radius `kPnR` = 1.4 and restitution 0.9, run once per 600 Hz substep after
+all balls have stepped; balls on ramps or held in the saucer are skipped
+by the caller.
+
+```cpp
+// Two balls, 2.5 apart, closing at 15 units/s: they exchange the normal velocity.
+TablePhysics::Disc2D a{ 0.0f, 0.0f, 10.0f, 0.0f }, b{ 2.5f, 0.0f, -5.0f, 0.0f };
+const float approach = TablePhysics::BallPair2D(a, b, 1.4f, 0.9f);
+// approach == 15; a.vx == -4.25, b.vx == 9.25; a.x == -0.15, b.x == 2.65 (overlap separated half each).
+```
+
+### PathRider2D / PathSegmentAtDistance / PathPointAtDistance / PathRiderStep — riding a curve
+
+```cpp
+struct PathRider2D
+{
+    float dist = 0.0f;   // distance along the path from its start
+    float speed = 0.0f;  // units / second along the path (positive = forward)
+};
+inline int PathSegmentAtDistance(const CurvedPath2D& path, float dist, float& outFrac, float& outSegLen);
+inline void PathPointAtDistance(const CurvedPath2D& path, const float* heights, float dist,
+                                float& outX, float& outY, float& outH, float& outTx, float& outTy);
+inline int PathRiderStep(PathRider2D& rider, const CurvedPath2D& path, const float* heights,
+                         float gravity, float dt);
+```
+
+A body riding a `CurvedPath2D` at speed, with a height profile: `heights`
+holds one height per path coordinate (`path.coordinates.size()` entries;
+pass `nullptr` for a flat path). Gravity projected onto the path's slope
+speeds the rider up downhill and slows it uphill (`dv/dt = -gravity *
+dh/ds`), so a weak rider rolls back off the start and a strong one runs
+off the end — the crest behaviour falls out of the height profile, it is
+not a special case. `PathRiderStep` returns 0 while riding, +1 when the
+rider reaches the end of the path, -1 when it rolls back off the start.
+On an exit the rider is left at the endpoint (`dist` clamped); the caller
+reads the exit tangent with `PathPointAtDistance` and turns the rider's
+speed back into a free velocity. A minimum speed over a crest, if the game
+wants one, is the caller's policy (clamp `rider.speed` after the step) —
+not part of the rider. Note for the caller: `CreateCurvedPath2D` appends
+the raw control points after its samples, so heights must be built
+against `path.coordinates.size()`, not against the sampling resolution —
+or build the path by `AddPoint`-ing the samples directly, as
+`PnBuildRamp` does (72 points, one height each). Classic Pinball's ramps
+are the first user — with one deliberate exception recorded in
+`PnStepRamp`: the ramp's own zone pull (climb -0.34, level -0.04, descent
++0.34 of gravity by `rt`) stays pinball-side, because the true height
+gradient is about half as strong and would let weak entries complete that
+the original rolls back; the rider is therefore stepped with gravity 0
+and the zone pull is applied to its speed first, in the original order.
+
+```cpp
+// Ride a 72-point ramp path (heights: one per path coordinate) at entry speed 120.
+TablePhysics::PathRider2D rider{ 0.0f, 120.0f * 0.95f };
+while (true)
+{
+    const int end = TablePhysics::PathRiderStep(rider, rampPath, rampHeights, 88.0f, 1.0f / 600.0f);
+    float x = 0.0f, y = 0.0f, h = 0.0f, tx = 0.0f, ty = 0.0f;
+    TablePhysics::PathPointAtDistance(rampPath, rampHeights, rider.dist, x, y, h, tx, ty);
+    if (end < 0) { /* rolled back: leave along the entrance tangent */ break; }
+    if (end > 0) { /* completed: drop out at the exit */ break; }
+    // ... draw the ball at (x, y, h) while riding ...
+}
+```
+
+### HeightTransition and CeilingIntersects — raised levels (8 Dec 2026)
+
+A body moving between two heights — a ball up a ramp onto a raised
+floor, a ball dropping off its edge — eases from `from` to `target`
+over `dur` seconds with the precalculated ease-in-out table
+(`FAST_EASE_IN_OUT`, `MathPrecalculation.h`), so the height never
+snaps and ends exactly on its target. The caller starts the transition
+once, on the level change, and steps it every frame until it settles;
+stepping a settled transition just returns the target. Heights are
+surface heights under the body (its centre is height + radius), never
+a snap: `from` and `target` differ by the step the body is climbing
+or dropping. First user: Classic Pinball's upper floors
+(`PinballPlay.inl` — `PnBall.level` / `PnBall.h` / `PnBall.hTr`),
+documented in `Docs/ClassicPinball-Example-Usage.md`, chapter 23.
+Nothing here knows about pinball — no `Pn*` types, no floor
+constants, no ramp semantics.
+
+```cpp
+// Physics.h, namespace TablePhysics
+struct HeightTransition
+{
+    float from = 0.0f, target = 0.0f;  // start / end surface heights
+    float t = 1.0f;                    // elapsed fraction 0..1 (1 = settled, exactly on target)
+    float dur = 0.45f;                 // seconds for the whole ease
+};
+
+// Starts (or restarts) a transition.  from == target settles at once - no step runs.
+inline void HeightTransitionStart(HeightTransition& tr, float from, float target, float dur = 0.45f);
+
+// One step of the transition: advances the elapsed fraction by dt and returns the eased height.
+// Never overshoots the target; at t = 1 the returned height is exactly the target and stays there.
+// A non-positive dt returns the current eased height without advancing.
+inline float HeightTransitionStep(HeightTransition& tr, float dt);
+
+// True when the transition has run out (t = 1): the height is exactly the target.
+inline bool HeightTransitionSettled(const HeightTransition& tr) { return tr.t >= 1.0f; }
+
+// True when a body resting on a surface of height `h` would touch a ceiling at `ceilingH`:
+// its centre is h + radius, its top h + 2 * radius.  The caller decides what to do about it
+// (transfer, block, ignore).
+inline bool CeilingIntersects(float h, float radius, float ceilingH)
+{
+    return h + 2.0f * radius > ceilingH;
+}
+```
+
+```cpp
+// A ball climbing onto a raised floor at height 6.0, then dropping off it.
+// Start once, on the level change; step every frame until settled.
+TablePhysics::HeightTransition hTr;
+TablePhysics::HeightTransitionStart(hTr, 0.0f, 6.0f);          // from the playfield to the floor
+float h = 0.0f;
+while (!TablePhysics::HeightTransitionSettled(hTr))
+    h = TablePhysics::HeightTransitionStep(hTr, 1.0f / 600.0f);
+// h is now exactly 6.0f — the step never overshoots, and a settled step
+// just returns the target, so stepping again is harmless.
+
+// A lower ball under that floor: does it touch the ceiling?
+// A ball on the playfield (h = 0, radius 1.4) clears it: top 2.8 < 6.
+const bool touches = TablePhysics::CeilingIntersects(0.0f, 1.4f, 6.0f);   // false
+// A ball riding a ramp under the same floor touches it once its ramp
+// height passes ceilingH - 2 * radius (6 - 2.8 = 3.2).
+const bool riding = TablePhysics::CeilingIntersects(4.0f, 1.4f, 6.0f);    // true (top 6.8 > 6)
+```
+
+Rules for callers: start the transition exactly once per level change
+(restarting it every frame pins the body at the start height); step it
+every frame, including while the body is held (a ball caught mid-drop
+must not hang in the air); never write the height directly while a
+transition is running — the step owns it until it settles. `from ==
+target` settles at once, so a zero-height change costs nothing.

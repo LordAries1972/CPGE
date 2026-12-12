@@ -1976,16 +1976,25 @@ std::vector<uint8_t> PUNPack::CompressLZ77(const std::vector<uint8_t>& input) co
 
         size_t inputPos = 0;
 
+        // Match finder: a 3-byte hash head table plus a per-position chain (depth-limited) replaces the old scan of every window byte.
+        // The OUTPUT FORMAT is unchanged, so DecompressLZ77 and every file packed earlier still work; only the encode speed changes.
+        constexpr int kHashBits = 15; constexpr int kChainDepth = 48;
+        std::vector<int32_t> head(static_cast<size_t>(1) << kHashBits, -1), chain(input.size(), -1);
+        auto hash3 = [&](size_t p) -> size_t { return static_cast<size_t>(((static_cast<uint32_t>(input[p]) << 16) | (static_cast<uint32_t>(input[p + 1]) << 8) | input[p + 2]) * 2654435761u >> (32 - kHashBits)); };
+        size_t indexed = 0;                                                  // positions below this are already in the hash chains
+
         while (inputPos < input.size())
         {
+            while (indexed < inputPos) { if (indexed + 2 < input.size()) { const size_t h = hash3(indexed); chain[indexed] = head[h]; head[h] = static_cast<int32_t>(indexed); } ++indexed; }
             size_t bestMatchDistance = 0;
             size_t bestMatchLength = 0;
 
-            // Look for the longest match in the sliding window
-            size_t windowStart = (inputPos >= windowSize) ? inputPos - windowSize : 0;
-
-            for (size_t searchPos = windowStart; searchPos < inputPos; ++searchPos)
+            // Walk the candidates for this 3-byte prefix, nearest first, inside the sliding window.
+            int32_t cand = (inputPos + 2 < input.size()) ? head[hash3(inputPos)] : -1;
+            for (int depth = 0; cand >= 0 && depth < kChainDepth; ++depth, cand = chain[static_cast<size_t>(cand)])
             {
+                const size_t searchPos = static_cast<size_t>(cand);
+                if (inputPos - searchPos > windowSize) break;
                 size_t matchLength = 0;
 
                 // Count matching bytes
@@ -2894,3 +2903,408 @@ uint32_t PUNPack::CalculateCRC32Fast(const void* data, size_t size) const
 }
 
 #pragma warning(pop)
+
+// ================================================================================================
+//  OPTIONAL EXTRAS (added 2026-12-09): hash-chain LZ77 (above), a ChaCha20-style stream cipher, and the .gz / .tar / .zip containers.
+//  NOT part of any gameplay or save path: nothing in the game calls the containers, they exist for tools and the asset cache, so the
+//  proven pack / unpack / save code is untouched.  Everything here is allocation-light, thread-safe (no shared state) and exception-free:
+//  a bad input returns false / empty rather than throwing.
+// ================================================================================================
+namespace
+{
+    // DEFLATE (RFC 1951) length / distance tables, shared by the encoder and the decoder.
+    const uint16_t kLenBase[29] = { 3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258 };
+    const uint16_t kLenExt[29]  = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0 };
+    const uint16_t kDistBase[30] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577 };
+    const uint16_t kDistExt[30]  = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13 };
+    constexpr size_t kPunMaxInflate = 256u * 1024u * 1024u;                 // refuse to expand past 256 MB (a corrupt or hostile stream)
+
+    // ---- encoder: fixed-Huffman DEFLATE with a hash-chain match finder ----
+    struct PunBitOut
+    {
+        std::vector<uint8_t>& o; uint32_t buf; int cnt;
+        explicit PunBitOut(std::vector<uint8_t>& out) : o(out), buf(0), cnt(0) {}
+        void Put(uint32_t v, int n) { buf |= v << cnt; cnt += n; while (cnt >= 8) { o.push_back(static_cast<uint8_t>(buf & 0xFFu)); buf >>= 8; cnt -= 8; } }
+        void Flush() { if (cnt > 0) { o.push_back(static_cast<uint8_t>(buf & 0xFFu)); buf = 0; cnt = 0; } }
+    };
+    uint32_t PunRev(uint32_t c, int n) { uint32_t r = 0; for (int i = 0; i < n; ++i) { r = (r << 1) | (c & 1u); c >>= 1; } return r; }   // Huffman codes go out MSB first
+    void PunPutLit(PunBitOut& b, int sym)                                    // the fixed literal / length code
+    {
+        if (sym < 144) b.Put(PunRev(0x30u + static_cast<uint32_t>(sym), 8), 8);
+        else if (sym < 256) b.Put(PunRev(0x190u + static_cast<uint32_t>(sym - 144), 9), 9);
+        else if (sym < 280) b.Put(PunRev(static_cast<uint32_t>(sym - 256), 7), 7);
+        else b.Put(PunRev(0xC0u + static_cast<uint32_t>(sym - 280), 8), 8);
+    }
+    std::vector<uint8_t> PunDeflate(const uint8_t* in, size_t n)
+    {
+        std::vector<uint8_t> out; out.reserve(n / 2 + 64);
+        PunBitOut b(out);
+        b.Put(1, 1); b.Put(1, 2);                                            // one final block, fixed Huffman
+        constexpr int kHashBits = 15; constexpr size_t kWindow = 32768; constexpr int kChain = 32; constexpr size_t kMaxLen = 258;
+        std::vector<int32_t> head(static_cast<size_t>(1) << kHashBits, -1), prev(n > 0 ? n : 1, -1);
+        auto hash3 = [&](size_t p) -> size_t { return static_cast<size_t>(((static_cast<uint32_t>(in[p]) << 16) | (static_cast<uint32_t>(in[p + 1]) << 8) | in[p + 2]) * 2654435761u >> (32 - kHashBits)); };
+        size_t pos = 0, inserted = 0;
+        while (pos < n)
+        {
+            while (inserted < pos) { if (inserted + 2 < n) { const size_t h = hash3(inserted); prev[inserted] = head[h]; head[h] = static_cast<int32_t>(inserted); } ++inserted; }   // index everything behind pos
+            size_t bestLen = 0, bestDist = 0;
+            if (pos + 2 < n)
+            {
+                int32_t cand = head[hash3(pos)];
+                for (int depth = 0; cand >= 0 && depth < kChain; ++depth)
+                {
+                    const size_t c = static_cast<size_t>(cand);
+                    if (pos - c > kWindow) break;
+                    size_t len = 0; const size_t lim = (n - pos < kMaxLen) ? n - pos : kMaxLen;
+                    while (len < lim && in[c + len] == in[pos + len]) ++len;
+                    if (len > bestLen) { bestLen = len; bestDist = pos - c; if (len == lim) break; }
+                    cand = prev[c];
+                }
+            }
+            if (bestLen >= 3)
+            {
+                int li = 28; while (li > 0 && kLenBase[li] > bestLen) --li;
+                PunPutLit(b, 257 + li); if (kLenExt[li]) b.Put(static_cast<uint32_t>(bestLen - kLenBase[li]), kLenExt[li]);
+                int di = 29; while (di > 0 && kDistBase[di] > bestDist) --di;
+                b.Put(PunRev(static_cast<uint32_t>(di), 5), 5); if (kDistExt[di]) b.Put(static_cast<uint32_t>(bestDist - kDistBase[di]), kDistExt[di]);
+                pos += bestLen;
+            }
+            else { PunPutLit(b, in[pos]); ++pos; }
+        }
+        PunPutLit(b, 256); b.Flush();                                         // end of block
+        return out;
+    }
+
+    // ---- decoder: stored, fixed and dynamic blocks (so externally made .gz / .zip files read too) ----
+    struct PunBitIn
+    {
+        const uint8_t* p; size_t n; size_t pos; uint32_t buf; int cnt; bool err;
+        PunBitIn(const uint8_t* d, size_t len) : p(d), n(len), pos(0), buf(0), cnt(0), err(false) {}
+        uint32_t Bits(int need)
+        {
+            uint32_t v = buf;
+            while (cnt < need) { if (pos >= n) { err = true; return 0; } v |= static_cast<uint32_t>(p[pos++]) << cnt; cnt += 8; }
+            buf = v >> need; cnt -= need;
+            return v & ((1u << need) - 1u);
+        }
+    };
+    struct PunHuff { uint16_t count[16]; uint16_t symbol[320]; };
+    int PunBuildHuff(PunHuff& h, const uint16_t* length, int n)               // returns 0 for a complete code, < 0 over-subscribed, > 0 incomplete
+    {
+        for (int i = 0; i < 16; ++i) h.count[i] = 0;
+        for (int s = 0; s < n; ++s) h.count[length[s]]++;
+        if (h.count[0] == n) return 0;
+        int left = 1;
+        for (int len = 1; len <= 15; ++len) { left <<= 1; left -= h.count[len]; if (left < 0) return left; }
+        uint16_t offs[16]; offs[1] = 0;
+        for (int len = 1; len < 15; ++len) offs[len + 1] = static_cast<uint16_t>(offs[len] + h.count[len]);
+        for (int s = 0; s < n; ++s) if (length[s] != 0) h.symbol[offs[length[s]]++] = static_cast<uint16_t>(s);
+        return left;
+    }
+    int PunDecodeSym(PunBitIn& b, const PunHuff& h)
+    {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; ++len)
+        {
+            code |= static_cast<int>(b.Bits(1));
+            if (b.err) return -1;
+            const int count = h.count[len];
+            if (code - count < first) return h.symbol[index + (code - first)];
+            index += count; first += count; first <<= 1; code <<= 1;
+        }
+        return -1;
+    }
+    bool PunInflate(const uint8_t* in, size_t n, std::vector<uint8_t>& out)
+    {
+        PunBitIn b(in, n);
+        static const uint8_t kOrder[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
+        int last = 0;
+        do
+        {
+            last = static_cast<int>(b.Bits(1)); const int type = static_cast<int>(b.Bits(2));
+            if (b.err) return false;
+            if (type == 0)                                                    // stored: byte-align, LEN, NLEN, raw bytes
+            {
+                b.buf = 0; b.cnt = 0;
+                if (b.pos + 4 > b.n) return false;
+                const size_t len = static_cast<size_t>(b.p[b.pos]) | (static_cast<size_t>(b.p[b.pos + 1]) << 8);
+                const size_t nlen = static_cast<size_t>(b.p[b.pos + 2]) | (static_cast<size_t>(b.p[b.pos + 3]) << 8);
+                b.pos += 4;
+                if ((len ^ 0xFFFFu) != nlen || b.pos + len > b.n || out.size() + len > kPunMaxInflate) return false;
+                out.insert(out.end(), b.p + b.pos, b.p + b.pos + len); b.pos += len;
+            }
+            else if (type == 1 || type == 2)
+            {
+                PunHuff lit, dist; uint16_t lengths[320];
+                if (type == 1)
+                {
+                    int s = 0;
+                    for (; s < 144; ++s) lengths[s] = 8;
+                    for (; s < 256; ++s) lengths[s] = 9;
+                    for (; s < 280; ++s) lengths[s] = 7;
+                    for (; s < 288; ++s) lengths[s] = 8;
+                    PunBuildHuff(lit, lengths, 288);
+                    for (s = 0; s < 30; ++s) lengths[s] = 5;
+                    PunBuildHuff(dist, lengths, 30);
+                }
+                else
+                {
+                    const int nlen = static_cast<int>(b.Bits(5)) + 257, ndist = static_cast<int>(b.Bits(5)) + 1, ncode = static_cast<int>(b.Bits(4)) + 4;
+                    if (b.err || nlen > 286 || ndist > 30) return false;
+                    int idx = 0;
+                    for (; idx < ncode; ++idx) lengths[kOrder[idx]] = static_cast<uint16_t>(b.Bits(3));
+                    for (; idx < 19; ++idx) lengths[kOrder[idx]] = 0;
+                    PunHuff lencode;
+                    if (PunBuildHuff(lencode, lengths, 19) != 0) return false;
+                    idx = 0;
+                    while (idx < nlen + ndist)
+                    {
+                        int sym = PunDecodeSym(b, lencode);
+                        if (sym < 0) return false;
+                        if (sym < 16) lengths[idx++] = static_cast<uint16_t>(sym);
+                        else
+                        {
+                            uint16_t val = 0; int rep = 0;
+                            if (sym == 16) { if (idx == 0) return false; val = lengths[idx - 1]; rep = 3 + static_cast<int>(b.Bits(2)); }
+                            else if (sym == 17) rep = 3 + static_cast<int>(b.Bits(3));
+                            else rep = 11 + static_cast<int>(b.Bits(7));
+                            if (b.err || idx + rep > nlen + ndist) return false;
+                            while (rep--) lengths[idx++] = val;
+                        }
+                    }
+                    if (lengths[256] == 0) return false;                      // no end-of-block code
+                    const int e1 = PunBuildHuff(lit, lengths, nlen);
+                    if (e1 < 0 || (e1 > 0 && nlen - lit.count[0] != 1)) return false;
+                    const int e2 = PunBuildHuff(dist, lengths + nlen, ndist);
+                    if (e2 < 0 || (e2 > 0 && ndist - dist.count[0] != 1)) return false;
+                }
+                for (;;)
+                {
+                    const int sym = PunDecodeSym(b, lit);
+                    if (sym < 0) return false;
+                    if (sym < 256) { if (out.size() >= kPunMaxInflate) return false; out.push_back(static_cast<uint8_t>(sym)); }
+                    else if (sym == 256) break;
+                    else
+                    {
+                        const int li = sym - 257; if (li >= 29) return false;
+                        const size_t len = kLenBase[li] + b.Bits(kLenExt[li]);
+                        const int ds = PunDecodeSym(b, dist); if (ds < 0 || ds >= 30) return false;
+                        const size_t d = kDistBase[ds] + b.Bits(kDistExt[ds]);
+                        if (b.err || d > out.size() || out.size() + len > kPunMaxInflate) return false;
+                        size_t from = out.size() - d;
+                        for (size_t k = 0; k < len; ++k) out.push_back(out[from + k]);   // overlapping copies are legal: byte by byte
+                    }
+                }
+            }
+            else return false;
+        } while (!last);
+        return true;
+    }
+    inline void PunPut16(std::vector<uint8_t>& v, uint32_t x) { v.push_back(static_cast<uint8_t>(x)); v.push_back(static_cast<uint8_t>(x >> 8)); }
+    inline void PunPut32(std::vector<uint8_t>& v, uint32_t x) { PunPut16(v, x & 0xFFFFu); PunPut16(v, x >> 16); }
+    inline uint32_t PunGet16(const uint8_t* p) { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8); }
+    inline uint32_t PunGet32(const uint8_t* p) { return PunGet16(p) | (PunGet16(p + 2) << 16); }
+    inline uint32_t PunRol32(uint32_t v, int c) { return (v << c) | (v >> (32 - c)); }
+}
+
+// ---- stream cipher (ChaCha20 core, 20 rounds): the same call encrypts and decrypts ----
+// Stronger than the legacy XOR cipher and independent of MathPrecalculation, so it never depends on the other side's initialisation.
+// The key may be any length (folded / repeated to 256 bits); the nonce is derived from the key's CRC32.  Use a FRESH random key per item.
+uint32_t PunStatic::Crc32(const void* data, size_t size)
+{
+    static const std::vector<uint32_t> table = []()                          // built once, thread-safe (function-local static)
+    {
+        std::vector<uint32_t> t(256);
+        for (uint32_t i = 0; i < 256; ++i) { uint32_t c = i; for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1); t[i] = c; }
+        return t;
+    }();
+    uint32_t crc = 0xFFFFFFFFu; const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) crc = (crc >> 8) ^ table[(crc ^ p[i]) & 0xFFu];
+    return crc ^ 0xFFFFFFFFu;
+}
+void PUNPack::StreamCipher(std::vector<uint8_t>& data, const std::vector<uint8_t>& key) const { PunStatic::StreamCipher(data, key); }
+void PunStatic::StreamCipher(std::vector<uint8_t>& data, const std::vector<uint8_t>& key)
+{
+    if (data.empty() || key.empty()) return;
+    uint8_t k[32] = {};
+    const size_t span = (key.size() > 32) ? key.size() : 32;
+    for (size_t i = 0; i < span; ++i) k[i & 31] ^= key[i % key.size()];
+    uint32_t st[16] = { 0x61707865u, 0x3320646Eu, 0x79622D32u, 0x6B206574u };
+    for (int i = 0; i < 8; ++i) st[4 + i] = PunGet32(k + 4 * i);
+    st[12] = 0;
+    st[13] = Crc32(key.data(), key.size());
+    st[14] = static_cast<uint32_t>(key.size()) ^ 0xA5C3E1F7u;
+    st[15] = Crc32(k, 32);
+    size_t at = 0;
+    while (at < data.size())
+    {
+        uint32_t x[16]; for (int i = 0; i < 16; ++i) x[i] = st[i];
+        auto qr = [&x](int a, int b, int c, int d)
+        {
+            x[a] += x[b]; x[d] ^= x[a]; x[d] = PunRol32(x[d], 16);
+            x[c] += x[d]; x[b] ^= x[c]; x[b] = PunRol32(x[b], 12);
+            x[a] += x[b]; x[d] ^= x[a]; x[d] = PunRol32(x[d], 8);
+            x[c] += x[d]; x[b] ^= x[c]; x[b] = PunRol32(x[b], 7);
+        };
+        for (int r = 0; r < 10; ++r)
+        {
+            qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+            qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+        }
+        uint8_t block[64];
+        for (int i = 0; i < 16; ++i) { const uint32_t v = x[i] + st[i]; block[4 * i] = static_cast<uint8_t>(v); block[4 * i + 1] = static_cast<uint8_t>(v >> 8); block[4 * i + 2] = static_cast<uint8_t>(v >> 16); block[4 * i + 3] = static_cast<uint8_t>(v >> 24); }
+        const size_t take = (data.size() - at < 64) ? data.size() - at : 64;
+        for (size_t i = 0; i < take; ++i) data[at + i] ^= block[i];
+        at += take; ++st[12];                                                 // next block counter
+    }
+}
+
+// ---- .gz (RFC 1952) ----
+std::vector<uint8_t> PUNPack::GzipCompress(const std::vector<uint8_t>& in) const
+{
+    std::vector<uint8_t> gz = { 0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF };   // magic, deflate, no flags, no mtime, OS unknown
+    const std::vector<uint8_t> body = PunDeflate(in.data(), in.size());
+    gz.insert(gz.end(), body.begin(), body.end());
+    PunPut32(gz, CalculateChecksum(in.data(), in.size()));                    // CRC32 of the original
+    PunPut32(gz, static_cast<uint32_t>(in.size()));                           // ISIZE (mod 2^32)
+    return gz;
+}
+bool PUNPack::GzipDecompress(const std::vector<uint8_t>& gz, std::vector<uint8_t>& out) const
+{
+    out.clear();
+    if (gz.size() < 18 || gz[0] != 0x1F || gz[1] != 0x8B || gz[2] != 8) return false;
+    const uint8_t flags = gz[3]; size_t p = 10;
+    if (flags & 4) { if (p + 2 > gz.size()) return false; p += 2 + PunGet16(&gz[p]); }                                  // FEXTRA
+    if (flags & 8) { while (p < gz.size() && gz[p] != 0) ++p; ++p; }                                                   // FNAME
+    if (flags & 16) { while (p < gz.size() && gz[p] != 0) ++p; ++p; }                                                  // FCOMMENT
+    if (flags & 2) p += 2;                                                                                              // FHCRC
+    if (p + 8 > gz.size()) return false;
+    if (!PunInflate(gz.data() + p, gz.size() - p - 8, out)) { out.clear(); return false; }
+    const uint8_t* t = gz.data() + gz.size() - 8;
+    if (PunGet32(t) != CalculateChecksum(out.data(), out.size()) || PunGet32(t + 4) != static_cast<uint32_t>(out.size())) { out.clear(); return false; }   // the checksum
+    return true;
+}
+
+// ---- .tar (ustar, regular files, names up to 99 characters) ----
+std::vector<uint8_t> PUNPack::TarCreate(const std::vector<ArchiveEntry>& entries) const
+{
+    std::vector<uint8_t> tar;
+    for (const ArchiveEntry& e : entries)
+    {
+        uint8_t h[512] = {};
+        const size_t nameLen = (e.name.size() < 99) ? e.name.size() : 99;
+        std::memcpy(h, e.name.data(), nameLen);
+        std::memcpy(h + 100, "0000644", 8); std::memcpy(h + 108, "0000000", 8); std::memcpy(h + 116, "0000000", 8);
+        char num[16]; std::snprintf(num, sizeof(num), "%011llo", static_cast<unsigned long long>(e.data.size())); std::memcpy(h + 124, num, 12);
+        std::memcpy(h + 136, "00000000000", 12);                              // mtime 0
+        std::memset(h + 148, ' ', 8); h[156] = '0';                           // checksum field is spaces while summing
+        std::memcpy(h + 257, "ustar", 6); h[263] = '0'; h[264] = '0';
+        unsigned sum = 0; for (int i = 0; i < 512; ++i) sum += h[i];
+        std::snprintf(num, sizeof(num), "%06o", sum); std::memcpy(h + 148, num, 6); h[154] = 0; h[155] = ' ';
+        tar.insert(tar.end(), h, h + 512);
+        tar.insert(tar.end(), e.data.begin(), e.data.end());
+        tar.insert(tar.end(), (512 - e.data.size() % 512) % 512, 0);          // pad the data to a block
+    }
+    tar.insert(tar.end(), 1024, 0);                                           // two zero blocks end the archive
+    return tar;
+}
+bool PUNPack::TarExtract(const std::vector<uint8_t>& tar, std::vector<ArchiveEntry>& out) const
+{
+    out.clear(); size_t p = 0;
+    while (p + 512 <= tar.size())
+    {
+        const uint8_t* h = tar.data() + p;
+        bool zero = true; for (int i = 0; i < 512 && zero; ++i) zero = (h[i] == 0);
+        if (zero) return true;                                                // end marker
+        unsigned sum = 0; for (int i = 0; i < 512; ++i) sum += (i >= 148 && i < 156) ? 32u : h[i];
+        unsigned stored = 0; for (int i = 148; i < 154 && h[i] >= '0' && h[i] <= '7'; ++i) stored = stored * 8 + static_cast<unsigned>(h[i] - '0');
+        if (sum != stored) { out.clear(); return false; }                     // header checksum
+        size_t size = 0; for (int i = 124; i < 135 && h[i] >= '0' && h[i] <= '7'; ++i) size = size * 8 + static_cast<size_t>(h[i] - '0');
+        p += 512;
+        if (size > tar.size() || p + size > tar.size()) { out.clear(); return false; }
+        if (h[156] == '0' || h[156] == 0)                                     // regular file
+        {
+            ArchiveEntry e; size_t n = 0; while (n < 100 && h[n]) ++n;
+            e.name.assign(reinterpret_cast<const char*>(h), n); e.data.assign(tar.begin() + p, tar.begin() + p + size);
+            out.push_back(std::move(e));
+        }
+        p += (size + 511) / 512 * 512;
+    }
+    return true;
+}
+
+// ---- .zip (single disk, no zip64, no zip-level encryption: use SealArchive for that) ----
+std::vector<uint8_t> PUNPack::ZipCreate(const std::vector<ArchiveEntry>& entries, bool deflate) const
+{
+    std::vector<uint8_t> zip, central;
+    for (const ArchiveEntry& e : entries)
+    {
+        std::vector<uint8_t> packed; uint32_t method = 0;
+        if (deflate) { packed = PunDeflate(e.data.data(), e.data.size()); method = 8; if (packed.size() >= e.data.size()) { packed = e.data; method = 0; } }   // keep stored when deflate does not help
+        else packed = e.data;
+        const uint32_t crc = CalculateChecksum(e.data.data(), e.data.size()), offset = static_cast<uint32_t>(zip.size());
+        const uint32_t nameLen = static_cast<uint32_t>(e.name.size() < 65535 ? e.name.size() : 65535);
+        PunPut32(zip, 0x04034B50u); PunPut16(zip, 20); PunPut16(zip, 0); PunPut16(zip, method); PunPut16(zip, 0); PunPut16(zip, 0x21);
+        PunPut32(zip, crc); PunPut32(zip, static_cast<uint32_t>(packed.size())); PunPut32(zip, static_cast<uint32_t>(e.data.size())); PunPut16(zip, nameLen); PunPut16(zip, 0);
+        zip.insert(zip.end(), e.name.begin(), e.name.begin() + nameLen); zip.insert(zip.end(), packed.begin(), packed.end());
+        PunPut32(central, 0x02014B50u); PunPut16(central, 20); PunPut16(central, 20); PunPut16(central, 0); PunPut16(central, method); PunPut16(central, 0); PunPut16(central, 0x21);
+        PunPut32(central, crc); PunPut32(central, static_cast<uint32_t>(packed.size())); PunPut32(central, static_cast<uint32_t>(e.data.size()));
+        PunPut16(central, nameLen); PunPut16(central, 0); PunPut16(central, 0); PunPut16(central, 0); PunPut16(central, 0); PunPut32(central, 0); PunPut32(central, offset);
+        central.insert(central.end(), e.name.begin(), e.name.begin() + nameLen);
+    }
+    const uint32_t cdOffset = static_cast<uint32_t>(zip.size());
+    zip.insert(zip.end(), central.begin(), central.end());
+    PunPut32(zip, 0x06054B50u); PunPut16(zip, 0); PunPut16(zip, 0); PunPut16(zip, static_cast<uint32_t>(entries.size())); PunPut16(zip, static_cast<uint32_t>(entries.size()));
+    PunPut32(zip, static_cast<uint32_t>(central.size())); PunPut32(zip, cdOffset); PunPut16(zip, 0);
+    return zip;
+}
+bool PUNPack::ZipExtract(const std::vector<uint8_t>& zip, std::vector<ArchiveEntry>& out) const
+{
+    out.clear();
+    if (zip.size() < 22) return false;
+    size_t eocd = zip.size() - 22; bool found = false;
+    for (;; --eocd) { if (PunGet32(&zip[eocd]) == 0x06054B50u) { found = true; break; } if (eocd == 0 || zip.size() - eocd > 22 + 65535) break; }
+    if (!found) return false;
+    const size_t count = PunGet16(&zip[eocd + 10]); size_t p = PunGet32(&zip[eocd + 16]);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (p + 46 > zip.size() || PunGet32(&zip[p]) != 0x02014B50u) { out.clear(); return false; }
+        const uint32_t flags = PunGet16(&zip[p + 8]), method = PunGet16(&zip[p + 10]), crc = PunGet32(&zip[p + 16]);
+        const size_t csize = PunGet32(&zip[p + 20]), usize = PunGet32(&zip[p + 24]), nameLen = PunGet16(&zip[p + 28]), extraLen = PunGet16(&zip[p + 30]), commLen = PunGet16(&zip[p + 32]), local = PunGet32(&zip[p + 42]);
+        if ((flags & 1) || p + 46 + nameLen > zip.size() || local + 30 > zip.size() || PunGet32(&zip[local]) != 0x04034B50u || usize > kPunMaxInflate) { out.clear(); return false; }   // encrypted / malformed / absurd
+        ArchiveEntry e; e.name.assign(reinterpret_cast<const char*>(&zip[p + 46]), nameLen);
+        const size_t dataAt = local + 30 + PunGet16(&zip[local + 26]) + PunGet16(&zip[local + 28]);
+        if (dataAt + csize > zip.size()) { out.clear(); return false; }
+        if (method == 0) e.data.assign(zip.begin() + dataAt, zip.begin() + dataAt + csize);
+        else if (method == 8) { if (!PunInflate(zip.data() + dataAt, csize, e.data)) { out.clear(); return false; } }
+        else { out.clear(); return false; }
+        if (e.data.size() != usize || CalculateChecksum(e.data.data(), e.data.size()) != crc) { out.clear(); return false; }   // per-entry checksum
+        if (!e.name.empty() && e.name.back() != '/') out.push_back(std::move(e));                                               // skip directory entries
+        p += 46 + nameLen + extraLen + commLen;
+    }
+    return true;
+}
+
+// ---- sealed archive: any of the containers above (or any bytes), encrypted with StreamCipher and checksummed ----
+// Layout: "PUNA" | CRC32 of the plain bytes | plain size | key length | key | ciphertext.  The key travels with the data exactly like PackResult's
+// decipher key does: this guards against tampering and casual reading, it is not a substitute for a secret held elsewhere.
+std::vector<uint8_t> PUNPack::SealArchive(const std::vector<uint8_t>& archive, const std::vector<uint8_t>& key) const
+{
+    std::vector<uint8_t> blob = { 'P', 'U', 'N', 'A' };
+    PunPut32(blob, CalculateChecksum(archive.data(), archive.size())); PunPut32(blob, static_cast<uint32_t>(archive.size())); PunPut32(blob, static_cast<uint32_t>(key.size()));
+    blob.insert(blob.end(), key.begin(), key.end());
+    std::vector<uint8_t> body = archive; StreamCipher(body, key);
+    blob.insert(blob.end(), body.begin(), body.end());
+    return blob;
+}
+bool PUNPack::OpenArchive(const std::vector<uint8_t>& blob, std::vector<uint8_t>& archive) const
+{
+    archive.clear();
+    if (blob.size() < 16 || blob[0] != 'P' || blob[1] != 'U' || blob[2] != 'N' || blob[3] != 'A') return false;
+    const uint32_t crc = PunGet32(&blob[4]), size = PunGet32(&blob[8]), keyLen = PunGet32(&blob[12]);
+    if (keyLen == 0 || keyLen > 4096 || 16 + static_cast<size_t>(keyLen) + size != blob.size()) return false;           // exact layout
+    const std::vector<uint8_t> key(blob.begin() + 16, blob.begin() + 16 + keyLen);
+    archive.assign(blob.begin() + 16 + keyLen, blob.end()); StreamCipher(archive, key);
+    if (CalculateChecksum(archive.data(), archive.size()) != crc) { archive.clear(); return false; }                      // the checksum
+    return true;
+}

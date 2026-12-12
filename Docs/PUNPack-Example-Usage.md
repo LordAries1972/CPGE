@@ -877,3 +877,14 @@ PUNPack provides a complete data security toolkit:
 | bcrypt verify (PHP-compat)| `VerifyPassword`                              |
 | Key generation           | `GenerateDecipherKey`                          |
 | Performance metrics      | `GetStatistics` / `ResetStatistics`            |
+
+---
+
+## Optional extras (2026-12-09) - not used by gameplay or save paths
+
+- **Faster LZ77**: the match finder now uses a hash chain (same output format, old data still unpacks).
+- **`StreamCipher(data, key)`**: ChaCha20-style, same call encrypts and decrypts, any key length, independent of MathPrecalculation. `PunStatic::StreamCipher` / `PunStatic::Crc32` are instance-free versions usable during static initialisation.
+- **Containers**: `GzipCompress` / `GzipDecompress` (RFC 1952, reads external .gz), `TarCreate` / `TarExtract` (ustar), `ZipCreate` / `ZipExtract` (stored or deflate); all verify checksums on extract.
+- **`SealArchive` / `OpenArchive`**: encrypt + CRC32 any bytes or archive; the key is stored in the blob, so this protects against casual reading and corruption, not a determined attacker.
+- **AssetCache.h**: decoded-image disk cache (Assets/Cache) used by the DX11 2D loader: PUNPack LZ77 + stream cipher + CRC checks, written by one background worker, `AssetCache::Flush()` at shut-down.
+- **GameConfig.cfg** is now saved sealed (`CFG1` header, encrypted, CRC32 verified on load); a plain JSON file is still read and rewritten sealed.

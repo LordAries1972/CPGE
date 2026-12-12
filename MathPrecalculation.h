@@ -595,6 +595,7 @@ private:
 #define FAST_TAN(angle) FAST_MATH.FastTan(angle)
 #define FAST_SQRT(value) FAST_MATH.FastSqrt(value)
 #define FAST_LERP(start, end, t) FAST_MATH.FastLerp(start, end, t)
+#define FAST_EASE_IN_OUT(start, end, t) FAST_MATH.FastEaseInOut(start, end, t)   // precalculated ease-in-out table (ends exactly on `end`)
 
 #define FAST_ASIN(value) FAST_MATH.FastASin(value)
 #define FAST_ACOS(value) FAST_MATH.FastACos(value)
@@ -630,3 +631,91 @@ private:
 
 // External reference for global debug instance
 extern Debug debug;
+
+//==============================================================================
+// BilliardTables - precalculated billiard / pool response curves (first user: Pool, Alt+F11; the AI planner in GamingAI reads the same tables).
+//
+// Built once, on first use, from the same impulse model BilliardPhysics (Physics.h) steps every frame, so the planner's estimate of a throw or a rebound and the physics agree:
+//   * cushion restitution by the speed INTO the cushion (rubber gets less lively the harder it is hit);
+//   * ball-to-ball restitution by impact speed and ball-to-ball friction by sliding speed (Alciatore: mu = 0.01 + 0.108 e^(-1.088 v));
+//   * the THROW of an object ball (how far a cut shot is dragged off the line of centres by the friction of the contact) by cut angle and cue-ball speed;
+//   * the cue-ball speed needed to travel a distance with plain centre-ball strike, by distance and cloth rolling friction class.
+// Every lookup is two table reads and a lerp: nothing on a frame calls pow / exp / atan.  Read-only after the first call => lock-free.
+//==============================================================================
+struct BilliardTables
+{
+    static constexpr int   kSpeedSteps = 256;                  // speeds 0 .. 12.75 m/s in steps of 0.05
+    static constexpr float kSpeedStep  = 0.05f;
+    static constexpr int   kCutSteps   = 91;                   // cut angles 0 .. 90 degrees in whole degrees
+    static constexpr int   kThrowSpeeds = 16;                  // cue-ball speeds 0.5 .. 8 m/s in steps of 0.5 for the throw table
+    static constexpr int   kDistSteps  = 129;                  // distances 0 .. 16 m in steps of 0.125 for the speed-for-distance table
+    static constexpr int   kClothClasses = 4;                  // rolling-friction classes: 0 speed cloth .. 3 worn / napped
+
+    float cushionRest[kSpeedSteps + 1];                        // e(vn) for the cushion
+    float ballRest[kSpeedSteps + 1];                           // e(v) ball to ball
+    float ballFriction[kSpeedSteps + 1];                       // mu(v) ball to ball by SLIDING speed
+    float throwDeg[kThrowSpeeds][kCutSteps];                   // object-ball throw angle (degrees), by cue speed and cut angle
+    float speedForDist[kClothClasses][kDistSteps];             // launch speed (m/s) for a centre-ball shot to roll to rest after exactly this distance
+    static constexpr float kClothRoll[kClothClasses] = { 0.0075f, 0.0100f, 0.0135f, 0.0180f };      // rolling resistance coefficient of each class
+    static constexpr float kSlide = 0.20f;                     // sliding friction cloth / ball used by the planner
+
+    BilliardTables()
+    {
+        for (int i = 0; i <= kSpeedSteps; ++i)
+        {
+            const float v = kSpeedStep * static_cast<float>(i);
+            float e = 0.92f - 0.055f * v; if (e < 0.55f) e = 0.55f;                                 // cushion
+            cushionRest[i] = e;
+            float b = 0.97f - 0.012f * v; if (b < 0.86f) b = 0.86f;                                 // ball to ball: a little less bouncy when hit hard
+            ballRest[i] = b;
+            ballFriction[i] = 0.01f + 0.108f * std::exp(-1.088f * v);
+        }
+        for (int s = 0; s < kThrowSpeeds; ++s)
+        {
+            const float v = 0.5f * static_cast<float>(s + 1);
+            const float mu = ballFriction[static_cast<int>(v / kSpeedStep)];
+            for (int c = 0; c < kCutSteps; ++c)
+            {
+                const float th = static_cast<float>(c) * 0.0174532925f;
+                const float un = v * std::cos(th), ut = v * std::sin(th);                           // normal and tangential approach speeds of the cue ball against the object ball
+                const float jn = 0.5f * (1.0f + ballRest[static_cast<int>(v / kSpeedStep)]) * un;     // normal impulse / m
+                const float jt = (std::min)(mu * jn, ut / 7.0f);                                    // friction impulse / m: sticks (ut / 7) or slips (mu jn)
+                throwDeg[s][c] = (jn > 1.0e-5f) ? std::atan2(jt, jn) * 57.2957795f : 0.0f;
+            }
+        }
+        for (int k = 0; k < kClothClasses; ++k)
+        {
+            const float mr = kClothRoll[k], g = 9.81f;
+            for (int d = 0; d < kDistSteps; ++d)
+            {
+                // centre-ball strike: slides for t = 2 v0 / (7 mu g) covering v0 t - mu g t^2 / 2, then rolls at 5/7 v0 and stops after (5/7 v0)^2 / (2 mr g):
+                //   total = v0^2 * (A) with A = (2/(7 mu g)) - (2 / (49 mu g)) * ... = 12 / (49 mu g) + 25 / (98 mr g)   -> v0 = sqrt(dist / A)
+                const float A = 12.0f / (49.0f * kSlide * g) + 25.0f / (98.0f * mr * g);
+                speedForDist[k][d] = std::sqrt((std::max)(0.0f, 0.125f * static_cast<float>(d)) / A);
+            }
+        }
+    }
+
+    static const BilliardTables& Get() { static const BilliardTables t; return t; }
+
+    // Table read with linear interpolation (x already in table units, i.e. divided by the step).
+    static float Lerp(const float* t, int count, float x)
+    {
+        if (x <= 0.0f) return t[0];
+        if (x >= static_cast<float>(count - 1)) return t[count - 1];
+        const int i = static_cast<int>(x); const float f = x - static_cast<float>(i);
+        return t[i] + (t[i + 1] - t[i]) * f;
+    }
+    float CushionRestitution(float vn) const { return Lerp(cushionRest, kSpeedSteps + 1, vn * (1.0f / kSpeedStep)); }
+    float BallRestitution(float v) const { return Lerp(ballRest, kSpeedSteps + 1, v * (1.0f / kSpeedStep)); }
+    float BallFriction(float slip) const { return Lerp(ballFriction, kSpeedSteps + 1, slip * (1.0f / kSpeedStep)); }
+    float ThrowDegrees(float cutDeg, float cueSpeed) const                        // bilinear: cut angle 0..90, cue speed 0.5..8
+    {
+        const float sx = (std::min)((std::max)(cueSpeed * 2.0f - 1.0f, 0.0f), static_cast<float>(kThrowSpeeds - 1));
+        const int s0 = static_cast<int>(sx), s1 = (std::min)(s0 + 1, kThrowSpeeds - 1); const float fs = sx - static_cast<float>(s0);
+        const float a = Lerp(throwDeg[s0], kCutSteps, cutDeg), b = Lerp(throwDeg[s1], kCutSteps, cutDeg);
+        return a + (b - a) * fs;
+    }
+    float SpeedForDistance(float metres, int clothClass) const { return Lerp(speedForDist[(std::clamp)(clothClass, 0, kClothClasses - 1)], kDistSteps, metres * 8.0f); }
+};
+#define FAST_BILLIARD BilliardTables::Get()

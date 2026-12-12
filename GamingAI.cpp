@@ -194,7 +194,7 @@ public:
             "neon-arena","trench-run","voxel-guard","chomper-3d","marble-madness","jumpman","gyrospace","dungeon",
             "spiral-tunnel","morpheous","dominion","project-x","space-spartans","incoming","stix","tempest","battle-zone",
             "tutankham","decention","burger-master","dungeon-crawl","racing","chess","chess-3d","xiangqi","soldier-on","street-thug","system-explorer",
-            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027"};
+            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027","vault-runner-2026","terror-light","speed-raider-2026","music-master-2027","five-hundred","cribbage","pool","texas-holdem","classic-pinball"};
         static_assert(sizeof(ids)/sizeof(ids[0]) == kAiLastArcadeScene-4, "every arcade scene needs a history id");
         return scene >= 5 && scene <= kAiLastArcadeScene ? ids[scene-5] : "engine";
     }
@@ -5586,7 +5586,9 @@ AIRtsPlan GamingAI::PlanRtsStrategy(const AIRtsFacts& f)
     auto cnt = [&](int k) { return f.have[k] + f.building[k]; };
     // ---- how many of each kind the commander wants at this level (the CITY, the ARSENAL and the DEFENCES) ----
     int want[kAiRtsBCount] = {};
-    want[kAiRtsExtractor] = (std::min)((std::min)(3 + lv / 2 + (style == 0 ? 1 : 0), 8), cnt(kAiRtsExtractor) + f.freeMines);   // never more than the free mining spots allow
+    // MINE EVERYTHING: the commander wants an extractor on every free mining spot near its base (the game reports how many remain), not just a level-scaled handful.  Extractors are the first
+    // entry of the city list, so the economy is claimed before the army grows; spots out of reach simply stay "blocked" and are skipped.
+    want[kAiRtsExtractor] = (std::min)((std::max)(3 + lv / 2 + (style == 0 ? 1 : 0), cnt(kAiRtsExtractor) + f.freeMines), 16);
     want[kAiRtsRefinery]  = (lv >= 2) ? (std::min)(1 + lv / 3, 4) : 0;
     const bool crowded = f.unitsTotal + 8 >= f.unitCap;                                                       // near the unit limit: supply depots first
     want[kAiRtsDepot]     = (std::max)((std::min)(lv / 3, 3), crowded ? (std::min)(cnt(kAiRtsDepot) + 1, 6) : 0);
@@ -5670,6 +5672,33 @@ AIRtsPlan GamingAI::PlanRtsStrategy(const AIRtsFacts& f)
             break;
         }
     }
+    // ---- THE FULL BUILD-OUT.  The level-scaled wants above gate the advanced buildings behind the level number.  When the commander has nothing else to build (not saving, not under threat) it
+    // keeps growing its base anyway: one of every unlocked building kind (economy first, then arsenals, then defences), then a second of every unit producer.  This is also what the attack
+    // decision measures ("buildout"): the first wave does not leave until the base is mostly complete or the deadline below passes. ----
+    static const int kFull[] = { kAiRtsExtractor, kAiRtsDepot, kAiRtsRefinery, kAiRtsPower, kAiRtsCityHall, kAiRtsTrade, kAiRtsFoundry, kAiRtsFusion,
+                                 kAiRtsBarracks, kAiRtsFactory, kAiRtsAirfield, kAiRtsTech, kAiRtsAcademy, kAiRtsArmory, kAiRtsHelipad, kAiRtsDroneHub, kAiRtsHangar, kAiRtsSpecOps, kAiRtsMechBay, kAiRtsSiegeWorks, kAiRtsAirbase,
+                                 kAiRtsRepair, kAiRtsHospital, kAiRtsSensor, kAiRtsTurret, kAiRtsAABattery, kAiRtsBunker, kAiRtsWatch, kAiRtsShield, kAiRtsPillbox, kAiRtsMissile, kAiRtsSam, kAiRtsTesla, kAiRtsLaser, kAiRtsHowitzer };
+    static const int kProducers[] = { kAiRtsBarracks, kAiRtsFactory, kAiRtsAirfield, kAiRtsHelipad, kAiRtsArmory, kAiRtsAcademy };
+    int fullWant = 0, fullHave = 0;
+    for (int k : kFull) if (f.unlocked[k]) { ++fullWant; if (cnt(k) > 0) ++fullHave; }
+    const float buildout = fullWant > 0 ? static_cast<float>(fullHave) / static_cast<float>(fullWant) : 1.0f;
+    if (p.build < 0 && !p.saving && !f.underThreat)
+    {
+        for (int k : kFull)
+        {
+            if (cnt(k) >= 1 || !f.unlocked[k] || f.blocked[k]) continue;
+            p.focus = (k == kAiRtsExtractor || k == kAiRtsDepot || k == kAiRtsRefinery || k == kAiRtsPower || k == kAiRtsCityHall || k == kAiRtsTrade || k == kAiRtsFoundry || k == kAiRtsFusion) ? 0 : 1;
+            if (f.affordable[k]) p.build = k; else p.saving = true;
+            break;
+        }
+        if (p.build < 0 && !p.saving && f.unitsTotal + 10 < f.unitCap)                  // everything stands once: add a second production building so the army grows faster
+            for (int k : kProducers)
+            {
+                if (cnt(k) >= 2 || !f.unlocked[k] || f.blocked[k]) continue;
+                p.focus = 1; if (f.affordable[k]) p.build = k; else p.saving = true;
+                break;
+            }
+    }
     // ---- when to attack: the army must outweigh what the player is believed to field by a margin that depends on the style and difficulty, and the last wave must be a while ago ----
     static const float kDiffPow[4] = { 1.25f, 1.0f, 0.85f, 0.7f }, kDiffGap[4] = { 1.3f, 1.0f, 0.85f, 0.7f }, kStyleRatio[3] = { 1.6f, 1.25f, 0.95f };
     const float floorPower = (30.0f + 22.0f * static_cast<float>(lv)) * kDiffPow[diff];
@@ -5677,9 +5706,15 @@ AIRtsPlan GamingAI::PlanRtsStrategy(const AIRtsFacts& f)
     const float gap = (std::max)(14.0f, 30.0f - 2.0f * static_cast<float>(lv)) * kDiffGap[diff] * (style == 2 ? 0.8f : (style == 0 ? 1.2f : 1.0f));
     // STRIKE AT THE EARLIEST MOMENT: nothing marches until the player has been located; the FIRST wave then leaves as soon as a raiding force stands (no waiting period), and later
     // waves follow after a short regroup.  A weak or crumbling opponent is hit at once with whatever is already enough to hurt.
+    // ENLARGE FIRST: a wave only leaves once the army is MASSED (a size that grows with the level, up to 60% of the unit cap) and the base is mostly built out; units, aircraft and drones keep
+    // being produced meanwhile.  Deadlines stop a stalemate: a full unit cap, or a timeout that shortens with the difficulty, releases the wave anyway.  A clearly weak foe is still hit early.
     const bool first = f.wavesSent == 0;
-    const bool ready = f.armyUnits >= 3 && f.armyPower >= required * (first ? 0.6f : 1.0f) && (first || f.sinceAttack >= gap);
-    const bool weakFoe = f.armyUnits >= 3 && f.armyPower >= floorPower * 0.5f && f.armyPower >= (f.enemyPower + f.enemyDefensePower * 0.85f) * 1.35f && f.sinceAttack >= gap * 0.5f;
+    const int  massMin = (std::min)(10 + 4 * lv + 2 * diff, (std::max)(10, f.unitCap * 6 / 10));
+    const bool massed = f.armyUnits >= massMin, builtUp = buildout >= 0.75f || f.time > 480.0f - 60.0f * static_cast<float>(diff);
+    const bool nearCap = f.unitsTotal + 6 >= f.unitCap, timedOut = f.time > 900.0f - 90.0f * static_cast<float>(diff);
+    const bool released = (massed && builtUp) || nearCap || timedOut;
+    const bool ready = f.armyUnits >= 3 && f.armyPower >= required * (first ? 0.8f : 1.0f) && (first || f.sinceAttack >= gap) && released;
+    const bool weakFoe = f.armyUnits >= 6 && f.armyPower >= floorPower * 0.5f && f.armyPower >= (f.enemyPower + f.enemyDefensePower * 0.85f) * 1.35f && f.sinceAttack >= gap * 0.5f;
     const bool opportunity = weakFoe || (f.enemyFortHp < 0.5f && f.armyPower >= required * 0.5f && f.sinceAttack >= gap * 0.4f);
     p.recall = f.underThreat;
     p.wantScouts = f.playerFound ? 1 : (lv >= 3 || diff >= 2 ? 3 : 2);
@@ -6115,12 +6150,15 @@ AIStreetSupplyOrder GamingAI::PlanStreetSupply(AIStreetSupplyMemory& m, const AI
         m.target = -1; order.leave = true; return order;
     }
     const bool urgent = f.needsGun || (f.ammoWeapon >= 0 && f.ammo < f.pack);
+    // GIVE UP on a shop that cannot be reached: a target held for 75 s without the thug getting inside is dropped and the next visit is put off for two minutes (it used to chase it for ever).
+    if (m.target >= 0 && f.time - m.since > 75.0f) { m.target = -1; m.nextVisit = f.time + 120.0f; return order; }
     if (m.target < 0 && f.cash >= 105 && (urgent || f.time >= m.nextVisit)) {
         float best = 1.0e30f;
         for (int i = 0; shops && i < (std::min)(count, 256); ++i) {
             const float dx = shops[i].x - f.x, dz = shops[i].z - f.z, d = dx * dx + dz * dz;
             if (d < best) { best = d; m.target = shops[i].building; }
         }
+        m.since = f.time;                                                                                  // when this visit began (for the give-up above)
     }
     order.building = m.target; return order;
 }
@@ -6245,6 +6283,47 @@ AIStreetSafehouseOrder GamingAI::PlanStreetSafehouse(const AIStreetSafehouseFact
     const bool critical = f.hpFrac < 0.45f || f.recovering, hurt = f.hpFrac < 0.80f || (f.armor < 1.0f && f.hpFrac < 0.95f) || f.ammoLow, lowProfile = f.wanted > 0 && f.policeSeeT > 6.0f;
     if (!f.hunted) o.goTo = critical || (hurt && f.distance < 55.0f) || (lowProfile && f.distance < 90.0f);
     o.useNow = f.distance < 3.0f && (critical || hurt || lowProfile);
+    return o;
+}
+AIStreetCarEgressOrder GamingAI::PlanStreetCarEgress(AIStreetCarEgressMemory& m, const AIStreetCarEgressFacts& f)
+{
+    AIStreetCarEgressOrder o; const float dt = (f.dt > 0.0f && f.dt < 0.5f) ? f.dt : 0.0f;
+    m.banT = (std::max)(0.0f, m.banT - dt); if (m.banT <= 0.0f) m.banCar = -1;
+    if (!f.inVehicle || f.markedCar) { m.slowT = m.offT = m.fightT = 0.0f; return o; }
+    m.slowT = (f.travelling && f.speed < 1.2f) ? m.slowT + dt : 0.0f;                                   // hardly moving while it should be driving
+    m.offT = f.offRoad ? m.offT + dt : (std::max)(0.0f, m.offT - 2.0f * dt);                            // on grass / paths / plazas
+    const bool fight = !f.hunted && f.hostileDist < 24.0f && (f.hostileShooting || f.fightObjective);
+    m.fightT = fight ? m.fightT + dt : 0.0f;
+    const bool stuck = m.slowT > (f.offRoad ? 2.5f : 9.0f), park = m.offT > 2.0f, brawl = m.fightT > 0.4f;
+    if (stuck || park) { o.reason = stuck ? 1 : 2; m.banCar = f.car; m.banT = 30.0f; }
+    else if (brawl) { o.reason = 3; m.banCar = f.car; m.banT = (std::max)(m.banT, 8.0f); }          // out to fight: do not hop straight back in
+    o.brake = o.exit = o.reason != 0;
+    return o;
+}
+AIStreetSafehouseVisitOrder GamingAI::PlanStreetSafehouseVisit(AIStreetSafehouseMemory& m, const AIStreetSafehouseFacts& f, bool styleHeal, bool atHouse, float dt)
+{
+    AIStreetSafehouseVisitOrder o; const float step = (dt > 0.0f && dt < 0.5f) ? dt : 0.0f;
+    m.lockT = (std::max)(0.0f, m.lockT - step); m.useCool = (std::max)(0.0f, m.useCool - step);
+    auto fail = [&]() { ++m.fails; m.lockT = (std::min)(180.0f, 25.0f * static_cast<float>(m.fails)); m.nearT = 0.0f; m.checkT = 0.0f; };       // longer lock-out after every failure
+    // Judge the last use: the $200 must have left the purse within 0.6 s, otherwise the game refused it (or the pad was not really under him).
+    if (m.checkT > 0.0f)
+    {
+        m.checkT -= step;
+        if (f.cash <= m.cashAtUse - 150) { m.fails = 0; ++m.visits; m.lockT = 20.0f; m.nearT = 0.0f; m.checkT = 0.0f; }                        // it worked
+        else if (m.checkT <= 0.0f) fail();
+    }
+    if (f.cash < 200 || f.inVehicle) { m.nearT = 0.0f; return o; }                                                                           // never without the money or from a car
+    const AIStreetSafehouseOrder plain = PlanStreetSafehouse(f);
+    const bool critical = f.hpFrac < 0.45f || f.recovering;
+    const bool want = (plain.goTo || (styleHeal && !f.hunted)) && (m.lockT <= 0.0f || (critical && m.fails < 3));
+    o.goTo = want;
+    if (want && atHouse)
+    {
+        m.nearT += step;
+        if (m.nearT > 12.0f) { fail(); o.goTo = false; return o; }                                                                          // stood at it for 12 s with nothing happening
+        if (m.useCool <= 0.0f && m.checkT <= 0.0f) { o.use = true; m.useCool = 6.0f; m.checkT = 0.6f; m.cashAtUse = f.cash; }
+    }
+    else if (!atHouse) m.nearT = 0.0f;
     return o;
 }
 int GamingAI::SelectStreetSafehouse(float x, float z, const float* hx, const float* hz, int count)
@@ -12038,25 +12117,112 @@ AIToadPace GamingAI::PlanToadPace(int level, int difficulty)
     return out;
 }
 
-// The attract-mode toad: go forward when the next spot is safe and will stay so; otherwise step sideways toward the wanted bay or wait; flee when
-// the spot underfoot is about to become deadly.
-int GamingAI::PilotToad(const AIToadFacts& f)
+// Toadster 2026 attract mode: a time-aware beam search.  Each layer is one decision period (a hop plus a short settle, or the same time spent
+// waiting), so the toad plans whole routes: it waits for a gap or a log, steps back out of a trap, lines up with an open bay and takes the fly
+// or the friend when they are on the way.  Only the first move is played; the game asks again at the next decision.  No heap use.
+namespace
 {
-    int best = 0;
-    float bestScore = -1.0e9f;
-    const bool leaving = !f.safe[0] || f.lasts[0] < 0.35f;              // staying put is about to fail
-    for (int m = 0; m < kAiToadMoves; ++m)
+    constexpr int   kToadBeam = 96, kToadDepth = 28;    // 28 periods = 5.6 s, enough to see across the whole board
+    constexpr int   kToadXBuckets = 64;
+    constexpr float kToadSettle = 0.06f;                // seconds sat after a landing before the next hop starts
+    struct ToadNode { float x, cost, score; uint8_t row, first, mate; };
+
+    // Plays one move from `n` starting at time t; false if the toad would die on the way.
+    bool ToadSimulate(const AIToadWorld& w, ToadNode& n, int move, float t, float margin)
     {
-        if (!f.safe[m]) continue;
-        float score = (std::min)(f.lasts[m], 2.0f) * 2.0f - f.offTarget[m] * ((f.row >= f.goalRow - 2) ? 1.6f : 0.35f);
-        if (m == 1) score += 6.0f;                                      // progress
-        if (m == 2) score -= 5.0f;
-        if (m == 0) score += (f.idle < 0.25f) ? 1.5f : 0.0f;            // a short pause looks natural
-        if (leaving && m == 0) score -= 20.0f;
-        if (f.lasts[m] < 0.3f) score -= 12.0f;
-        if (score > bestScore) { bestScore = score; best = m; }
+        static const int kDX[kAiToadMoves] = { 0, 0, 0, -1, 1 }, kDY[kAiToadMoves] = { 0, 1, -1, 0, 0 };
+        const float period = w.hopSecs + kToadSettle;
+        auto meet = [&w, &n](float at) { if (n.row == w.friendRow && std::fabs(n.x - (w.friendX + w.drift[n.row] * at)) < 0.55f) n.mate = 1; };
+        if (move == 0)
+        {
+            const float x0 = n.x;
+            for (int s = 1; s <= 3; ++s)
+            {
+                const float dt = period * static_cast<float>(s) / 3.0f;
+                n.x = x0 + w.drift[n.row] * dt;
+                if (w.deadly(w.ctx, n.x, n.row, t + dt, margin, false)) return false;
+                meet(t + dt);
+            }
+            return true;
+        }
+        const int from = n.row, to = from + kDY[move];
+        const float x0 = n.x, x1 = x0 + static_cast<float>(kDX[move]);
+        if (to < 0 || to > w.goalRow || (kDX[move] != 0 && std::fabs(x1) > w.half)) return false;
+        // in the air: the first half can be clipped in the row being left, the second half in the row being entered
+        static const float kU[4] = { 0.2f, 0.4f, 0.6f, 0.8f };
+        for (int s = 0; s < 4; ++s)
+            if (w.deadly(w.ctx, x0 + (x1 - x0) * kU[s], (s < 2) ? from : to, t + w.hopSecs * kU[s], margin, true)) return false;
+        if (w.deadly(w.ctx, x1, to, t + w.hopSecs, margin, false)) return false;
+        n.row = static_cast<uint8_t>(to); n.x = x1;
+        meet(t + w.hopSecs);
+        if (to == w.goalRow) return true;               // home: nothing more happens to this toad
+        n.x = x1 + w.drift[to] * kToadSettle;
+        return !w.deadly(w.ctx, n.x, to, t + period, margin, false);
     }
-    return best;
+
+    // One search at a given caution.  Returns the first move of the best route, or -1 when every move dies.
+    int ToadSearch(const AIToadWorld& w, float margin)
+    {
+        ToadNode beam[kToadBeam], next[kToadBeam * kAiToadMoves];
+        int16_t seen[kAiToadRows][2][kToadXBuckets];    // (row, carrying, x) -> index in `next`
+        int count = 1, bestMove = -1, foundAt = -1;
+        float bestHome = -1.0e9f;
+        beam[0] = { w.x, 0.0f, 0.0f, static_cast<uint8_t>(w.row), 0, 0 };
+        const float period = w.hopSecs + kToadSettle;
+        for (int depth = 0; depth < kToadDepth && count > 0; ++depth)
+        {
+            std::memset(seen, 0xFF, sizeof(seen));      // all -1
+            int made = 0;
+            for (int i = 0; i < count; ++i)
+                for (int m = 0; m < kAiToadMoves; ++m)
+                {
+                    ToadNode n = beam[i];
+                    if (!ToadSimulate(w, n, m, period * static_cast<float>(depth), margin)) continue;
+                    if (depth == 0) n.first = static_cast<uint8_t>(m);
+                    n.cost += (m == 0) ? 0.2f : ((m == 2) ? 1.0f : ((m >= 3) ? 0.5f : 0.0f));
+                    // nearest open bay to this column; the fly's bay while it lasts
+                    int bay = -1;
+                    for (int b = 0; b < kAiToadBays; ++b)
+                        if (w.bayOpen[b] && (bay < 0 || std::fabs(n.x - w.bayX[b]) < std::fabs(n.x - w.bayX[bay]))) bay = b;
+                    if (n.row == w.goalRow)
+                    {
+                        const bool fly = bay == w.flyBay && period * static_cast<float>(depth) + w.hopSecs < w.flyLeft;
+                        const float score = 1000.0f + (fly ? 60.0f : 0.0f) + (n.mate ? 60.0f : 0.0f) - 8.0f * static_cast<float>(depth) - n.cost;
+                        if (score > bestHome) { bestHome = score; bestMove = n.first; }
+                        if (foundAt < 0) foundAt = depth;
+                        continue;
+                    }
+                    const float off = (bay < 0) ? 0.0f : std::fabs(n.x - w.bayX[bay]);
+                    n.score = 10.0f * static_cast<float>(n.row) - off * ((n.row >= w.goalRow - 3) ? 1.5f : 0.3f) + (n.mate ? 25.0f : 0.0f) - n.cost;
+                    if (w.drift[n.row] != 0.0f) n.score -= 3.0f * (std::max)(0.0f, std::fabs(n.x) - (w.half - 2.0f));   // keep off the screen edges
+                    const int bucket = (std::clamp)(static_cast<int>((n.x + 10.5f) * 3.0f), 0, kToadXBuckets - 1);
+                    int16_t& slot = seen[n.row][n.mate][bucket];
+                    if (slot < 0) { slot = static_cast<int16_t>(made); next[made++] = n; }
+                    else if (n.score > next[slot].score) next[slot] = n;
+                }
+            if (foundAt >= 0 && depth >= foundAt + 3) break;    // a few extra periods may find a better bay
+            count = (std::min)(made, kToadBeam);
+            if (made > kToadBeam) std::nth_element(next, next + kToadBeam, next + made, [](const ToadNode& a, const ToadNode& b) { return a.score > b.score; });
+            std::copy(next, next + count, beam);
+            // no route home yet: remember the best position among the longest-lived routes
+            if (foundAt < 0 && count > 0)
+            {
+                int top = 0;
+                for (int i = 1; i < count; ++i) if (beam[i].score > beam[top].score) top = i;
+                bestMove = beam[top].first;
+            }
+        }
+        return bestMove;
+    }
+}
+
+// A cautious search first; when that leaves no move at all, an exact one; when even that fails, sit still.
+int GamingAI::PilotToad(const AIToadWorld& world)
+{
+    if (!world.deadly || world.row < 0 || world.row >= world.goalRow || world.goalRow >= kAiToadRows) return 0;
+    int move = ToadSearch(world, 0.12f);
+    if (move < 0) move = ToadSearch(world, 0.0f);
+    return (move < 0) ? 0 : move;
 }
 
 // Squadron Fighter: an area's pressure.  Like Toadster it climbs without pause over all 2000 areas, quickly at first and ever more gently (p = climb / (climb + 180)),
@@ -12233,7 +12399,7 @@ AITimeOrder GamingAI::PilotTimeAgent(const AITimeFacts& f)
     if (f.hasChute)
     {
         const float cx = f.chuteX - f.px, cz = f.chuteZ - f.pz;
-        if (cx * cx + cz * cz < 15.0f * 15.0f) { haveGoal = true; goalX = f.chuteX; goalZ = f.chuteZ; }
+        if (f.chuteUrgent || cx * cx + cz * cz < 15.0f * 15.0f) { haveGoal = true; goalX = f.chuteX; goalZ = f.chuteZ; }   // (urgent: the level cannot go on without him)
     }
     const float goalBearing = haveGoal ? std::atan2(goalX - f.px, goalZ - f.pz) * 57.29578f : f.heading;
     float bestCost = 1.0e9f, bestH = f.heading, bestClear = 0.0f;
@@ -12497,4 +12663,1954 @@ AIRiseOrder GamingAI::PilotRise(const AIRiseFacts& f)
     if (std::fabs(d) < 0.3f) { if (dirF < 0) o.down = true; else o.up = true; }
     else o.mx = sgn(d) * ((std::fabs(d) < 1.0f) ? 0.5f : 1.0f);
     return o;
+}
+
+// ================================================================================================
+//  VAULT RUNNER 2026 (Alt+F5)
+// ================================================================================================
+// A vault's pressure.  It climbs without pause through all 2000 vaults (p = climb / (climb + 120): 0 at vault 1, 0.5 at 121, 0.94 at 2000), so EVERY
+// new vault's wardens run a little faster, climb out of holes a little sooner, carry gold longer and chase a little smarter than the last; the
+// difficulty sets where each figure starts.  Speed is a share of the runner's: it rises toward 0.95 but never reaches it, so on the flat the runner
+// can always break away - the danger is in being cut off.
+AIVaultPace GamingAI::PlanVaultPace(int level, int difficulty)
+{
+    const int lv = level < 1 ? 1 : (level > 2000 ? 2000 : level);
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    const float climb = static_cast<float>(lv - 1);
+    const float p = climb / (climb + 120.0f);
+    static const float kRatio[4] = { 0.46f, 0.54f, 0.62f, 0.70f };
+    static const float kTrap[4]  = { 3.4f, 2.8f, 2.3f, 1.9f };
+    static const float kHole[4]  = { 8.0f, 7.0f, 6.2f, 5.6f };
+    AIVaultPace out;
+    out.speedRatio   = kRatio[d] + (0.95f - kRatio[d]) * p;                                   // strictly rising with the vault
+    // THE VAULT GROWS: 16 rows (about 4 storeys) at vault 1, then taller - fast at first, slower later (square root): about 21 rows at vault 50,
+    // 26 at 200, 32 at 500, 38 at 1000 and the full 48 (about 13 storeys) at vault 2000.  A bigger field: longer routes, more ladders and gaps.
+    out.rows         = (std::min)(kAiVaultRows, 16 + static_cast<int>(32.0f * std::sqrt(climb / 1999.0f) + 0.001f));
+    out.guards       = (std::min)(14, 1 + (d + 1) / 2 + static_cast<int>(7.0f * p) + (out.rows - 16) / 8);   // 1 - 2 at vault 1; 11 - 14 at vault 2000 (one more per ~8 extra rows)
+    out.trapSecs     = (std::max)(0.9f, kTrap[d] * (1.0f - 0.5f * p));                         // they climb out of holes sooner and sooner
+    out.holeSecs     = (std::max)(4.2f, kHole[d] - 2.0f * p);                                  // and the holes close sooner
+    out.respawnSecs  = (std::max)(0.8f, 3.2f - 0.35f * static_cast<float>(d) - 1.6f * p);    // a buried warden is back sooner
+    out.pickupChance = (std::min)(0.8f, 0.22f + 0.08f * static_cast<float>(d) + 0.35f * p);
+    out.carryCells   = 5 + d + static_cast<int>(10.0f * p);
+    out.skill        = (std::min)(1.0f, 0.45f + 0.12f * static_cast<float>(d) + 0.5f * p);    // share of moves taken by the full route search
+    out.barkGap      = (std::max)(3.0f, 7.0f - 3.0f * p);
+    out.kinds        = (lv >= 35) ? 5 : ((lv >= 20) ? 4 : ((lv >= 12) ? 3 : ((lv >= 5) ? 2 : 1)));
+    return out;
+}
+
+namespace {
+// The navigation map seen by the vault policies.  Outside the grid: the side walls and the bedrock are solid, the air above row 0 is open.
+struct VaultNav
+{
+    const uint8_t* n = nullptr;
+    uint8_t At(int c, int r) const
+    {
+        if (c < 0 || c >= kAiVaultCols || r >= kAiVaultRows) return kAiVaultSolid;
+        if (r < 0) return 0;
+        return n[r * kAiVaultCols + c];
+    }
+    bool Solid(int c, int r) const { return (At(c, r) & kAiVaultSolid) != 0; }
+    // A body at (c, r) is held up by a ladder or bar in its cell, or by something solid, a ladder or a trapped warden's head below it.
+    bool Supported(int c, int r) const
+    {
+        if (At(c, r) & (kAiVaultLadder | kAiVaultBar)) return true;
+        return (At(c, r + 1) & (kAiVaultSolid | kAiVaultLadder | kAiVaultHead)) != 0;
+    }
+    bool OpenHole(int c, int r) const { const uint8_t a = At(c, r); return (a & kAiVaultHole) && !(a & kAiVaultHead); }
+    // Where a body entering (c, r) comes to rest.  A warden stops IN the first open hole he drops into (trapped); the runner falls through holes.
+    int Land(int c, int r, bool warden, bool& trapped) const
+    {
+        trapped = false;
+        if (warden && OpenHole(c, r)) { trapped = true; return r; }
+        while (r < kAiVaultRows - 1 && !Supported(c, r))
+        {
+            ++r;
+            if (warden && OpenHole(c, r)) { trapped = true; return r; }
+        }
+        return r;
+    }
+};
+constexpr int kVaultCells = kAiVaultCols * kAiVaultRows;
+const int kVaultDx[4] = { -1, 1, 0, 0 }, kVaultDy[4] = { 0, 0, -1, 1 };          // the four steps: left, right, up, down
+
+// The resting cell one step from resting cell (c, r) leads to (after any fall); false when the step is not possible.  The same rules as the game's
+// (VrCanStep in VaultRunnerPlay.inl): sideways into any non-solid cell; up only on a ladder; down onto a ladder, or off a ladder / bar into open space.
+bool VaultStep(const VaultNav& N, int c, int r, int dx, int dy, bool warden, int& oc, int& orow, bool& trapped)
+{
+    trapped = false;
+    if (dx != 0) { if (N.Solid(c + dx, r)) return false; }
+    else if (dy < 0) { if (!(N.At(c, r) & kAiVaultLadder) || r <= 0 || N.Solid(c, r - 1)) return false; }
+    else if (dy > 0)
+    {
+        if (r >= kAiVaultRows - 1 || N.Solid(c, r + 1)) return false;
+        if (!((N.At(c, r + 1) & kAiVaultLadder) || (N.At(c, r) & (kAiVaultLadder | kAiVaultBar)))) return false;
+    }
+    else return false;
+    oc = c + dx;
+    orow = N.Land(oc, r + dy, warden, trapped);
+    return true;
+}
+
+// Breadth-first search over resting cells from (c, r): dist[] (-1 = not reached) and first[] (the first step, 0 .. 3, of the route to each cell).
+// blocked(col, row, fromStart, step) excludes a cell.  Fixed arrays, no allocation: 448 cells, a few hundred steps at most.
+template <class Block> void VaultSearch(const VaultNav& N, int c, int r, bool warden, Block blocked, int16_t* dist, int8_t* first)
+{
+    for (int i = 0; i < kVaultCells; ++i) { dist[i] = -1; first[i] = -1; }
+    if (c < 0 || c >= kAiVaultCols || r < 0 || r >= kAiVaultRows) return;
+    int16_t queue[kVaultCells]; int head = 0, tail = 0;
+    const int s = r * kAiVaultCols + c;
+    dist[s] = 0; queue[tail++] = static_cast<int16_t>(s);
+    while (head < tail)
+    {
+        const int cur = queue[head++], cc = cur % kAiVaultCols, cr = cur / kAiVaultCols;
+        for (int k = 0; k < 4; ++k)
+        {
+            int oc = 0, orow = 0; bool trapped = false;
+            if (!VaultStep(N, cc, cr, kVaultDx[k], kVaultDy[k], warden, oc, orow, trapped) || trapped) continue;   // (a warden never walks into an open hole on purpose)
+            const int to = orow * kAiVaultCols + oc;
+            if (dist[to] >= 0 || blocked(oc, orow, cur == s, k)) continue;
+            dist[to] = static_cast<int16_t>(dist[cur] + 1);
+            first[to] = static_cast<int8_t>((cur == s) ? k : first[cur]);
+            queue[tail++] = static_cast<int16_t>(to);
+        }
+    }
+}
+// A repeatable 0 .. 1 roll for one warden that holds for 0.7 s (so a choice does not flicker frame to frame).
+float VaultRoll(int id, float time, int salt)
+{
+    uint32_t h = static_cast<uint32_t>(id + 1) * 2654435761u ^ (static_cast<uint32_t>(time / 0.7f) + static_cast<uint32_t>(salt) * 40503u) * 2246822519u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
+    return static_cast<float>(h & 0xFFFFu) / 65535.0f;
+}
+// The runner may dig the brick below-and-beside him at column x when it is intact brick and the cell above it is open (no ladder, no warden).
+bool VaultCanDig(const VaultNav& N, int x, int r)
+{
+    if (x < 0 || x >= kAiVaultCols || r + 1 >= kAiVaultRows) return false;
+    const uint8_t below = N.At(x, r + 1), beside = N.At(x, r);
+    return (below & kAiVaultBrick) && (below & kAiVaultSolid) && !(beside & (kAiVaultSolid | kAiVaultLadder | kAiVaultGuard));
+}
+}   // namespace
+
+// One warden's step.  With the pace's SKILL he follows the shortest route (falls included) to the runner's cell - or, when the runner cannot be
+// reached, to the reachable cell nearest him (rows weigh triple: being on the wrong level is what matters).  Otherwise he chases GREEDILY, the old
+// way: up or down toward the runner's row when he can, then sideways toward him - which is what lets a careful runner lead him into a hole.
+// He never steps into a cell another warden holds.
+AIVaultGuardOrder GamingAI::ChooseVaultGuard(const AIVaultGuardFacts& f)
+{
+    AIVaultGuardOrder o;
+    if (!f.nav) return o;
+    const VaultNav N{ f.nav };
+    auto firstFree = [&](int k) { return !(N.At(f.col + kVaultDx[k], f.row + kVaultDy[k]) & kAiVaultGuard); };
+    if (VaultRoll(f.id, f.time, 7) < f.skill)
+    {
+        int16_t dist[kVaultCells]; int8_t first[kVaultCells];
+        VaultSearch(N, f.col, f.row, true, [&](int, int, bool fromStart, int k) { return fromStart && !firstFree(k); }, dist, first);
+        int best = f.row * kAiVaultCols + f.col, bestScore = 1 << 30;
+        for (int i = 0; i < kVaultCells; ++i)
+        {
+            if (dist[i] < 0) continue;
+            const int dr = std::abs(i / kAiVaultCols - f.playerRow), dc = std::abs(i % kAiVaultCols - f.playerCol);
+            const int score = (3 * dr + dc) * 64 + dist[i];
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        if (first[best] >= 0) { o.dx = kVaultDx[first[best]]; o.dy = kVaultDy[first[best]]; return o; }
+        if (best == f.row * kAiVaultCols + f.col && f.col == f.playerCol && f.row == f.playerRow) return o;   // (on him: nothing to do)
+    }
+    // the greedy chase
+    const int dr = f.playerRow - f.row, dc = f.playerCol - f.col;
+    const int side = (dc != 0) ? (dc > 0 ? 1 : -1) : ((VaultRoll(f.id, f.time, 11) < 0.5f) ? -1 : 1);
+    const int pref[4][2] = { { 0, dr < 0 ? -1 : (dr > 0 ? 1 : 0) }, { side, 0 }, { 0, 0 }, { -side, 0 } };
+    for (const auto& p : pref)
+    {
+        if (p[0] == 0 && p[1] == 0) continue;
+        int k = 0; while (k < 4 && !(kVaultDx[k] == p[0] && kVaultDy[k] == p[1])) ++k;
+        int oc = 0, orow = 0; bool trapped = false;
+        if (k < 4 && firstFree(k) && VaultStep(N, f.col, f.row, p[0], p[1], true, oc, orow, trapped) && !trapped) { o.dx = p[0]; o.dy = p[1]; return o; }
+    }
+    return o;
+}
+
+// ---- THE RUNNER'S LEARNING (see AIVaultMemory in GamingAI.h) ---------------------------------------------------------------------------------
+namespace {
+// A repeatable 0 .. 1 value for (seed, salt): the run's tie-breaks and exploration rolls.
+float VaultJit(uint32_t seed, int salt)
+{
+    uint32_t h = seed * 2654435761u ^ (static_cast<uint32_t>(salt) + 0x9E3779B9u) * 2246822519u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
+    return static_cast<float>(h & 0xFFFFu) / 65535.0f;
+}
+// THE STYLE BANDIT shared by the demo players that learn (Vault Runner's runner, Street Thug's thug): picks the next of n styles - one time in five a
+// random one (exploration), otherwise UCB1 over the learned values (exploitation, with a bonus for the little-tried).  `avoid` (-1 none) is never
+// chosen: the style that just failed.
+int StyleBanditPick(const float* value, const int* tries, int n, uint32_t seed, int avoid)
+{
+    int total = 0;
+    for (int s = 0; s < n; ++s) total += tries[s];
+    if (VaultJit(seed, 9001 + total) < 0.2f)
+    {
+        int s = static_cast<int>(VaultJit(seed, 9101 + total) * static_cast<float>(n)) % n;
+        if (s == avoid) s = (s + 1) % n;
+        return s;
+    }
+    int best = (avoid == 0) ? 1 : 0; float bestV = -1.0e9f;
+    for (int s = 0; s < n; ++s)
+    {
+        if (s == avoid) continue;
+        const float v = value[s] + 0.45f * std::sqrt(std::log(static_cast<float>(total) + 2.0f) / (static_cast<float>(tries[s]) + 1.0f)) + 0.04f * VaultJit(seed, 9201 + s);
+        if (v > bestV) { bestV = v; best = s; }
+    }
+    return best;
+}
+int VaultPickStyle(const AIVaultMemory& m, int avoid) { return StyleBanditPick(m.value, m.tries, kAiVaultStyles, m.seed, avoid); }
+void VaultSwitchStyle(AIVaultMemory& m, int avoid)
+{
+    m.style = VaultPickStyle(m, avoid);
+    ++m.tries[m.style];
+    m.target = -1; m.targetT = 0.0f;
+}
+// Moves the style in use toward `goal` at the fast learning rate.
+void VaultScore(AIVaultMemory& m, float goal) { m.value[m.style] = (std::clamp)(m.value[m.style] + 0.3f * (goal - m.value[m.style]), 0.05f, 1.5f); }
+}   // namespace
+
+void GamingAI::BeginVaultRun(AIVaultMemory& m, uint32_t seed, bool newVault)
+{
+    m.seed = seed ^ (static_cast<uint32_t>(m.runs) * 0x85EBCA6Bu);
+    if (newVault) for (float& d : m.danger) d = 0.0f;                              // (a new vault: the old danger map means nothing here)
+    for (float& v : m.visit) v = 0.0f;
+    m.lastCell = -1; m.target = -1; m.lastTime = 0.0f; m.sinceGain = 0.0f; m.targetT = 0.0f; m.wander = 0.0f;
+    ++m.runs;
+    VaultSwitchStyle(m, -1);
+}
+
+void GamingAI::LearnVault(AIVaultMemory& m, AIVaultEvent ev, int col, int row)
+{
+    switch (ev)
+    {
+    case kAiVaultEvGold:  m.value[m.style] = (std::min)(1.5f, m.value[m.style] + 0.04f); m.sinceGain = 0.0f; m.target = -1; m.wander = 0.0f; break;
+    case kAiVaultEvTrap:  m.value[m.style] = (std::min)(1.5f, m.value[m.style] + 0.015f); break;
+    case kAiVaultEvBury:  m.value[m.style] = (std::min)(1.5f, m.value[m.style] + 0.04f); m.sinceGain = (std::max)(0.0f, m.sinceGain - 4.0f); break;
+    case kAiVaultEvCleared: VaultScore(m, 1.5f); break;
+    case kAiVaultEvCaught:
+    {
+        // remember WHERE (this vault): the cell and, at half weight, its neighbours; the style that walked into it pays and is swapped at once
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int x = col + dx, y = row + dy;
+                if (x < 0 || x >= kAiVaultCols || y < 0 || y >= kAiVaultRows) continue;
+                m.danger[y * kAiVaultCols + x] += (dx == 0 && dy == 0) ? 1.0f : 0.5f;
+            }
+        VaultScore(m, 0.0f);
+        m.seed = m.seed * 1664525u + 1013904223u;                                   // a new seed too: the next life takes other routes
+        VaultSwitchStyle(m, m.style);
+        for (float& v : m.visit) v = 0.0f;
+        m.sinceGain = 0.0f; m.wander = 0.0f; m.lastCell = -1;
+        break;
+    }
+    default: break;
+    }
+}
+
+// The attract-mode runner, now ADAPTIVE (memory: AIVaultMemory, above).  1) A free warden closing in along his row with nothing between: dig the
+// brick in front so he drops into the hole (the TRAPPER digs from 2 - 6 cells, the CAUTIOUS only from 2 - 3, the others 2 - 4).  2) Choose a target -
+// gold, or once the escape ladder stands a top-row cell - by the style's own scoring plus the danger map, the visit map and the run's seed, and keep
+// it for a few seconds (no dithering); route to it avoiding open holes, the cells round the free wardens (two cells for the CAUTIOUS) and the cells
+// where it was caught, then - failing that - by any route.  3) Gold carried away with none left lying: go after the nearest carrier.  4) No route
+// at all: step away from the wardens (seeded tie-breaks).  A loop or a long time without gold swaps the style and sends it to a random target.
+AIVaultOrder GamingAI::PilotVault(const AIVaultFacts& f, AIVaultMemory& m)
+{
+    AIVaultOrder o;
+    if (!f.nav) return o;
+    const VaultNav N{ f.nav };
+    const int c = f.col, r = f.row, here = r * kAiVaultCols + c;
+    // ---- the clock, the visit map and the loop / stall watch
+    const float dt = (m.lastTime > 0.0f && f.time > m.lastTime) ? (std::min)(0.5f, f.time - m.lastTime) : 0.0f;
+    m.lastTime = f.time; m.sinceGain += dt; m.targetT -= dt; m.wander = (std::max)(0.0f, m.wander - dt);
+    if (here >= 0 && here < kVaultCells && here != m.lastCell) { m.visit[here] += 1.0f; m.lastCell = here; }
+    if (dt > 0.0f) { const float k = 1.0f - 0.12f * dt; for (float& v : m.visit) v *= k; }
+    if (here >= 0 && here < kVaultCells && (m.visit[here] > 5.0f || m.sinceGain > 14.0f))
+    {
+        m.value[m.style] = (std::max)(0.05f, m.value[m.style] - 0.1f);             // stuck in a loop / getting nowhere: this style pays,
+        VaultSwitchStyle(m, m.style);                                                // another takes over
+        m.wander = 4.0f; m.sinceGain = 0.0f;                                         // and it heads for a random target for a while
+        for (float& v : m.visit) v = 0.0f;
+    }
+    const int style = m.style;
+    // ---- 1) the trap dig
+    const int digMax = (style == kAiVaultTrapper) ? 6 : ((style == kAiVaultCautious) ? 3 : 4);
+    for (int i = 0; i < f.guards && i < kAiVaultGuards; ++i)
+    {
+        if (f.guardTrapped[i] || f.guardRow[i] != r) continue;
+        const int dc = f.guardCol[i] - c, side = (dc > 0) ? 1 : -1, ad = std::abs(dc);
+        if (ad < 2 || ad > digMax) continue;
+        bool clear = true;
+        for (int x = c + side; x != f.guardCol[i]; x += side) if (N.Solid(x, r)) clear = false;
+        if (clear && N.Supported(c, r) && !(N.At(c, r) & kAiVaultBar) && VaultCanDig(N, c + side, r)) { o.dig = side; return o; }
+    }
+    const int berth = (style == kAiVaultCautious) ? 2 : 1;
+    auto gapAt = [&](int x, int y) { int g = 99; for (int i = 0; i < f.guards && i < kAiVaultGuards; ++i) if (!f.guardTrapped[i]) g = (std::min)(g, std::abs(x - f.guardCol[i]) + 2 * std::abs(y - f.guardRow[i])); return g; };
+    auto crowded = [&](int x, int y)
+    {
+        for (int i = 0; i < f.guards && i < kAiVaultGuards; ++i)
+            if (!f.guardTrapped[i] && std::abs(x - f.guardCol[i]) <= berth && std::abs(y - f.guardRow[i]) <= berth) return true;
+        return false;
+    };
+    auto pit = [&](int x, int y) { return N.OpenHole(x, y); };
+    auto rowHasWarden = [&](int y) { for (int i = 0; i < f.guards && i < kAiVaultGuards; ++i) if (!f.guardTrapped[i] && f.guardRow[i] == y) return true; return false; };
+    // a target's score (lower is better) by the style, plus what it has learned
+    auto score = [&](int cell, int d) -> float
+    {
+        const int x = cell % kAiVaultCols, y = cell / kAiVaultCols;
+        if (m.wander > 0.0f) return 100.0f * VaultJit(m.seed, cell + 5000) + 0.05f * static_cast<float>(d);   // a random target, to break a loop
+        float s = static_cast<float>(d);
+        switch (style)
+        {
+        case kAiVaultCautious: s += 3.0f * static_cast<float>((std::max)(0, 6 - gapAt(x, y))); break;
+        case kAiVaultTrapper:  if (rowHasWarden(y)) s -= 3.0f; break;                                   // bait: work the storeys the wardens walk
+        case kAiVaultSweeper:  s = 0.5f * static_cast<float>(d) + 4.0f * static_cast<float>(y); break;  // the highest storey first
+        default: break;
+        }
+        return s + 6.0f * m.danger[cell] + 0.8f * m.visit[cell] + 3.0f * VaultJit(m.seed, cell);
+    };
+    int16_t dist[kVaultCells]; int8_t first[kVaultCells];
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        VaultSearch(N, c, r, false, [&](int x, int y, bool, int) { return pit(x, y) || (pass == 0 && (crowded(x, y) || m.danger[y * kAiVaultCols + x] > 0.6f)); }, dist, first);
+        int best = -1; float bs = 1.0e9f;
+        if (f.escapeOpen) { for (int x = 0; x < kAiVaultCols; ++x) { const int cell = f.topRow * kAiVaultCols + x; if (cell >= 0 && cell < kVaultCells && dist[cell] > 0) { const float s = score(cell, dist[cell]); if (s < bs) { bs = s; best = cell; } } } }   // the exit: the vault's top row
+        else
+            for (int i = 0; i < f.golds && i < kAiVaultGold; ++i)
+            {
+                const int cell = f.goldRow[i] * kAiVaultCols + f.goldCol[i];
+                if (cell >= 0 && cell < kVaultCells && dist[cell] > 0) { const float s = score(cell, dist[cell]); if (s < bs) { bs = s; best = cell; } }
+            }
+        // commitment: keep the target chosen a moment ago while it is still reachable and not much worse (no dithering between two bars)
+        if (best >= 0 && m.target >= 0 && m.target < kVaultCells && m.targetT > 0.0f && m.target != best && dist[m.target] > 0)
+        {
+            bool still = f.escapeOpen ? (m.target / kAiVaultCols == f.topRow) : false;
+            for (int i = 0; i < f.golds && i < kAiVaultGold && !still; ++i) if (f.goldRow[i] * kAiVaultCols + f.goldCol[i] == m.target) still = true;
+            if (still && score(m.target, dist[m.target]) < bs + 5.0f) best = m.target;
+        }
+        if (best >= 0 && best != m.target) { m.target = best; m.targetT = 3.0f; }
+        if (!f.escapeOpen && best < 0 && f.golds == 0)                                      // every bar is being carried: close in on a carrier
+        {
+            int bd = 1 << 30;
+            for (int i = 0; i < f.guards && i < kAiVaultGuards; ++i)
+            {
+                if (!f.guardCarry[i]) continue;
+                for (int k = 0; k < kVaultCells; ++k)
+                    if (dist[k] > 0 && k / kAiVaultCols == f.guardRow[i] && std::abs(k % kAiVaultCols - f.guardCol[i]) >= 3 && dist[k] < bd) { bd = dist[k]; best = k; }
+            }
+        }
+        if (best >= 0 && first[best] >= 0) { o.dx = kVaultDx[first[best]]; o.dy = kVaultDy[first[best]]; return o; }
+    }
+    // ---- 4) no route: the step that opens the gap most (avoiding where it was caught and where it keeps going; the seed breaks ties)
+    int bestK = -1; float bestV = static_cast<float>(gapAt(c, r)) * 10.0f;
+    for (int k = 0; k < 4; ++k)
+    {
+        int oc = 0, orow = 0; bool trapped = false;
+        if (!VaultStep(N, c, r, kVaultDx[k], kVaultDy[k], false, oc, orow, trapped) || pit(oc, orow)) continue;
+        const int cell = orow * kAiVaultCols + oc;
+        const float v = static_cast<float>(gapAt(oc, orow)) * 10.0f - 5.0f * m.danger[cell] - m.visit[cell] + 2.0f * VaultJit(m.seed + static_cast<uint32_t>(here), k);
+        if (v > bestV) { bestV = v; bestK = k; }
+    }
+    if (bestK >= 0) { o.dx = kVaultDx[bestK]; o.dy = kVaultDy[bestK]; }
+    return o;
+}
+
+// ---- STREET THUG: THE DEMO THUG'S PLAYING STYLES (see AIStreetStyleMemory in GamingAI.h) ------------------------------------------------------
+namespace {
+void StreetSwitchStyle(AIStreetStyleMemory& m, int avoid)
+{
+    m.style = StyleBanditPick(m.value, m.tries, kAiStreetStyles, m.seed, avoid);
+    ++m.tries[m.style];
+}
+void StreetScore(AIStreetStyleMemory& m, float goal) { m.value[m.style] = (std::clamp)(m.value[m.style] + 0.3f * (goal - m.value[m.style]), 0.05f, 1.5f); }
+// Adds `amount` to the danger cell at (x, z) and half of it to the eight round it.
+void StreetMark(AIStreetStyleMemory& m, float x, float z, float amount)
+{
+    const int cx = static_cast<int>(x / m.cell), cz = static_cast<int>(z / m.cell);
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const int gx = cx + dx, gz = cz + dz;
+            if (gx < 0 || gz < 0 || gx >= kAiStreetDangerGrid || gz >= kAiStreetDangerGrid) continue;
+            float& d = m.danger[gz * kAiStreetDangerGrid + gx];
+            d = (std::min)(6.0f, d + ((dx == 0 && dz == 0) ? amount : 0.5f * amount));
+        }
+}
+}   // namespace
+
+void GamingAI::BeginStreetRun(AIStreetStyleMemory& m, uint32_t seed, float citySize, bool newCity)
+{
+    m.seed = seed ^ (static_cast<uint32_t>(m.runs) * 0x85EBCA6Bu);
+    m.cell = (std::max)(4.0f, citySize / static_cast<float>(kAiStreetDangerGrid));
+    if (newCity) for (float& d : m.danger) d = 0.0f;
+    ++m.runs;
+    StreetSwitchStyle(m, -1);
+}
+
+void GamingAI::LearnStreet(AIStreetStyleMemory& m, AIStreetEvent ev, float x, float z, float amount)
+{
+    switch (ev)
+    {
+    case kAiStreetEvJobDone:  StreetScore(m, 1.5f); break;
+    case kAiStreetEvScore:    m.value[m.style] = (std::min)(1.5f, m.value[m.style] + (std::min)(0.05f, 0.00004f * amount)); break;   // (amount = points earned)
+    case kAiStreetEvHurt:                                                                                                                // (amount = health lost)
+        m.value[m.style] = (std::max)(0.05f, m.value[m.style] - (std::min)(0.03f, 0.0006f * amount));
+        StreetMark(m, x, z, (std::min)(0.4f, 0.01f * amount));
+        break;
+    case kAiStreetEvLifeLost:                                                                                                            // killed or busted: remember where, and change
+        StreetMark(m, x, z, 1.0f);
+        StreetScore(m, 0.0f);
+        m.seed = m.seed * 1664525u + 1013904223u;
+        StreetSwitchStyle(m, m.style);
+        break;
+    case kAiStreetEvStuck:
+        m.value[m.style] = (std::max)(0.05f, m.value[m.style] - 0.1f);
+        StreetSwitchStyle(m, m.style);
+        break;
+    default: break;
+    }
+}
+
+AIStreetStyleKnobs GamingAI::StreetStyleKnobs(const AIStreetStyleMemory& m)
+{
+    AIStreetStyleKnobs k;
+    switch (m.style)
+    {
+    case kAiStreetAggressive: k.fightOnSight = true; k.dpsScale = 1.4f; k.huntSeeT = 4.0f; k.dangerWeight = 0.6f; break;
+    case kAiStreetStealthy:   k.dpsScale = 0.8f; k.huntSeeT = 10.0f; k.dangerWeight = 2.0f; k.carDistance = 120.0f; break;
+    case kAiStreetDriver:     k.carDistance = 40.0f; break;
+    case kAiStreetPrepared:   k.healBelow = 0.6f; k.dangerWeight = 1.3f; break;
+    default: break;                                                                                                 // BALANCED: the plain policy
+    }
+    return k;
+}
+
+// What a street move to (x, z) costs on top of the live danger: the danger map, weighted by the style, plus the run's tiny seeded tie-break.
+float GamingAI::StreetMovePenalty(const AIStreetStyleMemory& m, float x, float z, int salt)
+{
+    const int cx = static_cast<int>(x / m.cell), cz = static_cast<int>(z / m.cell);
+    float d = 0.0f;
+    if (cx >= 0 && cz >= 0 && cx < kAiStreetDangerGrid && cz < kAiStreetDangerGrid) d = (std::min)(4.0f, m.danger[cz * kAiStreetDangerGrid + cx]);
+    return StreetStyleKnobs(m).dangerWeight * 0.12f * d + 0.02f * VaultJit(m.seed + static_cast<uint32_t>(cx * 131 + cz), salt);
+}
+
+const wchar_t* GamingAI::StreetStyleName(int style)
+{
+    static const wchar_t* const kName[kAiStreetStyles] = { L"BALANCED", L"AGGRESSIVE", L"STEALTHY", L"DRIVER", L"PREPARED" };
+    return kName[(std::clamp)(style, 0, kAiStreetStyles - 1)];
+}
+
+// ================================================================================================
+//  TERROR LIGHT (Alt+F7)
+// ================================================================================================
+// A floor's pressure.  p = climb / (climb + 300): 0 at floor 1, 0.5 at floor 301, 0.94 at floor 5000 - so every floor is a little harder than the
+// last, fastest early on.  The difficulty (0 EASY, 1 NORMAL, 2 NIGHTMARE, 3 HELL, 4 INFERNO) sets the starting point of every curve.  The demons'
+// raw strength comes from the game's monster level; these multipliers only shape it.
+AITerrorPace GamingAI::PlanTerrorFloor(int floor, int difficulty)
+{
+    const int f = floor < 1 ? 1 : (floor > 5000 ? 5000 : floor);
+    const int d = difficulty < 0 ? 0 : (difficulty > 4 ? 4 : difficulty);
+    const float climb = static_cast<float>(f - 1), p = climb / (climb + 300.0f);
+    static const float kHp[5]   = { 0.70f, 1.00f, 1.45f, 2.00f, 2.80f };
+    static const float kDmg[5]  = { 0.65f, 1.00f, 1.35f, 1.80f, 2.40f };
+    static const float kXp[5]   = { 0.80f, 1.00f, 1.30f, 1.70f, 2.20f };
+    static const float kLoot[5] = { 0.90f, 1.00f, 1.20f, 1.40f, 1.70f };
+    AITerrorPace out;
+    out.hpMul = kHp[d] * (1.0f + 0.35f * p);                    // on top of the per-floor monster level (TlMonHpScale): deeper demons are tougher still
+    out.dmgMul = kDmg[d] * (1.0f + 0.25f * p);
+    out.speedMul = 0.90f + 0.07f * static_cast<float>(d) + 0.08f * p;
+    out.aggression = (std::min)(0.95f, 0.40f + 0.10f * static_cast<float>(d) + 0.20f * p);
+    out.champShare = 0.03f + 0.012f * static_cast<float>(d) + 0.06f * p;
+    out.castRate = 1.0f + 0.08f * static_cast<float>(d) + 0.25f * p;
+    out.xpMul = kXp[d]; out.lootMul = kLoot[d];
+    out.trapDmg = kDmg[d] * (0.8f + 0.2f * p);
+    // the floor fills up as you descend: +6 demons by floor 10, +26 by 50, +41 by 100, +72 by 500, +80 deep down (the game caps it at its pool)
+    const float crowd = climb / (climb + 120.0f);
+    out.monsters = (std::min)(150, 22 + 6 * d + static_cast<int>(90.0f * crowd));
+    out.packMax = 3 + d + static_cast<int>(4.0f * crowd);
+    out.traps = (std::min)(40, 3 + 2 * d + static_cast<int>(14.0f * p));
+    out.hazards = 1 + static_cast<int>(3.0f * p);
+    out.monsterLevel = 1.0f + climb / 20.0f;
+    return out;
+}
+
+// One demon's choice.  Melee demons close in (straight at the hero when they can see him and he is near, otherwise down the flow field) and strike
+// when in reach.  Ranged and casting demons hold their range: they back off when the hero is too close (bosses never do), side-step while their
+// attack recharges, and fire when it is ready and the line is clear.  A badly hurt common demon with no pack left about it may flee.  Bosses use
+// their second attack whenever it is ready and in reach; enraged, they always close in.
+AITerrorFoeOrder GamingAI::ChooseTerrorFoe(const AITerrorFoeFacts& f)
+{
+    AITerrorFoeOrder o;
+    const float len = f.dist > 1.0e-3f ? f.dist : 1.0e-3f;
+    const float tx = f.dx / len, tz = f.dz / len;                                   // straight toward the hero
+    const bool haveFlow = (f.flowX != 0.0f || f.flowZ != 0.0f);
+    auto chase = [&]()
+    {
+        o.act = kAiTerrorChase;
+        if ((f.sight && f.dist < 5.0f) || !haveFlow) { o.mx = tx; o.mz = tz; }
+        else { o.mx = f.flowX; o.mz = f.flowZ; }
+    };
+    if (f.boss >= 2 && f.ready2 && f.range2 > 0.0f && f.dist <= f.range2 && f.sight) { o.act = kAiTerrorSpecial; return o; }
+    if (f.boss == 0 && f.hp < 0.22f && f.allies == 0 && f.aggression < 0.6f && f.dist < 6.0f && f.heroHp > 0.3f)
+    {
+        o.act = kAiTerrorRetreat; o.mx = -tx; o.mz = -tz; return o;                  // a lone, broken demon runs
+    }
+    if (!f.ranged || f.enraged)
+    {
+        if (f.dist <= f.range && f.ready && f.sight) { o.act = kAiTerrorAttack; return o; }
+        if (f.dist <= f.range * 0.85f) { o.act = kAiTerrorIdle; return o; }        // in reach, waiting for the attack to recharge
+        chase(); return o;
+    }
+    // ranged / caster
+    const float keep = f.range * (0.45f - 0.2f * f.aggression);
+    if (f.boss == 0 && f.dist < keep && f.sight) { o.act = kAiTerrorRetreat; o.mx = -tx; o.mz = -tz; return o; }
+    if (f.dist <= f.range && f.sight)
+    {
+        if (f.ready) { o.act = kAiTerrorAttack; return o; }
+        // side-step round the hero while reloading (the side depends on the demon, and swaps every few seconds)
+        const float side = (((f.id + static_cast<int>(f.time * 0.35f)) & 1) != 0) ? 1.0f : -1.0f;
+        o.act = kAiTerrorStrafe; o.mx = -tz * side; o.mz = tx * side;
+        if (f.dist > f.range * 0.8f) { o.mx = 0.6f * o.mx + 0.8f * tx; o.mz = 0.6f * o.mz + 0.8f * tz; }
+        const float l = std::sqrt(o.mx * o.mx + o.mz * o.mz);
+        if (l > 1.0e-4f) { o.mx /= l; o.mz /= l; }
+        return o;
+    }
+    chase(); return o;
+}
+
+// THE FLOW FIELD: a breadth-first search out from `goal` over every tile whose flags meet passMask, 8-way, a diagonal step allowed only when both
+// tiles it cuts past are passable too (no squeezing through wall corners).  dist[i] = steps from tile i to the goal; 0xFFFF where it cannot be
+// reached.  One search (4096 tiles, about 30k operations) serves every demon chasing the hero.
+void GamingAI::BuildTerrorFlow(const uint8_t* nav, int w, int h, int goal, uint8_t passMask, AITerrorField& field, int reach, uint8_t avoidMask, const int* block, int blocks)
+{
+    if (w <= 0 || h <= 0) { field.touched.clear(); return; }
+    const int n = w * h;
+    // fit the field to the floor (a new size starts clean); otherwise only the tiles the last search reached are reset
+    if (field.w != w || field.h != h || static_cast<int>(field.dist.size()) != n)
+    {
+        field.dist.assign(static_cast<size_t>(n), static_cast<uint16_t>(0xFFFFu));
+        field.w = w; field.h = h;
+        field.touched.clear(); field.touched.reserve(static_cast<size_t>((std::min)(n, 65536)));
+    }
+    else for (const int i : field.touched) field.dist[static_cast<size_t>(i)] = 0xFFFFu;
+    field.touched.clear();
+    if (!nav || goal < 0 || goal >= n) return;
+    // the REACH: tiles at the limit are listed (their distance is known) but not expanded further
+    const uint16_t limit = static_cast<uint16_t>((reach > 0) ? (std::min)(reach, 0xFFFE) : 0xFFFE);
+    field.dist[static_cast<size_t>(goal)] = 0; field.touched.push_back(goal);
+    static const int kDx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, kDz[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    for (size_t head = 0; head < field.touched.size(); ++head)                      // (an index, not an iterator: the list grows as it is walked)
+    {
+        const int cur = field.touched[head], cx = cur % w, cz = cur / w;
+        if (field.dist[static_cast<size_t>(cur)] >= limit) continue;
+        const uint16_t nd = static_cast<uint16_t>(field.dist[static_cast<size_t>(cur)] + 1u);
+        for (int k = 0; k < 8; ++k)
+        {
+            const int nx = cx + kDx[k], nz = cz + kDz[k];
+            if (nx < 0 || nz < 0 || nx >= w || nz >= h) continue;
+            const int ni = nz * w + nx;
+            if (field.dist[static_cast<size_t>(ni)] != 0xFFFFu || (nav[ni] & passMask) == 0 || (nav[ni] & avoidMask) != 0) continue;
+            if (k >= 4 && ((nav[cz * w + nx] & passMask) == 0 || (nav[nz * w + cx] & passMask) == 0)) continue;   // no cutting a wall's corner
+            if (blocks > 0 && block)                                                       // the caller's forbidden tiles (a handful: a linear look)
+            {
+                bool shut = false;
+                for (int b = 0; b < blocks && !shut; ++b) shut = block[b] == ni;
+                if (shut) continue;
+            }
+            field.dist[static_cast<size_t>(ni)] = nd; field.touched.push_back(ni);
+        }
+    }
+}
+int GamingAI::TerrorFlowStep(const uint8_t* nav, int w, int h, const AITerrorField& field, int from, uint8_t passMask)
+{
+    const int n = w * h;
+    if (!nav || w <= 0 || h <= 0 || field.w != w || field.h != h || from < 0 || from >= n) return -1;
+    const uint16_t here = field.At(from);
+    if (here == 0xFFFFu || here == 0u) return -1;
+    static const int kDx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 }, kDz[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    const int cx = from % w, cz = from / w;
+    int best = -1; uint16_t bd = here;
+    for (int k = 0; k < 8; ++k)
+    {
+        const int nx = cx + kDx[k], nz = cz + kDz[k];
+        if (nx < 0 || nz < 0 || nx >= w || nz >= h) continue;
+        const int ni = nz * w + nx;
+        if (field.dist[static_cast<size_t>(ni)] >= bd || (nav[ni] & passMask) == 0) continue;
+        if (k >= 4 && ((nav[cz * w + nx] & passMask) == 0 || (nav[nz * w + cx] & passMask) == 0)) continue;
+        bd = field.dist[static_cast<size_t>(ni)]; best = ni;
+    }
+    return best;
+}
+
+// THE ATTRACT-MODE HERO.  In order: drink a potion when low (healing under 40 %, mana under 15 %); FIGHT the nearest demon in sight - the best ready
+// skill that reaches it (an area skill when three or more are close), melee classes walking in, ranged classes keeping 5 - 9 units away; otherwise
+// WALK to a goal chosen over the route search's distances: the game's targets (loot, levers, the next rune plate, chests, shrines, urns), then the
+// open stairs, then the nearest edge of the fog.  A goal is kept for a while (no dithering); a hero stuck on one tile for two seconds, or circling
+// the same ground (the visit map), drops it and picks another.
+// NOT GETTING STUCK: (1) a fight walks straight only when a body-wide lane to the demon is open (sampled every 0.4 units, with the hero's width
+// either side), else it follows the route; a demon that cannot be reached and is out of reach (across lava, behind the gate) is left alone.
+// (2) THE PUSH WATCH: asked to walk but not moving for 0.35 s (a corner snag, a body), the hero follows the route for 1.5 s and squares up on
+// its tile's centre first.  (3) A goal on the hero's own tile counts as reached once he stands at its centre (a target that never goes away -
+// loot that will not fit, say - can no longer hold him on the spot).  The searches are bounded (200 steps walking, 60 to a demon), so the
+// cost does not grow with the floor (floors reach 2048 x 2048).
+// (4) THE BAN LIST: a goal reached but still there, one not getting nearer for 4 s, or one that kept him on a tile for 2 s is put aside for
+// 6 - 10 s, so he never ping-pongs between two goals he cannot finish.  (5) SOLID TARGETS (the iron gate with the key in hand) are walked to
+// via their nearest reachable neighbour, then pushed into.  (6) FOG EDGES count only beside unexplored ground that can be walked (a dark
+// corner of rock is no edge).  (7) THE FAR SEARCH: nothing to do within 200 steps (a big floor explored all round) - the whole floor is
+// searched (at most every 1.5 s) and the far goal gets its own field, built once from the goal, which the hero walks down.
+// (8) PUZZLES: rune plates out of turn (f.avoidTile) are never stepped on - routes, lanes and escapes all go round them - so the plates are
+// pressed in order.  (9) STAYING ALIVE: routes keep off hazard tiles (traps seen, bog, lava edges) unless there is no other way; a demon's
+// ground zone (f.danger*) is left at once; and low on life with no potion, the hero RETREATS from the demons near him until he has healed
+// (still shooting or striking whatever comes in reach).  Both steer the walk of whatever order is given (the `done` override).
+AITerrorOrder GamingAI::PilotTerror(const AITerrorFacts& f, AITerrorMemory& m)
+{
+    AITerrorOrder o;
+    if (!f.nav || f.w <= 0 || f.h <= 0) return o;
+    const int W = f.w, Hgt = f.h, n = W * Hgt;
+    const float T = f.tile > 0.01f ? f.tile : 2.0f;
+    const int hx = (std::clamp)(static_cast<int>(f.x / T), 0, W - 1), hz = (std::clamp)(static_cast<int>(f.z / T), 0, Hgt - 1), here = hz * W + hx;
+    const float dt = (f.dt > 0.0f && f.dt < 0.25f) ? f.dt : 0.016f;
+    const uint8_t pass = static_cast<uint8_t>(kAiTerrorWalk | kAiTerrorDoor);
+    auto vkey = [](int i) { return static_cast<size_t>((static_cast<uint32_t>(i) * 2654435761u) >> 20); };   // a tile's visit bucket (0 .. 4095)
+    if (m.lastTime < 0.0f || f.time < m.lastTime - 1.0f)                                // a new run
+    {
+        m.goal = -1; m.goalT = 0.0f; m.stuckT = 0.0f; m.pushT = 0.0f; m.routeT = 0.0f; m.lastMove = false; m.lastX = f.x; m.lastZ = f.z;
+        for (float& v : m.visit) v = 0.0f;
+        for (int k = 0; k < 8; ++k) { m.ban[k] = -1; m.banT[k] = 0.0f; }
+        m.goalSrc = -1; m.farFor = -1; m.wideT = 0.0f; m.bestSteps = 0xFFFFu; m.progT = 0.0f; m.flee = false; m.hazOk = false;
+        m.fleeGoal = -1; m.fleeT = 0.0f; m.rest = false; m.restT = 0.0f;
+    }
+    m.lastTime = f.time;
+    for (int k = 0; k < 8; ++k) if (m.ban[k] >= 0 && (m.banT[k] -= dt) <= 0.0f) m.ban[k] = -1;     // bans run out
+    auto banned = [&](int t) { for (int k = 0; k < 8; ++k) if (m.ban[k] == t) return true; return false; };
+    auto banTile = [&](int t, float secs)                                               // put a tile aside (its own slot, else the slot nearest running out)
+    {
+        if (t < 0) return;
+        int slot = 0;
+        for (int k = 0; k < 8; ++k) { if (m.ban[k] == t) { slot = k; break; } if (m.ban[k] < 0 || m.banT[k] < m.banT[slot]) slot = k; }
+        m.banT[slot] = (m.ban[slot] == t) ? (std::max)(m.banT[slot], secs) : secs;            // (a tile banned again keeps the longer time)
+        m.ban[slot] = t;
+    };
+    if (here != m.lastTile) { m.lastTile = here; m.stuckT = 0.0f; m.visit[vkey(here)] += 1.0f; }
+    else m.stuckT += dt;
+    // ---- the push watch: last frame asked to walk; did the hero move at all?  (slowest walk is well over 0.5 units a second)
+    {
+        const float mx = f.x - m.lastX, mz = f.z - m.lastZ;
+        if (m.lastMove && mx * mx + mz * mz < (0.25f * dt) * (0.25f * dt)) m.pushT += dt;
+        else m.pushT = (std::max)(0.0f, m.pushT - 0.5f * dt);
+        if (m.pushT > 0.35f) { m.pushT = 0.0f; m.routeT = 1.5f; }
+        m.routeT = (std::max)(0.0f, m.routeT - dt);
+    }
+    // every order leaves through here: remember where the hero stood and whether he was told to walk (the push watch's next look)
+    bool steerOn = false; float steerX = 0.0f, steerZ = 0.0f;                         // a walk override (danger escape / retreat), set below
+    auto done = [&](AITerrorOrder r) { if (steerOn) { r.mx = steerX; r.mz = steerZ; } m.lastMove = r.mx != 0.0f || r.mz != 0.0f; m.lastX = f.x; m.lastZ = f.z; return r; };
+    const int avoidN = (std::clamp)(f.avoids, 0, kAiTerrorAvoids);
+    auto avoidAt = [&](int i) { for (int k = 0; k < avoidN; ++k) if (f.avoidTile[k] == i) return true; return false; };
+    // walk toward a tile's centre (false when already on it)
+    auto toward = [&](int tile, AITerrorOrder& r)
+    {
+        const float sx = (static_cast<float>(tile % W) + 0.5f) * T - f.x, sz = (static_cast<float>(tile / W) + 0.5f) * T - f.z, sl = std::sqrt(sx * sx + sz * sz);
+        if (sl <= 0.15f) return false;
+        r.mx = sx / sl; r.mz = sz / sl; return true;
+    };
+    const float offX = f.x - (static_cast<float>(hx) + 0.5f) * T, offZ = f.z - (static_cast<float>(hz) + 0.5f) * T;
+    const bool centred = offX * offX + offZ * offZ < (0.3f * T) * (0.3f * T);
+    // a body-wide open lane from the hero along (dx, dz) for `len` units
+    auto clearLane = [&](float dx, float dz, float len)
+    {
+        for (float s = 0.4f; s <= len; s += 0.4f)
+            for (int side = -1; side <= 1; ++side)
+            {
+                const float x = f.x + dx * s - dz * 0.45f * static_cast<float>(side), z = f.z + dz * s + dx * 0.45f * static_cast<float>(side);
+                const int tx = static_cast<int>(std::floor(x / T)), tz = static_cast<int>(std::floor(z / T));
+                if (tx < 0 || tz < 0 || tx >= W || tz >= Hgt || (f.nav[tz * W + tx] & pass) == 0 || avoidAt(tz * W + tx)) return false;
+            }
+        return true;
+    };
+    // ---- THREAT: how dangerous the demons within 9 units are (a lord or herald counts 4, a champion 2, any other 1)
+    float threat = 0.0f; bool bossNear = false;
+    for (int i = 0; i < f.foes && i < kAiTerrorFoes; ++i)
+    {
+        const float dx = f.foeX[i] - f.x, dz = f.foeZ[i] - f.z;
+        if (dx * dx + dz * dz >= 81.0f) continue;
+        threat += (f.foeBoss[i] >= 2) ? 4.0f : ((f.foeBoss[i] == 1) ? 2.0f : 1.0f);
+        if (f.foeBoss[i] >= 2) bossNear = true;
+    }
+    // ---- potions: below 45% life (60% with a boss close or a crowd: those hits come harder), mana below 15%
+    m.potionT = (std::max)(0.0f, m.potionT - dt);
+    if (m.potionT <= 0.0f)
+    {
+        const float drinkAt = (bossNear || threat >= 5.0f) ? 0.60f : 0.45f;
+        if (f.hp < drinkAt && f.hpPotions > 0) { o.potion = 1; m.potionT = 1.2f; }
+        else if (f.mp < 0.15f && f.mpPotions > 0) { o.potion = 2; m.potionT = 1.2f; }
+    }
+    // ---- STEERING OVERRIDES: they replace the walk of whatever order follows (the hero still fights as he moves)
+    // a clear way near (dx, dz): straight on, else turned up to 140 degrees either side (a 2.5-unit body-wide lane)
+    auto clearDir = [&](float dx, float dz, float& ox, float& oz) -> bool
+    {
+        static const float kTurn[9] = { 0.0f, 35.0f, -35.0f, 70.0f, -70.0f, 105.0f, -105.0f, 140.0f, -140.0f };
+        for (const float a : kTurn)
+        {
+            const float r = a * 0.0174533f, c = std::cos(r), sn = std::sin(r);
+            const float rx = dx * c - dz * sn, rz = dx * sn + dz * c;
+            if (clearLane(rx, rz, 2.5f)) { ox = rx; oz = rz; return true; }
+        }
+        return false;
+    };
+    // (1) DANGER UNDERFOOT: inside (or at the rim of) a demon's ground zone - straight out, weighted by how deep in each
+    {
+        float ex = 0.0f, ez = 0.0f;
+        for (int i = 0; i < f.dangers && i < kAiTerrorDangers; ++i)
+        {
+            float dx = f.x - f.dangerX[i], dz = f.z - f.dangerZ[i], d = std::sqrt(dx * dx + dz * dz);
+            const float rim = f.dangerR[i] + 0.6f;
+            if (d >= rim) continue;
+            if (d < 1.0e-3f) { dx = 1.0f; dz = 0.0f; d = 1.0f; }
+            const float k = (rim - d) / rim;
+            ex += dx / d * k; ez += dz / d * k;
+        }
+        const float el = std::sqrt(ex * ex + ez * ez);
+        if (el > 1.0e-3f && clearDir(ex / el, ez / el, steerX, steerZ)) steerOn = true;
+    }
+    // (2) THE RETREAT - when to fall back: under 30% life with no potion to drink; under 45% facing a boss or a crowd (threat 4+) with no potion;
+    //     or under 22% whatever (a potion may be on its cooldown).  It ends over 65% life or with no demon within 12 units.  WHERE: a ROUTED
+    //     retreat - the reachable tile (24 steps at most, hazards avoided) that stands farthest from the demons for the walk there, walked down
+    //     its own field, so the hero follows corridors and doorways instead of backing into a corner; straight away from them only if no route.
+    {
+        float ax = 0.0f, az = 0.0f; int nClose = 0;
+        for (int i = 0; i < f.foes && i < kAiTerrorFoes; ++i)
+        {
+            const float dx = f.x - f.foeX[i], dz = f.z - f.foeZ[i], d = std::sqrt(dx * dx + dz * dz);
+            if (d >= 10.0f) continue;
+            const float wgt = 1.0f / (std::max)(0.5f, d * d);
+            ax += dx * wgt; az += dz * wgt; ++nClose;
+        }
+        const bool noPotion = f.hpPotions <= 0 || (m.potionT > 0.0f && o.potion == 0);
+        int nFar = 0;
+        for (int i = 0; i < f.foes && i < kAiTerrorFoes; ++i) { const float dx = f.x - f.foeX[i], dz = f.z - f.foeZ[i]; if (dx * dx + dz * dz < 144.0f) ++nFar; }
+        if (!m.flee && nClose > 0 && ((f.hp < 0.30f && noPotion) || (f.hp < 0.45f && threat >= 4.0f && noPotion) || f.hp < 0.22f)) { m.flee = true; m.fleeT = 0.0f; }
+        if (m.flee && (f.hp > 0.65f || nFar == 0)) { m.flee = false; m.fleeGoal = -1; }
+        if (m.flee && !steerOn)
+        {
+            m.fleeT -= dt;
+            if (m.fleeT <= 0.0f || m.fleeGoal < 0)
+            {
+                m.fleeT = 0.75f;
+                BuildTerrorFlow(f.nav, W, Hgt, here, pass, m.field, 24, static_cast<uint8_t>(kAiTerrorHazard), f.avoidTile, avoidN);
+                int best = -1; float bestS = -1.0e9f;
+                for (const int i : m.field.touched)
+                {
+                    if (i == here) continue;
+                    const float cx = (static_cast<float>(i % W) + 0.5f) * T, cz = (static_cast<float>(i / W) + 0.5f) * T;
+                    float md = 1.0e9f;
+                    for (int k = 0; k < f.foes && k < kAiTerrorFoes; ++k)
+                    {
+                        const float dx = cx - f.foeX[k], dz = cz - f.foeZ[k];
+                        md = (std::min)(md, dx * dx + dz * dz);
+                    }
+                    const float sc = std::sqrt(md) - 0.35f * T * static_cast<float>(m.field.At(i)) + ((f.nav[i] & kAiTerrorExplored) ? 1.0f : 0.0f);
+                    if (sc > bestS) { bestS = sc; best = i; }
+                }
+                if (best != m.fleeGoal && best >= 0) BuildTerrorFlow(f.nav, W, Hgt, best, pass, m.fleeField, 40, 0, f.avoidTile, avoidN);
+                m.fleeGoal = best;
+            }
+            AITerrorOrder step;
+            const int s = (m.fleeGoal >= 0) ? TerrorFlowStep(f.nav, W, Hgt, m.fleeField, here, pass) : -1;
+            if (s >= 0 && toward(s, step)) { steerX = step.mx; steerZ = step.mz; steerOn = true; }
+            else
+            {
+                const float al = std::sqrt(ax * ax + az * az);
+                if (al > 1.0e-4f && clearDir(ax / al, az / al, steerX, steerZ)) steerOn = true;
+            }
+        }
+    }
+    // (3) THE REST: nothing in sight, nothing burning underfoot, NOTHING TO PICK UP OR USE (loot, chests, shrines, puzzle pieces are collected
+    //     first - a shrine of life heals outright) and life under 50% (or a caster's mana under 25% with no mana potion) - stand still and
+    //     recover to 80% life (and 60% mana) before exploring on, so the hero does not walk into the next pack half dead.  Never on a hazard
+    //     tile, never for more than 20 s (a long stand reads as stuck).
+    {
+        bool danger = false;
+        for (int i = 0; i < f.dangers && i < kAiTerrorDangers; ++i)
+        {
+            const float dx = f.x - f.dangerX[i], dz = f.z - f.dangerZ[i];
+            if (dx * dx + dz * dz < (f.dangerR[i] + 2.0f) * (f.dangerR[i] + 2.0f)) danger = true;
+        }
+        const bool lowMana = f.ranged && f.mp < 0.25f && f.mpPotions <= 0;
+        const bool safe = f.foes == 0 && f.targets == 0 && !danger && (f.nav[here] & kAiTerrorHazard) == 0 && !steerOn;
+        if (!m.rest && safe && (f.hp < 0.50f || lowMana) && m.restT > -1.0f) { m.rest = true; m.restT = 0.0f; }
+        if (!m.rest && m.restT < 0.0f) m.restT += dt;                                   // (after a rest: 15 s before the next may start)
+        if (m.rest)
+        {
+            m.restT += dt;
+            if (!safe || m.restT > 20.0f || (f.hp >= 0.80f && (!f.ranged || f.mp >= 0.6f || f.mpPotions > 0))) { m.rest = false; m.restT = -15.0f; }
+            else return done(o);                                                       // (a potion order, if any, still goes out)
+        }
+    }
+    // ---- the fight
+    int foe = -1; float fd = 1.0e9f; int close = 0;
+    for (int i = 0; i < f.foes && i < kAiTerrorFoes; ++i)
+    {
+        const float dx = f.foeX[i] - f.x, dz = f.foeZ[i] - f.z, d = std::sqrt(dx * dx + dz * dz);
+        if (d < 5.0f) ++close;
+        const float score = d - (f.foeBoss[i] >= 2 ? 2.0f : 0.0f);                    // bosses a little first
+        if (score < fd) { fd = score; foe = i; }
+    }
+    if (foe >= 0)
+    {
+        const float dx = f.foeX[foe] - f.x, dz = f.foeZ[foe] - f.z, d = std::sqrt(dx * dx + dz * dz);
+        if (d < 15.0f)
+        {
+            bool fight = true;
+            o.foe = foe; o.aimX = f.foeX[foe]; o.aimZ = f.foeZ[foe];
+            int best = -1;
+            for (int s = kAiTerrorSkills - 1; s >= 1; --s)
+            {
+                if (!f.skillReady[s] || f.skillRange[s] < d) continue;
+                if (f.skillArea[s] && close < 2 && f.foeBoss[foe] < 2) continue;    // area skills wait for a crowd (or a boss)
+                best = s; break;
+            }
+            o.skill = (best >= 0) ? best : 0;
+            const float reach = (std::max)(1.2f, f.skillRange[o.skill]);
+            const float l = (std::max)(1.0e-3f, d);
+            const bool backing = f.ranged && d < 4.5f;
+            if (f.ranged)
+            {
+                if (backing) { o.mx = -dx / l; o.mz = -dz / l; }                      // too close: back off
+                else if (d > reach * 0.9f) { o.mx = dx / l; o.mz = dz / l; }
+            }
+            else if (d > reach * 0.8f) { o.mx = dx / l; o.mz = dz / l; }
+            if ((o.mx != 0.0f || o.mz != 0.0f) && (m.routeT > 0.0f || !clearLane(o.mx, o.mz, backing ? 1.2f : (std::min)(d, 2.5f * T))))
+            {
+                o.mx = 0.0f; o.mz = 0.0f;
+                if (!backing)                                                         // (backing into a wall: stand and fight instead)
+                {
+                    if (m.routeT > 0.0f && !centred) toward(here, o);                 // square up first after a snag
+                    else
+                    {
+                        const int fx = (std::clamp)(static_cast<int>(f.foeX[foe] / T), 0, W - 1), fz = (std::clamp)(static_cast<int>(f.foeZ[foe] / T), 0, Hgt - 1);
+                        BuildTerrorFlow(f.nav, W, Hgt, fz * W + fx, pass, m.field, 60, 0, f.avoidTile, avoidN);
+                        const int step = TerrorFlowStep(f.nav, W, Hgt, m.field, here, pass);
+                        if (step >= 0) toward(step, o);
+                        else if (d > reach) fight = false;                            // no way there and out of reach: leave it, walk on
+                    }
+                }
+            }
+            if (fight) return done(o);
+            const int pot = o.potion; o = AITerrorOrder{}; o.potion = pot;
+        }
+    }
+    // ---- walking: the route search from the hero (bounded), then a goal
+    const uint8_t kHaz = static_cast<uint8_t>(kAiTerrorHazard);
+    BuildTerrorFlow(f.nav, W, Hgt, here, pass, m.field, 200, m.hazOk ? static_cast<uint8_t>(0) : kHaz, f.avoidTile, avoidN);
+    m.goalT -= dt; m.wideT -= dt;
+    // the steps to the goal: by the bounded search, or (beyond its reach) by the far goal's own field
+    auto goalSteps = [&]() -> uint16_t
+    {
+        if (m.goal < 0 || m.goal >= n) return 0xFFFFu;
+        const uint16_t s = m.field.At(m.goal);
+        if (s != 0xFFFFu) return s;
+        return (m.farFor == m.goal) ? m.farField.At(here) : static_cast<uint16_t>(0xFFFFu);
+    };
+    // the tile to stand on for target t: t itself when `fl` reached it, else its nearest reached neighbour (a solid target: the gate); -1 none
+    auto approach = [&](const AITerrorField& fl, int t) -> int
+    {
+        if (fl.At(t) != 0xFFFFu) return t;
+        const int tx = t % W, tz = t / W;
+        int best = -1; uint16_t bd = 0xFFFFu;
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int ax = tx + dx, az = tz + dz;
+                if ((dx == 0 && dz == 0) || ax < 0 || az < 0 || ax >= W || az >= Hgt) continue;
+                const uint16_t d = fl.At(az * W + ax);
+                if (d < bd) { bd = d; best = az * W + ax; }
+            }
+        return best;
+    };
+    // GOAL CHOICE over field `fl` (distances from the hero): the game's targets (rune plates and levers first), then the open stairs, then the
+    // nearest fog edge (fresh ground preferred).  Banned tiles are skipped.
+    auto pickGoal = [&](const AITerrorField& fl)
+    {
+        float best = 1.0e9f;
+        m.goal = -1; m.goalSrc = -1; m.goalKind = -1;
+        for (int i = 0; i < f.targets && i < kAiTerrorTargets; ++i)
+        {
+            const int t = f.targetTile[i];
+            if (t < 0 || t >= n || banned(t)) continue;
+            const int a = approach(fl, t);
+            if (a < 0 || banned(a)) continue;
+            const float cost = static_cast<float>(fl.At(a)) - ((f.targetKind[i] == 1 || f.targetKind[i] == 2) ? 12.0f : 0.0f);
+            if (cost < best) { best = cost; m.goal = a; m.goalSrc = t; m.goalKind = f.targetKind[i]; }
+        }
+        if (m.goal < 0 && f.stairs >= 0 && f.stairs < n && !banned(f.stairs))
+        {
+            const int a = approach(fl, f.stairs);
+            if (a >= 0) { m.goal = a; m.goalSrc = f.stairs; m.goalKind = 6; }
+        }
+        if (m.goal >= 0) return;
+        for (const int i : fl.touched)
+        {
+            if (banned(i) || (f.nav[i] & kAiTerrorExplored) == 0) continue;
+            const int x = i % W, z = i / W;
+            bool edge = false;
+            for (int dz = -1; dz <= 1 && !edge; ++dz)
+                for (int dx = -1; dx <= 1 && !edge; ++dx)
+                {
+                    const int ax = x + dx, az = z + dz;
+                    if (ax < 0 || az < 0 || ax >= W || az >= Hgt) continue;
+                    const uint8_t nb = f.nav[az * W + ax];
+                    if ((nb & kAiTerrorExplored) == 0 && (nb & pass) != 0) edge = true;        // unexplored AND walkable: real fog, not rock
+                }
+            if (!edge) continue;
+            const float jitter = static_cast<float>((m.seed * 2654435761u + static_cast<uint32_t>(i) * 40503u) >> 27) * 0.1f;
+            const float cost = static_cast<float>(fl.At(i)) + 3.0f * (std::min)(6.0f, m.visit[vkey(i)]) + jitter;
+            if (cost < best) { best = cost; m.goal = i; m.goalSrc = i; m.goalKind = 7; }
+        }
+    };
+    // REACHED: centred on the goal tile (a solid target is reached by pushing into it, below).  If the target is still offered afterwards it
+    // was not taken: the ban keeps it from being chosen straight back.
+    if (m.goal >= 0 && m.goal == here && centred && m.goalSrc == m.goal) { banTile(m.goal, 8.0f); m.goal = -1; }
+    // THE PROGRESS WATCH: no step nearer for 4 s (blocked by a body, a door that will not open, a route that keeps changing) - give it up
+    if (m.goal >= 0)
+    {
+        const uint16_t st = goalSteps();
+        if (st < m.bestSteps) { m.bestSteps = st; m.progT = 0.0f; }
+        else if ((m.progT += dt) > 4.0f) { banTile(m.goal, 10.0f); banTile(m.goalSrc, 10.0f); m.goal = -1; }
+    }
+    if (m.goal >= 0 && m.stuckT > 2.0f) { banTile(m.goal, 6.0f); banTile(m.goalSrc, 6.0f); m.goal = -1; }
+    if (m.goal < 0 || m.goal >= n || goalSteps() == 0xFFFFu || m.goalT <= 0.0f)
+    {
+        m.stuckT = 0.0f;
+        // first round the hazard tiles; only when nothing can be reached that way, across them
+        if (m.hazOk) { m.hazOk = false; BuildTerrorFlow(f.nav, W, Hgt, here, pass, m.field, 200, kHaz, f.avoidTile, avoidN); }
+        pickGoal(m.field);
+        if (m.goal < 0) { m.hazOk = true; BuildTerrorFlow(f.nav, W, Hgt, here, pass, m.field, 200, 0, f.avoidTile, avoidN); pickGoal(m.field); }
+        if (m.goal < 0 && m.wideT <= 0.0f)                                              // nothing near: THE FAR SEARCH (the whole floor)
+        {
+            m.wideT = 1.5f;
+            BuildTerrorFlow(f.nav, W, Hgt, here, pass, m.farField, 0, 0, f.avoidTile, avoidN);
+            pickGoal(m.farField);
+            m.farFor = -1;
+            if (m.goal >= 0) { BuildTerrorFlow(f.nav, W, Hgt, m.goal, pass, m.farField, 0, 0, f.avoidTile, avoidN); m.farFor = m.goal; }   // the goal's own field, walked down
+        }
+        m.bestSteps = goalSteps(); m.progT = 0.0f;
+        // time allowed: 6 s for fog, 12 s for a target, more for a far goal (a quarter second a step); the progress watch catches stalls
+        m.goalT = (std::max)((m.goalKind == 7) ? 6.0f : 12.0f, (m.bestSteps != 0xFFFFu) ? 0.25f * static_cast<float>(m.bestSteps) : 0.0f);
+        m.seed = m.seed * 1664525u + 1013904223u;
+    }
+    if (m.goal < 0) return done(o);
+    // a solid target: standing on its approach tile, push into it (the gate opens at the touch)
+    if (m.goal == here && m.goalSrc >= 0 && m.goalSrc != m.goal) { toward(m.goalSrc, o); return done(o); }
+    if (m.routeT > 0.0f && !centred) { toward(here, o); return done(o); }           // after a snag: square up on the tile, then go on
+    if (m.field.At(m.goal) == 0xFFFFu)                                                   // a far goal: one step down its own field
+    {
+        const int step = TerrorFlowStep(f.nav, W, Hgt, m.farField, here, pass);
+        if (step >= 0) toward(step, o);
+        return done(o);
+    }
+    // the next tile on the route: walk back from the goal along falling distance until one step from the hero
+    int cur = m.goal;
+    for (int guard = 0; guard < 65536 && m.field.At(cur) > 1; ++guard)
+    {
+        const int next = TerrorFlowStep(f.nav, W, Hgt, m.field, cur, pass);
+        if (next < 0) break;
+        cur = next;
+    }
+    toward(cur, o);
+    return done(o);
+}
+
+// =====================================================================================================================================
+//  SPEED RAIDER 2026 (Alt+F6)
+// =====================================================================================================================================
+// THE PACE of track 1 .. 2000 at difficulty 0 EASY .. 3 INSANE.  Every number rises smoothly and saturates (exponential ease) so track 2000 is
+// hard but still fair: the cruise speed climbs from 8 to about 26 units a second, the track grows from 260 to over 8,000 units, the wall gaps
+// close from 3.4 toward 1.9, the track pinches and swings, the guns fire faster, and a new hazard kind joins every third track.
+AISpeedPace GamingAI::PlanSpeedPace(int level, int difficulty)
+{
+    AISpeedPace p;
+    const float lv = static_cast<float>((std::max)(1, level) - 1), d = static_cast<float>((std::clamp)(difficulty, 0, 3));
+    auto ease = [lv](float k) { return 1.0f - std::exp(-lv / k); };
+    // SPEED climbs hard: a big early rise (most of it inside the first 40 - 80 tracks), a long second rise to track ~600, then a slow creep.
+    // Harder settings start faster AND climb more steeply.  NORMAL: track 1 = 10, 10 = 14, 20 = 18, 40 = 24, 80 = 31, 200 = 40 (cap 44).
+    // (The raider's top speed is about 2.15x this with full throttle and nitro; the game sub-steps its update so nothing tunnels through walls.)
+    p.scroll       = (std::min)(44.0f, 8.0f + 2.0f * d + (16.0f + 3.0f * d) * ease(40.0f) + (10.0f + 2.0f * d) * ease(250.0f) + 0.01f * lv);
+    // ...and WITHIN each track the speed keeps rising from the start line to the finish (+12 % .. about +34 %).
+    p.scrollRise   = 0.12f + 0.04f * d + 0.10f * ease(100.0f);
+    // ENEMY FLEETS come in from track 1 (interceptors), add gunships and bombers within the first few tracks (sooner on harder settings), and
+    // then INTENSIFY: more fleets, bigger fleets, faster ships, more shots.  Most of the rise is over by track ~60 - 100.
+    p.fleetKinds   = (std::clamp)(1 + static_cast<int>((lv + 3.0f * d) / 3.0f), 1, 5);         // interceptors, gunships, saucers, bombers, kamikazes
+    p.fleetChance  = (std::clamp)(0.08f + 0.04f * d + 0.32f * ease(50.0f), 0.0f, 0.55f);
+    p.fleetSize    = 1.0f + 1.6f * ease(60.0f) + 0.2f * d;
+    p.fleetSpeed   = 1.0f + 0.7f * ease(80.0f) + 0.1f * d;
+    p.fleetFire    = (std::clamp)(1.0f - 0.55f * ease(60.0f) - 0.08f * d, 0.3f, 1.0f);
+    // REVERSE PADS (a boost pad turned round: ride onto one and the raider is thrown backwards for a moment): rare early, commoner later
+    p.reverseChance = (std::clamp)(0.03f + 0.03f * d + 0.12f * ease(80.0f), 0.0f, 0.25f);
+    // CAPITAL SHIPS (the big ones): the drone carrier from track 6 on NORMAL (sooner on harder settings), the dreadnought from track 12;
+    // then they come more and more often (never more than one up at once - the game checks)
+    p.capitalKinds  = (lv + 2.0f * d >= 7.0f) ? ((lv + 2.0f * d >= 13.0f) ? 2 : 1) : 0;
+    p.capitalChance = p.capitalKinds ? (std::clamp)(0.03f + 0.02f * d + 0.08f * ease(60.0f), 0.0f, 0.16f) : 0.0f;
+    p.trackLength  = 700.0f + 5.0f * lv + 60.0f * d;                                          // LONGER from the start: track 1 = 760 units on NORMAL (about a minute), 10,700+ by track 2000
+    p.density      = (std::clamp)(0.32f + 0.45f * ease(250.0f) + 0.06f * d, 0.30f, 0.92f);
+    p.gapWidth     = (std::max)(1.9f, 3.4f - 1.2f * ease(400.0f) - 0.12f * d);
+    p.narrow       = (std::clamp)(0.8f * (std::min)(1.0f, lv / 600.0f) + 0.05f * d, 0.0f, 1.0f);
+    // TWISTIER TRACKS: curve drives how often the track bends, how far it swings and how sharp a bend may be (Speed Raider's ZrBendOffset).
+    // It climbs fast now: NORMAL track 1 = 0.7, 20 = 1.5, 50 = 2.2, 100 = 2.7, cap 3; harder settings start twistier.
+    p.curve        = (std::min)(3.0f, 0.4f + 0.3f * d + 2.3f * ease(50.0f) + 0.0004f * lv);
+    p.fireInterval = (std::max)(0.7f, 2.6f - 1.4f * ease(300.0f) - 0.2f * d);
+    p.shotSpeed    = 8.0f + 6.0f * ease(400.0f) + 0.8f * d;
+    p.armour       = (std::min)(8.0f, lv / 120.0f + 0.5f * d);
+    p.variety      = (std::clamp)(3 + static_cast<int>(lv / 2.0f) + static_cast<int>(d), 3, kAiSpeedKinds);   // a new hazard kind every 2nd track (all 28 by ~track 50 on NORMAL)
+    p.rivalSkill   = (std::clamp)(0.35f + lv / 800.0f + 0.1f * d, 0.35f, 1.0f);
+    p.laserCycle   = (std::max)(2.0f, 4.0f - lv / 500.0f - 0.3f * d);
+    return p;
+}
+
+// THE LANE CHOICE shared by the demo raider and the rivals.  kAiSpeedLanes lanes across the track where the raider is now; each lane's cost adds:
+//  * the walls and solid things ahead that cover it (much more for a hard wall, and more the nearer it is; a low one in reach of a hop costs little),
+//  * the rails: a lane outside the track a little further on,
+//  * the shots that will pass through it in the next 1.2 s,
+//  * the way there (a lane far across costs its distance; one that cannot be reached before the nearest block costs that block again),
+//  * a pull toward the target to shoot, a pickup, and (rivals) the player's lane.
+// Returns the chosen lane's z and its cost.
+static float SpeedBestLane(const AISpeedFacts& f, float& bestCost)
+{
+    bestCost = 1.0e9f;
+    float best = f.z;
+    const float c0 = f.centre[0], h0 = (std::max)(1.0f, f.halfW[0]);
+    for (int k = 0; k < kAiSpeedLanes; ++k)
+    {
+        const float lz = c0 + h0 * (-0.86f + 1.72f * static_cast<float>(k) / static_cast<float>(kAiSpeedLanes - 1));
+        float cost = 1.4f * std::fabs(lz - f.z);
+        for (int b = 0; b < f.blocks; ++b)
+        {
+            const float dx = f.bx[b];
+            if (dx < -0.6f || dx > 16.0f) continue;
+            const float margin = 0.62f;
+            if (lz < f.bz0[b] - margin || lz > f.bz1[b] + margin) continue;
+            const float nearW = 1.0f / (1.0f + 0.35f * (std::max)(0.0f, dx));
+            if (f.bhop[b] && f.hopReady && dx < 6.0f) { cost += 6.0f * nearW; continue; }
+            cost += (f.blethal[b] ? 140.0f : 55.0f) * nearW;
+            // can the raider even get here before this block?  If not, the lane is as bad as the block itself
+            const float tBlock = dx / (std::max)(1.0f, f.speed), tMove = std::fabs(lz - f.z) / (std::max)(1.0f, f.strafe);
+            if (tMove > tBlock) cost += (f.blethal[b] ? 90.0f : 30.0f) * nearW;
+        }
+        for (int i = 1; i < kAiSpeedLook; ++i)                                                  // the rails further on
+        {
+            const float out = std::fabs(lz - f.centre[i]) - (f.halfW[i] - 0.6f);
+            if (out > 0.0f) cost += (12.0f + 18.0f * out) / static_cast<float>(i);
+        }
+        { const float out = std::fabs(lz - c0) - (h0 - 0.55f); if (out > 0.0f) cost += 30.0f * out; }
+        for (int t = 0; t < f.threats; ++t)                                                     // shots: the closest pass over the next 1.2 s
+        {
+            float worst = 1.0e9f;
+            for (int s = 0; s <= 6; ++s)
+            {
+                const float tt = 0.2f * static_cast<float>(s);
+                const float dx = f.tx[t] + f.tvx[t] * tt, dz = f.tz[t] + f.tvz[t] * tt - (lz - f.z);
+                worst = (std::min)(worst, dx * dx + dz * dz);
+            }
+            if (worst < 0.9f) cost += 22.0f * (1.0f - worst / 0.9f) + 4.0f;
+        }
+        if (f.hasTarget) cost += 0.35f * std::fabs(lz - f.targetZ);
+        if (f.hasPickup && f.pickupDx > 0.0f && f.pickupDx < 14.0f) cost += 0.6f * std::fabs(lz - f.pickupZ);
+        if (f.aggression > 0.0f) cost += f.aggression * std::fabs(lz - f.chaseZ);
+        if (cost < bestCost) { bestCost = cost; best = lz; }
+    }
+    return best;
+}
+
+// THE DEMO RAIDER: steer to the cheapest lane, hop the low walls in its lane, keep the guns busy, back off the throttle when every lane ahead is
+// bad (more time to find the gap), and spend the special when energy runs low or the air is full of shots.
+AISpeedOrder GamingAI::PilotSpeed(const AISpeedFacts& f)
+{
+    AISpeedOrder o;
+    float cost = 0.0f;
+    const float lane = SpeedBestLane(f, cost);
+    o.mz = (std::clamp)((lane - f.z) * 2.4f, -1.0f, 1.0f);
+    o.throttle = (cost > 60.0f) ? -1.0f : ((cost < 8.0f && f.energy > 0.5f) ? 0.35f : 0.0f);
+    if (f.laserLive && f.laserDx > 0.0f && f.laserDx < 8.0f) o.throttle = -1.0f;              // a live laser gate: wait for it to go out
+    for (int b = 0; b < f.blocks && f.hopReady; ++b)
+        if (f.bhop[b] && f.bx[b] > 0.4f && f.bx[b] < 0.12f * f.speed + 0.9f && f.z > f.bz0[b] - 0.5f && f.z < f.bz1[b] + 0.5f) o.hop = true;
+    int close = 0;
+    for (int t = 0; t < f.threats; ++t) if (f.tx[t] * f.tx[t] + f.tz[t] * f.tz[t] < 16.0f) ++close;
+    o.ability = f.abilityReady && (f.energy < 0.35f || close >= 5 || cost > 120.0f);
+    o.fire = true;
+    return o;
+}
+
+// A RIVAL RAIDER: the same lane choice, pulled toward the player's lane by its aggression (rises with skill); a weaker rival reacts late (its
+// stick is damped) so it can be beaten to a gap.  Fire is the game's (its gun timer), the order only steers and sets the throttle.
+AISpeedOrder GamingAI::SteerSpeedRival(const AISpeedFacts& f, float skill)
+{
+    AISpeedOrder o;
+    float cost = 0.0f;
+    const float lane = SpeedBestLane(f, cost);
+    const float k = 1.0f + 2.0f * (std::clamp)(skill, 0.0f, 1.0f);
+    o.mz = (std::clamp)((lane - f.z) * k, -1.0f, 1.0f);
+    o.throttle = (cost > 60.0f) ? -0.6f : 0.0f;
+    o.fire = std::fabs(f.chaseZ - f.z) < 1.2f;
+    return o;
+}
+
+// ================================================================================================================================================
+//  MUSIC MASTER 2027 (Alt+F8) - see GamingAI.h.  PlanMusicChart: the chart's density and strictness per instrument and difficulty.  PilotMusic: the
+//  attract-mode musician - presses each lane when its note is due, give or take a timing error that grows as the skill falls (a hash of the note's
+//  id, so it is the same every frame), misses a few notes at low skill, holds sustains to their end and spends SURGE where the notes are dense.
+// ================================================================================================================================================
+AIMusicChart GamingAI::PlanMusicChart(int instrument, int difficulty)
+{
+    // The difficulties are LAYERS of one part (the same rule in PLAY and PRACTICE): EASY charts only tier 0 - the part's bones, strong notes on
+    // the beat, single notes; MEDIUM adds tier 1 (eighths, accents) and two-note chords; HARD adds tier 2 (sixteenths, fills) and full three-note
+    // chords; EXPERT is tier 3 too - the whole part as the analysis heard it.  The gap only stops notes piling up faster than the tier allows.
+    const int d = (difficulty < 0) ? 0 : (difficulty > 3 ? 3 : difficulty);
+    static const float kGap[4]   = { 0.40f, 0.24f, 0.14f, 0.06f };                // EASY: about one note a beat at 150 BPM ... EXPERT: every note the part plays
+    static const int   kChord[4] = { 1, 2, 3, 3 };                                // notes struck together at most
+    static const float kWin[4]   = { 0.160f, 0.140f, 0.120f, 0.100f };
+    static const float kDrain[4] = { 0.035f, 0.050f, 0.065f, 0.080f };
+    AIMusicChart c;
+    c.minGap = kGap[d]; c.tierMax = d; c.chordMax = kChord[d]; c.window = kWin[d]; c.drain = kDrain[d];
+    c.gain = 0.025f; c.sustainMin = 0.55f; c.multMax = 4;
+    switch (instrument)
+    {
+    case 1:  c.lanes = (d == 0) ? 3 : 4; if (d < 3) c.minGap *= 1.2f; c.chordMax = 1; c.sustainMin = 0.45f; c.multMax = 6; break;   // BASS: single notes, the x6 multiplier
+    case 2:  { static const int kHits[4] = { 1, 2, 2, 3 }; c.lanes = 5; c.sustainMin = 1.0e9f; c.chordMax = kHits[d]; break; }       // DRUMS: no sustains; up to two sticks + the kick together
+    case 3:  c.lanes = (d == 0) ? 3 : (d == 1 ? 4 : 5); break;                    // KEYTAR: like the guitar, from the KEYS part
+    case 4:  { static const int kTones[4] = { 1, 2, 3, 4 }; c.lanes = 25; c.whiteKeysOnly = d == 0; c.chordMax = kTones[d]; break; }   // PIANO: real chord tones (EXPERT: the 7th or the melody on top)
+    case 5:                                                                       // MICROPHONE (singing): one voice, one note at a time, on one octave of keys.  A voice
+    {                                                                             // takes a moment to settle on its pitch, so the windows are wider, held notes count more
+        static const float kVGap[4] = { 0.45f, 0.28f, 0.16f, 0.09f }, kVWin[4] = { 0.24f, 0.21f, 0.18f, 0.15f };   // (sustains from 0.3 s) and a miss costs less
+        c.lanes = 12; c.chordMax = 1; c.minGap = kVGap[d]; c.window = kVWin[d]; c.sustainMin = 0.30f; c.drain = kDrain[d] * 0.7f; c.gain = 0.03f; break;
+    }
+    default: c.lanes = (d == 0) ? 3 : (d == 1 ? 4 : 5); break;                    // GUITAR: EASY uses the first three frets, MEDIUM four, HARD / EXPERT all five
+    }
+    return c;
+}
+
+AIMusicOrder GamingAI::PilotMusic(const AIMusicFacts& f)
+{
+    AIMusicOrder o;
+    const float skill = (f.skill < 0.0f) ? 0.0f : (f.skill > 1.0f ? 1.0f : f.skill);
+    const float err = 0.012f + (1.0f - skill) * 0.085f;                            // the spread of the timing error (s)
+    const float missRate = (1.0f - skill) * 0.20f;                                  // share of notes it simply misses
+    const int lanes = (f.lanes < 0) ? 0 : (f.lanes > kAiMusicLanes ? kAiMusicLanes : f.lanes);
+    for (int i = 0; i < lanes; ++i)
+    {
+        if (f.holdLeft[i] > 0.0f) o.hold[i] = true;                                 // a sustain being played: keep holding to its end
+        if (f.dueIn[i] > 1.0f) continue;
+        uint32_t h = f.noteId[i] * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;   // a fixed hash of the note
+        const float u = static_cast<float>(h & 0xFFFF) / 65535.0f * 2.0f - 1.0f;    // -1 .. 1: early .. late
+        const float miss = static_cast<float>((h >> 16) & 0xFFFF) / 65535.0f;
+        if (miss < missRate) continue;                                               // this note is fluffed (it scrolls past)
+        if (f.dueIn[i] <= u * err && f.dueIn[i] > -0.2f) { o.press[i] = true; o.hold[i] = f.holdFor[i] > 0.0f; }
+    }
+    o.surge = !f.surgeActive && f.surge >= 0.5f && f.denseAhead >= 6;               // spend SURGE where the notes are thick
+    return o;
+}
+
+
+// ================================================================================================
+//  FIVE HUNDRED (Alt+F9, scene 53): the bids, the kitty and the play of the computer players.  Pure functions of their facts: no state, no allocation.
+//  Cards: Hearts ids (suit * 13 + rank, rank 0 = two .. 12 = ace) and 52 = the Joker.  Suits 0 clubs, 1 diamonds, 2 spades, 3 hearts, 4 = no-trumps.
+// ================================================================================================
+namespace
+{
+    inline int  FhSuitOf(int c) { return c >= 52 ? 4 : c / 13; }
+    inline int  FhRankOf(int c) { return c >= 52 ? 13 : c % 13; }
+    inline float FhFrac(float v) { return v - std::floor(v); }
+
+    // The 27 bids from lowest to highest: 6 spades (40), 6 clubs (60), 6 diamonds (80), 6 hearts (100), 6 no-trumps (120), 7 spades (140) ... 8 spades (240), MISERE (250),
+    // 8 clubs (260) ... 10 hearts (500), OPEN MISERE (500), 10 no-trumps (520).
+    struct FhBidTable
+    {
+        AIFhBid b[kFhBidCount];
+        FhBidTable()
+        {
+            static const int suitOrder[5] = { 2, 0, 1, 3, 4 };                    // spades, clubs, diamonds, hearts, no-trumps
+            int k = 0;
+            for (int t = 6; t <= 10; ++t)
+                for (int s = 0; s < 5; ++s)
+                {
+                    b[k].tricks = t; b[k].suit = suitOrder[s]; b[k].value = 40 + 100 * (t - 6) + 20 * s; b[k].misere = false; b[k].open = false; ++k;
+                    if (t == 8 && s == 0) { b[k].tricks = 0; b[k].suit = 4; b[k].value = 250; b[k].misere = true; b[k].open = false; ++k; }
+                    if (t == 10 && s == 3) { b[k].tricks = 0; b[k].suit = 4; b[k].value = 500; b[k].misere = true; b[k].open = true; ++k; }
+                }
+        }
+    };
+
+    // How many tricks a hand is worth with `T` as trumps (0..3) or as no-trumps (4): a rough count of winners, the same idea a strong player uses.
+    float FhEstimate(const int* h, int n, int T)
+    {
+        int cnt[4] = { 0, 0, 0, 0 }; bool joker = false; bool has[4][13] = {};
+        for (int i = 0; i < n; ++i) { if (h[i] >= 52) joker = true; else { ++cnt[h[i] / 13]; has[h[i] / 13][h[i] % 13] = true; } }
+        float e = 0.0f;
+        if (T == 4)
+        {
+            if (joker) e += 1.0f;
+            for (int s = 0; s < 4; ++s)
+            {
+                if (has[s][12]) e += 0.9f;
+                if (has[s][11]) e += (cnt[s] >= 2) ? 0.55f : 0.2f;
+                if (has[s][10] && cnt[s] >= 3 && (has[s][12] || has[s][11])) e += 0.35f;
+                if (cnt[s] >= 5 && (has[s][12] || has[s][11])) e += 0.7f * static_cast<float>(cnt[s] - 4);
+            }
+            return e;
+        }
+        const int L = (T + 2) & 3;                                                // the other suit of the trump's colour: its jack is the left bower
+        const bool right = has[T][9], left = has[L][9];
+        int trumpN = cnt[T] + (joker ? 1 : 0) + (left ? 1 : 0);
+        if (joker) e += 1.0f;
+        if (right) e += 0.95f;
+        if (left) e += 0.85f;
+        if (has[T][12]) e += 0.85f;
+        if (has[T][11]) e += 0.70f;
+        if (has[T][10]) e += 0.55f;
+        if (has[T][8]) e += 0.30f;
+        if (has[T][7]) e += 0.20f;
+        if (trumpN >= 4) e += 0.65f * static_cast<float>(trumpN - 3);
+        for (int s = 0; s < 4; ++s)
+        {
+            if (s == T) continue;
+            const int c = cnt[s] - ((s == L && left) ? 1 : 0);                   // the left bower no longer belongs to its own suit
+            if (has[s][12]) e += 0.80f;
+            if (has[s][11] && !(s == L && false)) e += (c >= 2) ? 0.40f : 0.15f;
+            if (c == 0 && trumpN >= 3) e += 0.50f;                               // a void: trumps ruff it
+            else if (c == 1 && trumpN >= 3 && !has[s][12]) e += 0.20f;
+        }
+        return e;
+    }
+
+    // How safe a hand is for a misere (lose every trick): the lower, the better.
+    float FhMisereRisk(const int* h, int n)
+    {
+        float risk = 0.0f; int cnt[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < n; ++i)
+        {
+            const int c = h[i]; if (c >= 52) { risk += 6.0f; continue; }
+            const int r = c % 13; ++cnt[c / 13];
+            if (r == 12) risk += 3.0f; else if (r == 11) risk += 2.2f; else if (r == 10) risk += 1.6f; else if (r == 9) risk += 1.1f; else if (r == 8) risk += 0.6f; else if (r == 7) risk += 0.25f;
+        }
+        for (int s = 0; s < 4; ++s) if (cnt[s] >= 5) risk += 0.8f * static_cast<float>(cnt[s] - 4);     // a long suit has to win sometime
+        return risk;
+    }
+}
+
+const AIFhBid& GamingAI::FiveHundredBidInfo(int index)
+{
+    static const FhBidTable table;
+    return table.b[(index < 0) ? 0 : (index >= kFhBidCount ? kFhBidCount - 1 : index)];
+}
+
+int GamingAI::ChooseFiveHundredBid(const AIFhBidFacts& f)
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    float e[5]; for (int s = 0; s < 5; ++s) e[s] = FhEstimate(f.hand, f.handN, s);
+    static const float margin[4] = { -0.35f, 0.0f, 0.12f, 0.22f };          // EASY is over-optimistic, EXPERT keeps a reserve
+    float m = margin[level]; if (f.players == 3) m -= 0.1f;
+    float best = -1.0f; for (int s = 0; s < 5; ++s) best = (std::max)(best, e[s]);
+    const int partnerSuit = (f.partnerBid >= 0 && f.partnerBid < kFhBidCount) ? FiveHundredBidInfo(f.partnerBid).suit : -1;
+    const bool partnerMisere = (f.partnerBid >= 0 && f.partnerBid < kFhBidCount) && FiveHundredBidInfo(f.partnerBid).misere;
+    // a misere is bid when the hand has almost nothing to win a trick with
+    const float risk = FhMisereRisk(f.handN > 0 ? f.hand : f.hand, f.handN);
+    const float misereLimit = (level == 0) ? 4.2f : (level == 1 ? 3.4f : 2.8f);
+    for (int idx = f.highBid + 1; idx < kFhBidCount; ++idx)                  // the lowest legal bid the hand can back
+    {
+        const AIFhBid& b = FiveHundredBidInfo(idx);
+        if (b.misere)
+        {
+            if (b.open) continue;                                            // the computer never bids open misere unless the hand is nearly empty of high cards
+            if (risk <= misereLimit && !partnerMisere) return idx;
+            continue;
+        }
+        const bool bestSuit = (e[b.suit] >= best - 0.30f), support = (b.suit == partnerSuit && e[b.suit] >= static_cast<float>(b.tricks) + m - 0.6f);
+        if ((bestSuit || support) && e[b.suit] >= static_cast<float>(b.tricks) + m)
+        {
+            if (level == 0 && f.noise > 0.82f) return kFhPass;               // EASY sometimes loses its nerve
+            return idx;
+        }
+    }
+    return kFhPass;
+}
+
+void GamingAI::ChooseFiveHundredKitty(const AIFhKittyFacts& f, int out[3])
+{
+    float keep[13]; int cnt[5] = { 0, 0, 0, 0, 0 };
+    const int T = f.trumpSuit;
+    auto isTrump = [&](int c) { return c >= 52 || (T < 4 && (c / 13 == T || (c % 13 == 9 && c / 13 == ((T + 2) & 3)))); };
+    for (int i = 0; i < f.handN; ++i) if (!isTrump(f.hand[i])) ++cnt[f.hand[i] / 13];
+    for (int i = 0; i < f.handN; ++i)
+    {
+        const int c = f.hand[i], r = FhRankOf(c);
+        float k;
+        if (f.misere) k = -static_cast<float>(r) * 2.0f + (c >= 52 ? -40.0f : 0.0f);      // misere: throw the HIGH cards away
+        else if (isTrump(c)) k = 40.0f + static_cast<float>(r) + (c >= 52 ? 30.0f : 0.0f);
+        else
+        {
+            k = static_cast<float>(r) * 2.0f + ((r == 12) ? 12.0f : 0.0f);               // aces are worth keeping
+            const int s = c / 13;
+            k += (cnt[s] <= 2 ? -3.0f : 1.5f * static_cast<float>(cnt[s]));             // a short suit is the one to void
+        }
+        keep[i] = k + 0.8f * FhFrac(f.noise * 97.0f + static_cast<float>(i) * 0.37f);   // (a touch of noise breaks ties)
+    }
+    bool used[13] = {};
+    for (int k = 0; k < 3; ++k)
+    {
+        int lo = -1; for (int i = 0; i < f.handN; ++i) if (!used[i] && (lo < 0 || keep[i] < keep[lo])) lo = i;
+        out[k] = (lo < 0) ? 0 : lo; if (lo >= 0) used[lo] = true;
+    }
+}
+
+int GamingAI::ChooseFiveHundredCard(const AIFhPlayFacts& f)
+{
+    int legal[10], ln = 0;
+    for (int i = 0; i < f.handN && i < 10; ++i) if ((f.legalMask >> i) & 1u) legal[ln++] = i;
+    if (ln == 0) return 0;
+    if (ln == 1) return legal[0];
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    if (level == 0 && f.noise > 0.78f) return legal[static_cast<int>(FhFrac(f.noise * 131.0f) * static_cast<float>(ln)) % ln];       // EASY plays a random legal card now and then
+    int suitCount[5] = { 0, 0, 0, 0, 0 };
+    for (int i = 0; i < f.handN; ++i) ++suitCount[(std::clamp)(f.eff[i], 0, 4)];
+    // how cheap a card is to part with: low rank, not a trump, from a short suit (a chance to void it)
+    auto junk = [&](int i) { return static_cast<float>(f.rank[i]) + (f.trump[i] ? 30.0f : 0.0f) + (suitCount[(std::clamp)(f.eff[i], 0, 4)] <= 2 ? -2.0f : 0.0f) + 0.01f * static_cast<float>(i); };
+    auto lowest = [&]() { int b = legal[0]; for (int k = 1; k < ln; ++k) if (junk(legal[k]) < junk(b)) b = legal[k]; return b; };
+    auto highestRank = [&]() { int b = legal[0]; for (int k = 1; k < ln; ++k) if (f.power[legal[k]] > f.power[b]) b = legal[k]; return b; };
+    if (f.role == 3) return lowest();                                         // a misere defender keeps the tricks coming to the declarer by playing low
+    if (f.role == 2)                                                          // the misere declarer ducks every trick
+    {
+        if (f.leading) { int b = legal[0]; for (int k = 1; k < ln; ++k) if (f.power[legal[k]] < f.power[b]) b = legal[k]; return b; }
+        int duck = -1;                                                        // the highest card that still cannot win the trick
+        for (int k = 0; k < ln; ++k) { const int i = legal[k]; if (f.power[i] < f.curBest && (duck < 0 || f.power[i] > f.power[duck])) duck = i; }
+        if (duck >= 0) return duck;
+        int b = legal[0]; for (int k = 1; k < ln; ++k) if (f.power[legal[k]] < f.power[b]) b = legal[k];
+        return b;                                                             // forced to win it: win it as cheaply as possible
+    }
+    const bool attack = (f.role == 0);
+    if (f.leading)
+    {
+        // an attacker with the master trumps draws the defenders' trumps first
+        int bestTrump = -1; for (int k = 0; k < ln; ++k) { const int i = legal[k]; if (f.trump[i] && (bestTrump < 0 || f.power[i] > f.power[bestTrump])) bestTrump = i; }
+        if (attack && f.trumpsOut > 0 && bestTrump >= 0 && (f.rank[bestTrump] >= 11 || f.rank[bestTrump] == 9 || level == 0)) return bestTrump;
+        // a card that cannot be beaten: an ace, or the top of its suit once everything above it has been seen
+        int master = -1;
+        for (int k = 0; k < ln; ++k)
+        {
+            const int i = legal[k]; if (f.trump[i]) continue;
+            bool top = true; const int c = f.hand[i];
+            if (c < 52) for (int r = f.rank[i] + 1; r < 13; ++r) if (!((f.seenMask >> ((c / 13) * 13 + r)) & 1ull)) { top = false; break; }
+            if (top && (master < 0 || f.rank[i] > f.rank[master])) master = i;
+        }
+        if (master >= 0) return master;
+        if (attack && bestTrump >= 0 && f.tricksWonAttack + 1 < f.tricksNeeded) return bestTrump;
+        // otherwise lead a low card from a suit we can afford to lose (defenders never lead trumps if they can help it)
+        int b = -1; for (int k = 0; k < ln; ++k) { const int i = legal[k]; if (f.trump[i] && !attack && ln > 1) continue; if (b < 0 || junk(i) < junk(b)) b = i; }
+        return b < 0 ? lowest() : b;
+    }
+    if (f.partnerWinning) return lowest();                                    // partner has it: throw something small
+    int win = -1;                                                             // the cheapest card that takes the trick
+    for (int k = 0; k < ln; ++k) { const int i = legal[k]; if (f.power[i] > f.curBest && (win < 0 || f.power[i] < f.power[win])) win = i; }
+    if (win >= 0)
+    {
+        if (!f.lastToPlay && level >= 2)                                      // somebody can still overtake: go a little higher when a better winner is on hand
+        {
+            int hi = win; for (int k = 0; k < ln; ++k) { const int i = legal[k]; if (f.power[i] > f.power[hi] && f.trump[i] == f.trump[win]) hi = i; }
+            if (f.rank[win] <= 8 && f.rank[hi] >= 11) return hi;
+        }
+        return win;
+    }
+    (void)highestRank;
+    return lowest();                                                          // cannot win: discard the cheapest
+}
+
+// ================================================================================================
+//  CRIBBAGE (Alt+F10, scene 54): the counting rules and the policy.
+//  Ranks: ace low (1), two .. ten (2 .. 10), jack 11, queen 12, king 13; every face card counts 10 for fifteens.
+// ================================================================================================
+namespace
+{
+    inline int CbOrd(int c) { const int r = c % 13; return r == 12 ? 1 : r + 2; }               // 1 .. 13, the rank for pairs and runs
+    inline int CbVal(int c) { const int o = CbOrd(c); return o > 10 ? 10 : o; }                  // the pip value for fifteens and the count
+    inline int CbSuit(int c) { return c / 13; }
+}
+
+AICribShow GamingAI::CribbageScoreShow(const int* hand4, int starter, bool isCrib)
+{
+    AICribShow r; int cards[5]; for (int i = 0; i < 4; ++i) cards[i] = hand4[i]; cards[4] = starter;
+    for (int mask = 1; mask < 32; ++mask)                                                      // fifteens: every subset that adds up to 15 scores 2
+    {
+        int sum = 0; for (int i = 0; i < 5; ++i) if ((mask >> i) & 1) sum += CbVal(cards[i]);
+        if (sum == 15) r.fifteens += 2;
+    }
+    int cnt[15] = {};                                                                          // pairs and runs
+    for (int i = 0; i < 5; ++i) ++cnt[CbOrd(cards[i])];
+    for (int o = 1; o <= 13; ++o) r.pairs += cnt[o] * (cnt[o] - 1);                            // each pair is 2 points: n (n - 1) / 2 pairs * 2
+    for (int o = 1; o <= 13;)
+    {
+        if (cnt[o] == 0) { ++o; continue; }
+        int e = o, mult = 1; while (e <= 13 && cnt[e] > 0) { mult *= cnt[e]; ++e; }
+        const int len = e - o; if (len >= 3) r.runs += len * mult;                            // a run of 3+ scores its length for every way of making it
+        o = e;
+    }
+    const int s0 = CbSuit(cards[0]);                                                           // a flush: four of a suit in the hand (not the crib) or all five
+    bool four = true; for (int i = 1; i < 4; ++i) if (CbSuit(cards[i]) != s0) four = false;
+    if (four) { if (CbSuit(starter) == s0) r.flush = 5; else if (!isCrib) r.flush = 4; }
+    for (int i = 0; i < 4; ++i) if (CbOrd(cards[i]) == 11 && CbSuit(cards[i]) == CbSuit(starter)) { r.nobs = 1; break; }     // his nobs: the jack of the starter's suit
+    r.total = r.fifteens + r.pairs + r.runs + r.flush + r.nobs;
+    return r;
+}
+
+int GamingAI::CribbagePegPoints(const int* pile, int n)
+{
+    if (n <= 0) return 0;
+    int sum = 0; for (int i = 0; i < n; ++i) sum += CbVal(pile[i]);
+    int pts = 0;
+    if (sum == 15 || sum == 31) pts += 2;
+    int same = 1; while (same < n && CbOrd(pile[n - 1 - same]) == CbOrd(pile[n - 1])) ++same;       // pairs royal: the cards of equal rank at the end of the pile
+    if (same == 2) pts += 2; else if (same == 3) pts += 6; else if (same >= 4) pts += 12;
+    for (int len = (n < 7 ? n : 7); len >= 3; --len)                                           // the longest run at the end, in any order
+    {
+        int lo = 99, hi = 0; bool seen[16] = {}; bool dup = false;
+        for (int i = n - len; i < n; ++i) { const int o = CbOrd(pile[i]); if (seen[o]) dup = true; seen[o] = true; lo = (std::min)(lo, o); hi = (std::max)(hi, o); }
+        if (!dup && hi - lo == len - 1) { pts += len; break; }
+    }
+    return pts;
+}
+
+void GamingAI::ChooseCribbageDiscard(const AICribDiscardFacts& f, int out[2])
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    bool inHand[52] = {}; for (int i = 0; i < f.handN; ++i) inHand[f.hand[i]] = true;
+    float best = -1.0e9f; out[0] = 0; out[1] = 1;
+    for (int a = 0; a < f.handN; ++a)
+        for (int b = a + 1; b < f.handN; ++b)
+        {
+            int keep[4], k = 0; for (int i = 0; i < f.handN; ++i) if (i != a && i != b && k < 4) keep[k++] = f.hand[i];
+            float avg = 0.0f; int n = 0;
+            for (int s = 0; s < 52; ++s) { if (inHand[s]) continue; avg += static_cast<float>(CribbageScoreShow(keep, s, false).total); ++n; }
+            avg /= static_cast<float>((std::max)(1, n));
+            // a rough value of the two cards in the crib: pairs, fifteens, fives, neighbours
+            const int ca = f.hand[a], cb = f.hand[b]; float crib = 0.0f;
+            if (CbOrd(ca) == CbOrd(cb)) crib += 2.0f;
+            if (CbVal(ca) + CbVal(cb) == 15) crib += 2.0f;
+            if (CbOrd(ca) == 5 || CbOrd(cb) == 5) crib += 1.4f;
+            if (std::abs(CbOrd(ca) - CbOrd(cb)) == 1) crib += 0.7f; else if (std::abs(CbOrd(ca) - CbOrd(cb)) == 2) crib += 0.35f;
+            if (CbSuit(ca) == CbSuit(cb)) crib += 0.15f;
+            if (CbVal(ca) == 10 && CbVal(cb) == 10) crib -= 0.3f;
+            float score = avg + (level >= 1 ? (f.dealer ? 1.0f : -1.0f) * crib * (level >= 2 ? 0.6f : 0.35f) : 0.0f);
+            const float jitter = FhFrac(f.noise * 311.0f + static_cast<float>(a) * 7.3f + static_cast<float>(b) * 13.1f);
+            score += (level == 0 ? 2.2f : (level == 1 ? 0.5f : 0.0f)) * jitter;
+            if (score > best) { best = score; out[0] = a; out[1] = b; }
+        }
+}
+
+int GamingAI::ChooseCribbagePeg(const AICribPegFacts& f)
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    int best = -1; float bestScore = -1.0e9f;
+    for (int i = 0; i < f.handN; ++i)
+    {
+        const int v = CbVal(f.hand[i]); if (f.count + v > 31) continue;
+        int pile[10]; int n = 0; for (int k = 0; k < f.pileN && k < 8; ++k) pile[n++] = f.pile[k]; pile[n++] = f.hand[i];
+        const int pts = CribbagePegPoints(pile, n), after = f.count + v;
+        float s = static_cast<float>(pts) * 12.0f;
+        if (level >= 1 && (after == 5 || after == 21 || after == 10 || after == 26) && pts == 0) s -= (after == 5 || after == 21) ? 5.0f : 2.0f;      // leaves the opponent a ten to score on
+        if (level >= 2) { for (int j = 0; j < f.handN; ++j) if (j != i && CbOrd(f.hand[j]) == CbOrd(f.hand[i])) s -= 1.0f; }     // keep pairs together
+        if (f.pileN == 0) s += (v <= 4 ? 1.5f : 0.0f) - (CbOrd(f.hand[i]) == 5 ? 3.0f : 0.0f);                                    // a low lead; never lead a five
+        s += static_cast<float>(10 - v) * 0.12f;
+        s += (level == 0 ? 5.0f : (level == 1 ? 1.2f : 0.0f)) * FhFrac(f.noise * 211.0f + static_cast<float>(i) * 0.61f);
+        if (s > bestScore) { bestScore = s; best = i; }
+    }
+    return best;
+}
+
+
+// ================================================================================================
+//  POOL (Alt+F11, scene 55): the computer player's shot planner.  Pure geometry on the facts the game hands over; the speed comes from BilliardTables (the same impulse model the
+//  physics steps), the aim from the "ghost ball": the cue ball must arrive where its centre is 2R behind the object ball on the line from the pocket through the object ball.
+// ================================================================================================
+namespace
+{
+    // Distance from point P to the segment A-B (and where along it, 0..1).
+    float PlSegDist(float px, float pz, float ax, float az, float bx, float bz)
+    {
+        const float dx = bx - ax, dz = bz - az, l2 = dx * dx + dz * dz;
+        float t = (l2 > 1.0e-9f) ? ((px - ax) * dx + (pz - az) * dz) / l2 : 0.0f;
+        t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+        const float qx = ax + dx * t - px, qz = az + dz * t - pz;
+        return std::sqrt(qx * qx + qz * qz);
+    }
+    // Is the straight path of a ball centre from A to B clear of every other ball on the table (except `skipA` / `skipB`)?  `gap` = the least centre distance allowed.
+    bool PlClear(const AIPoolFacts& f, float ax, float az, float bx, float bz, int skipA, int skipB, float gap)
+    {
+        for (int i = 0; i < f.n; ++i)
+        {
+            if (i == skipA || i == skipB || f.ball[i].state != 0) continue;
+            if (PlSegDist(f.ball[i].x, f.ball[i].z, ax, az, bx, bz) < gap) return false;
+        }
+        return true;
+    }
+
+    struct PlCand { bool ok = false; float score = -1.0e9f; AIPoolShot shot; };
+
+    // Evaluates one object ball / aim point pair.  (aimX, aimZ) = where the object ball must travel TO (a pocket, or its mirror image for a bank shot); `viaWall` = the shot is a bank
+    // (only used to tone its chance down).  Fills `c` when it is a better shot than what it holds.
+    void PlTry(const AIPoolFacts& f, int t, int pocket, float aimX, float aimZ, bool bank, float aimCosLimit, PlCand& c, bool jump = false)
+    {
+        const AIPoolBall& C = f.ball[f.cue]; const AIPoolBall& T = f.ball[t];
+        const float R = f.R, D = 2.0f * R;
+        float ux = aimX - T.x, uz = aimZ - T.z; const float d2 = std::sqrt(ux * ux + uz * uz);
+        if (d2 < 0.03f) return;
+        ux /= d2; uz /= d2;
+        if (!bank && pocket >= 0)                                               // enters the pocket within the cone its mouth allows
+        {
+            const float cosIn = ux * f.pocketDirX[pocket] + uz * f.pocketDirZ[pocket];
+            if (cosIn < aimCosLimit) return;
+        }
+        const BilliardTables& tb = FAST_BILLIARD;
+        const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+        // the cue ball's heading decides which way a cut shot is thrown; the strong levels aim a touch fuller to allow for it
+        float gx = T.x - ux * D, gz = T.z - uz * D;
+        float vx = gx - C.x, vz = gz - C.z; float d1 = std::sqrt(vx * vx + vz * vz);
+        if (d1 < 0.002f) return;
+        vx /= d1; vz /= d1;
+        float dot = vx * ux + vz * uz;
+        if (dot < 0.14f) return;                                                // a cut of more than about 82 degrees cannot be played
+        if (level >= 2)
+        {
+            const float cutDeg = FAST_ACOS_ACCURATE(dot > 1.0f ? 1.0f : dot) * 57.29578f;
+            const float thr = tb.ThrowDegrees(cutDeg, 2.5f) * 0.0174533f;
+            float tx = vx - dot * ux, tz = vz - dot * uz; const float tl = std::sqrt(tx * tx + tz * tz);
+            if (tl > 1.0e-4f && thr > 0.0f)
+            {
+                tx /= tl; tz /= tl;                                             // the tangent the cue ball slides along: the object ball is dragged that way, so the line of centres is turned the other
+                float nx = ux * std::cos(thr) - tx * std::sin(thr), nz = uz * std::cos(thr) - tz * std::sin(thr); const float nl = std::sqrt(nx * nx + nz * nz);
+                nx /= nl; nz /= nl;
+                gx = T.x - nx * D; gz = T.z - nz * D;
+                vx = gx - C.x; vz = gz - C.z; d1 = std::sqrt(vx * vx + vz * vz); if (d1 < 0.002f) return;
+                vx /= d1; vz /= d1; dot = vx * ux + vz * uz; if (dot < 0.14f) return;
+            }
+        }
+        if (std::fabs(gx) > f.hx - f.R * 0.6f || std::fabs(gz) > f.hz - f.R * 0.6f) return;       // the ghost ball would have to sit inside the cushion: tight to the rail
+        if (!jump && !PlClear(f, C.x, C.z, gx, gz, f.cue, t, D - 0.004f)) return;      // something is in the way of the cue ball ... (a JUMP shot flies over it)
+        float lastX = aimX, lastZ = aimZ;
+        if (!PlClear(f, T.x, T.z, lastX, lastZ, t, f.cue, D - 0.004f)) return; // ... or of the object ball's path
+        const float cutDeg = FAST_ACOS_ACCURATE(dot > 1.0f ? 1.0f : dot) * 57.29578f;
+        const int cloth = f.clothClass;
+        const float vObj = tb.SpeedForDistance(d2 + 0.50f + (bank ? 0.5f : 0.0f), cloth);       // (the object ball should arrive at the pocket with some pace, not die at its mouth)
+        const float vG = vObj / (dot > 0.3f ? dot : 0.3f) * 1.05f, vD1 = tb.SpeedForDistance(d1, cloth);
+        float speed = std::sqrt(vG * vG + vD1 * vD1); if (speed < 1.8f) speed = 1.8f; if (jump) speed *= 1.15f; if (speed > 9.6f) speed = 9.6f;
+        // the chance of the pot: long shots, thin cuts, wide approach angles and banks are all harder
+        float prob = 1.0f - 0.0105f * cutDeg - 0.19f * (d1 + d2) - (bank ? 0.35f : 0.0f);
+        if (!bank && pocket >= 0) prob -= (1.0f - (ux * f.pocketDirX[pocket] + uz * f.pocketDirZ[pocket])) * 0.45f;
+        if (jump) prob -= 0.30f;                                                // a jump is a harder shot to play
+        if (prob < 0.03f) prob = 0.03f; if (prob > 0.97f) prob = 0.97f;
+        const float val = f.value[t] > 0.0f ? f.value[t] : 1.0f;
+        float score = prob * (1.0f + 0.10f * (val - 1.0f));
+        // a little position play: avoid a follow-through into a pocket (scratch) with draw, keep the cue ball off the rail
+        float offB = 0.0f;
+        if (cutDeg < 14.0f && d2 > 0.25f) offB = -0.32f * R;                    // a near-straight pot: draw, so the cue ball stays out of the pocket
+        else if (cutDeg > 55.0f && level >= 2) offB = 0.20f * R;
+        if (level >= 2)
+        {
+            const float tanX = vx - dot * ux, tanZ = vz - dot * uz;             // where the cue ball goes after contact: along the tangent (stun)
+            const float L = 0.25f + 0.08f * speed;
+            const float ex = gx + tanX * L, ez = gz + tanZ * L + 0.0f;
+            float pos = 0.0f;
+            for (int p = 0; p < f.pocketN; ++p) { const float dx = ex - f.pocketX[p], dz = ez - f.pocketZ[p]; if (dx * dx + dz * dz < 0.0225f) pos -= 0.4f; }     // ends in or by a pocket
+            if (std::fabs(ex) > f.hx - 0.06f || std::fabs(ez) > f.hz - 0.06f) pos -= 0.06f;
+            float bestNext = 1.0e9f; for (int i = 0; i < f.n; ++i) if (i != t && i != f.cue && f.ball[i].state == 0 && ((f.potMask >> i) & 1u)) { const float dx = f.ball[i].x - ex, dz = f.ball[i].z - ez; bestNext = (std::min)(bestNext, dx * dx + dz * dz); }
+            if (bestNext < 1.0e8f) pos += 0.12f - 0.10f * (std::min)(1.0f, std::sqrt(bestNext) / 1.2f);
+            score += (level == 3 ? 0.45f : 0.25f) * pos;
+        }
+        if (score <= c.score) return;
+        c.ok = true; c.score = score;
+        c.shot.valid = true; c.shot.safety = false; c.shot.dirX = vx; c.shot.dirZ = vz; c.shot.speed = speed; c.shot.offA = 0.0f; c.shot.offB = offB;
+        c.shot.target = t; c.shot.pocket = pocket; c.shot.quality = prob; c.shot.elev = jump ? 1.0f : 0.07f;
+    }
+}
+
+AIPoolShot GamingAI::PlanPoolShot(const AIPoolFacts& f)
+{
+    AIPoolShot out;
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    const AIPoolBall& C = f.ball[f.cue];
+    if (C.state != 0) return out;
+    const float R = f.R;
+    // ---- the break: hit the nearest object ball squarely and hard ----
+    if (f.breakShot)
+    {
+        int tgt = -1; float bd = 1.0e9f;
+        for (int i = 0; i < f.n; ++i) if (i != f.cue && f.ball[i].state == 0 && ((f.mustHitMask >> i) & 1u)) { const float dx = f.ball[i].x - C.x, dz = f.ball[i].z - C.z, d = dx * dx + dz * dz; if (d < bd) { bd = d; tgt = i; } }
+        if (tgt >= 0)
+        {
+            float dx = f.ball[tgt].x - C.x, dz = f.ball[tgt].z - C.z; const float l = std::sqrt(dx * dx + dz * dz); dx /= l; dz /= l;
+            out.valid = true; out.dirX = dx; out.dirZ = dz; out.speed = (level == 0 ? 6.5f : (level == 1 ? 7.8f : 8.8f)) + 0.6f * f.noise[0]; out.target = tgt; out.quality = 0.5f; out.offB = 0.0f;
+            return out;
+        }
+    }
+    PlCand best;
+    float cosLimit[2] = { 0.50f, 0.66f };                                       // corner / side pocket entry cone (cos of the largest angle off the pocket's axis)
+    if (level >= 3) { cosLimit[0] = 0.42f; cosLimit[1] = 0.60f; }
+    for (int t = 0; t < f.n; ++t)
+    {
+        if (t == f.cue || f.ball[t].state != 0 || !((f.mustHitMask >> t) & 1u)) continue;
+        if (!((f.potMask >> t) & 1u)) continue;                                  // (hitting it first is legal but potting it would not count: not a shot to play for a pot)
+        for (int p = 0; p < f.pocketN; ++p)
+        {
+            if (!((f.pocketMask >> p) & 1u)) continue;
+            if (f.bank) continue;                                                // bank pool: only cushion shots count (below)
+            const bool side = (std::fabs(f.pocketX[p]) < 0.2f);
+            // aim at a point just inside the pocket's mouth (the jaws help a ball that is slightly off)
+            const float ax = f.pocketX[p] - f.pocketDirX[p] * 0.4f * R, az = f.pocketZ[p] - f.pocketDirZ[p] * 0.4f * R;
+            PlTry(f, t, p, ax, az, false, cosLimit[side ? 1 : 0], best);
+        }
+        if (f.bank || (level >= 3 && !best.ok))                                  // bank shots: the pocket mirrored in each cushion (the ball's centre meets a wall R inside the cushion)
+        {
+            const float wx[2] = { f.hx - R, -(f.hx - R) }, wz[2] = { f.hz - R, -(f.hz - R) };
+            for (int p = 0; p < f.pocketN; ++p)
+            {
+                if (!((f.pocketMask >> p) & 1u)) continue;
+                for (int w = 0; w < 2; ++w)
+                {
+                    PlTry(f, t, p, 2.0f * wx[w] - f.pocketX[p], f.pocketZ[p], true, -1.0f, best);          // off a short cushion
+                    PlTry(f, t, p, f.pocketX[p], 2.0f * wz[w] - f.pocketZ[p], true, -1.0f, best);          // off a long cushion
+                }
+            }
+        }
+    }
+    const float giveUp = (level == 0) ? 0.10f : (level == 1 ? 0.20f : 0.28f);
+    // nothing playable along the floor: at the top level look for a JUMP shot - the cue raised steeply so the cue ball flies over whatever blocks its line to the object ball
+    bool jumpPick = false;
+    if (level >= 3 && !f.safetyOnly && !f.breakShot && !(best.ok && best.score >= giveUp) && !f.bank)
+    {
+        PlCand jb;
+        for (int t = 0; t < f.n; ++t)
+        {
+            if (t == f.cue || f.ball[t].state != 0 || !((f.mustHitMask >> t) & 1u) || !((f.potMask >> t) & 1u)) continue;
+            for (int p = 0; p < f.pocketN; ++p)
+            {
+                if (!((f.pocketMask >> p) & 1u)) continue;
+                const bool side = (std::fabs(f.pocketX[p]) < 0.2f);
+                PlTry(f, t, p, f.pocketX[p] - f.pocketDirX[p] * 0.4f * R, f.pocketZ[p] - f.pocketDirZ[p] * 0.4f * R, false, cosLimit[side ? 1 : 0], jb, true);
+            }
+        }
+        if (jb.ok && jb.score >= giveUp * 0.75f) { best = jb; jumpPick = true; }
+    }
+    if (best.ok && (best.score >= giveUp || jumpPick) && !f.safetyOnly) out = best.shot;
+    else
+    {
+        // ---- a safety: touch a ball we must hit as softly as the line allows, leaving the cue ball near a cushion ----
+        int tgt = -1; float bd = 1.0e9f; bool clear = false;
+        for (int i = 0; i < f.n; ++i)
+        {
+            if (i == f.cue || f.ball[i].state != 0 || !((f.mustHitMask >> i) & 1u)) continue;
+            const bool c2 = PlClear(f, C.x, C.z, f.ball[i].x, f.ball[i].z, f.cue, i, 2.0f * R - 0.004f);
+            const float dx = f.ball[i].x - C.x, dz = f.ball[i].z - C.z, d = dx * dx + dz * dz;
+            if ((c2 && !clear) || (c2 == clear && d < bd)) { bd = d; tgt = i; clear = c2; }
+        }
+        if (tgt < 0) return out;
+        float dx = f.ball[tgt].x - C.x, dz = f.ball[tgt].z - C.z; const float l = std::sqrt(dx * dx + dz * dz); dx /= l; dz /= l;
+        out.valid = true; out.safety = true; out.dirX = dx; out.dirZ = dz; out.target = tgt; out.quality = 0.0f;
+        out.speed = FAST_BILLIARD.SpeedForDistance(l * 0.5f + 0.45f, f.clothClass); if (out.speed < 1.2f) out.speed = 1.2f; if (out.speed > 3.4f) out.speed = 3.4f;
+        out.offB = -0.25f * R;
+    }
+    // ---- human frailty: aim and speed errors by level, growing with distance ----
+    static const float aimErrDeg[4] = { 3.4f, 1.5f, 0.55f, 0.12f }, speedErr[4] = { 0.14f, 0.07f, 0.03f, 0.008f };
+    const float g1 = (f.noise[1] + f.noise[2] - 1.0f) * 2.0f;                  // roughly bell shaped, -2 .. 2
+    float dist = 0.0f; if (out.target >= 0) { const float dx = f.ball[out.target].x - C.x, dz = f.ball[out.target].z - C.z; dist = std::sqrt(dx * dx + dz * dz); }
+    const float err = aimErrDeg[level] * g1 * (0.55f + 0.30f * dist) * 0.0174533f;
+    const float ce = std::cos(err), se = std::sin(err);
+    const float nx = out.dirX * ce - out.dirZ * se, nz = out.dirX * se + out.dirZ * ce;
+    out.dirX = nx; out.dirZ = nz;
+    out.speed *= 1.0f + speedErr[level] * (f.noise[3] * 2.0f - 1.0f);
+    return out;
+}
+
+// The lowest cue angle that works for a shot along (dirX, dirZ): the butt end of the cue points back along -dir, rising at the cue angle from the tip (which touches the ball at height R).
+// It must pass above the cushion and rail behind the cue ball (about 0.058 m high, the cushion's outer edge 0.045 m beyond the nose) and above any ball behind the cue ball that is in the cue's
+// way (its top is 2R + 5 mm up).  tan(angle) = needed rise / run, as large as any obstacle asks.  Returns 0 when the ordinary low cue clears everything.
+float GamingAI::PoolMinCueElevation(const AIPoolFacts& f, float dirX, float dirZ)
+{
+    const AIPoolBall& C = f.ball[f.cue]; const float R = f.R, bx = -dirX, bz = -dirZ; float tanMin = 0.0f;
+    float tw = 1.0e9f;                                                           // distance from the ball's centre back to the cushion nose along the cue
+    if (bx > 1.0e-4f) tw = (std::min)(tw, (f.hx - C.x) / bx); else if (bx < -1.0e-4f) tw = (std::min)(tw, (-f.hx - C.x) / bx);
+    if (bz > 1.0e-4f) tw = (std::min)(tw, (f.hz - C.z) / bz); else if (bz < -1.0e-4f) tw = (std::min)(tw, (-f.hz - C.z) / bz);
+    if (tw < 1.0e8f) { const float run = (std::max)(0.02f, tw + 0.045f - R); tanMin = (std::max)(tanMin, (0.058f - R) / run); }
+    for (int i = 0; i < f.n; ++i)
+    {
+        if (i == f.cue || f.ball[i].state != 0) continue;
+        const float dx = f.ball[i].x - C.x, dz = f.ball[i].z - C.z, along = dx * bx + dz * bz;
+        if (along < R * 0.5f || along > 0.7f) continue;                          // not behind the cue ball (or too far back to matter)
+        const float perp = std::fabs(dx * bz - dz * bx); if (perp > R + 0.008f) continue;       // not under the cue's line
+        tanMin = (std::max)(tanMin, (R + 0.005f) / (std::max)(0.01f, along - R));
+    }
+    const float e = std::atan(tanMin); return e < 0.0f ? 0.0f : (e > 1.25f ? 1.25f : e);
+}
+
+// Hardness and line from experiment: the planner's speed comes from a table of how far a ball rolls, which cannot know about cut throw, spin, the cloth's sliding phase or the pocket jaws.
+// So the strong levels PLAY the planned shot out on a copy of the table (through `sim`) at several hardnesses, keep the best, and if none sinks it nudge the aim a fraction of a degree
+// either way at that hardness.  A successful shot scores a little higher the softer it is (a soft pot has less to go wrong and leaves the cue ball nearer).  About 7 + 4 simulations.
+AIPoolShot GamingAI::RefinePoolShot(const AIPoolFacts& f, const AIPoolShot& planned, const AIPoolSim& sim)
+{
+    const int level = f.difficulty < 0 ? 0 : (f.difficulty > 3 ? 3 : f.difficulty);
+    if (!sim.score || !planned.valid || planned.safety || planned.target < 0 || level < 2) return planned;
+    static const float speedMul[8] = { 1.0f, 0.82f, 1.20f, 1.50f, 1.90f, 2.40f, 3.00f, 0.66f };      // mostly HARDER: an under-hit ball that stops short is the failure to cure
+    static const float aimDeg[4] = { -0.30f, 0.30f, -0.75f, 0.75f };
+    // every candidate is first lifted to the lowest cue angle that clears the cushion behind the cue ball and any ball touching the cue's line (the cue cannot go through them)
+    auto fix = [&](AIPoolShot& c) { const float m = PoolMinCueElevation(f, c.dirX, c.dirZ); if (c.elev < m) c.elev = m; };
+    AIPoolShot base = planned; fix(base);
+    AIPoolShot best = base; float bestScore = sim.score(sim.ctx, base);
+    for (int k = 1; k < 8; ++k)                                                  // how hard: the same line at other speeds
+    {
+        AIPoolShot c = base; c.speed = base.speed * speedMul[k]; c.speed = c.speed < 0.8f ? 0.8f : (c.speed > 9.6f ? 9.6f : c.speed); fix(c);
+        const float s = sim.score(sim.ctx, c); if (s > bestScore) { bestScore = s; best = c; }
+    }
+    if (bestScore < 1.0f)                                                        // still not a pot: nudge the line at the best speed
+    {
+        const AIPoolShot b0 = best;
+        for (int k = 0; k < 4; ++k)
+        {
+            const float a = aimDeg[k] * 0.0174533f, ca = std::cos(a), sa = std::sin(a);
+            AIPoolShot c = b0; c.dirX = b0.dirX * ca - b0.dirZ * sa; c.dirZ = b0.dirX * sa + b0.dirZ * ca; fix(c);
+            const float s = sim.score(sim.ctx, c); if (s > bestScore) { bestScore = s; best = c; }
+        }
+    }
+    // ---- ENGLISH AND THE CUE'S ANGLE: should the cue ball be struck off-centre, and the cue raised?  Each option is tried on the physics and kept only if it scores better.  Once the ball is sinking,
+    //      draw / follow / side spin are tried for a better LEAVE (the test bench scores where the cue ball ends up); when it is NOT sinking, side spin with a raised cue (masse: the cue ball
+    //      curves round a blocking ball) and a steep jump stroke (over it) are tried as well.  The game shows the choice in the demo (spin dot, cue angle, caption). ----
+    if (level >= 2)
+    {
+        const float R = f.R, def = 0.07f;
+        static const float eA[4] = { 0.0f, 0.0f, -0.35f, 0.35f }, eB[4] = { -0.45f, 0.35f, 0.0f, 0.0f };           // draw, follow, left, right English (fractions of R)
+        const AIPoolShot b1 = best; const bool sinking = bestScore >= 0.9f;
+        for (int k = 0; k < 4; ++k)
+        {
+            AIPoolShot c = b1; c.offA = eA[k] * R; c.offB = eB[k] * R; c.elev = def; fix(c);
+            const float s = sim.score(sim.ctx, c); if (s > bestScore + (sinking ? 0.004f : 0.0f)) { bestScore = s; best = c; }      // (a plain hit is kept unless the spin is clearly better)
+        }
+        if (level >= 3 && bestScore < 0.9f)                                      // not sinking yet: curve it or jump it
+        {
+            static const float mA[5] = { -0.40f, 0.40f, -0.50f, 0.50f, 0.0f }, mE[5] = { 0.55f, 0.55f, 0.85f, 0.85f, 1.05f }, mS[5] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.25f };
+            for (int k = 0; k < 5; ++k)
+            {
+                AIPoolShot c = b1; c.offA = mA[k] * R; c.offB = 0.0f; c.elev = mE[k]; c.speed = (std::min)(9.6f, b1.speed * mS[k]); fix(c);
+                const float s = sim.score(sim.ctx, c); if (s > bestScore) { bestScore = s; best = c; }
+            }
+        }
+    }
+    return best;
+}
+
+void GamingAI::PlanPoolPlacement(const AIPoolFacts& f, float& x, float& z)
+{
+    const float R = f.R, D = 2.0f * R;
+    const float x0 = -f.hx + R * 1.5f, x1 = f.kitchenOnly ? f.kitchenX : f.hx - R * 1.5f, z0 = -f.hz + R * 1.5f, z1 = f.hz - R * 1.5f;
+    float bestX = (x0 + x1) * 0.5f, bestZ = 0.0f, bestScore = -1.0e9f;
+    AIPoolFacts g = f; g.ballInHand = false; g.breakShot = false; g.safetyOnly = false;
+    const int NX = 9, NZ = 5;
+    for (int a = 0; a < NX; ++a)
+        for (int b = 0; b < NZ; ++b)
+        {
+            const float cx = x0 + (x1 - x0) * static_cast<float>(a) / static_cast<float>(NX - 1), cz = z0 + (z1 - z0) * static_cast<float>(b) / static_cast<float>(NZ - 1);
+            bool free = true; for (int i = 0; i < f.n && free; ++i) if (i != f.cue && f.ball[i].state == 0) { const float dx = f.ball[i].x - cx, dz = f.ball[i].z - cz; if (dx * dx + dz * dz < (D + 0.004f) * (D + 0.004f)) free = false; }
+            if (!free) continue;
+            g.ball[f.cue].x = cx; g.ball[f.cue].z = cz; g.ball[f.cue].state = 0;
+            float score;
+            if (f.breakShot) score = -std::fabs(cz) * 0.3f + ((f.noise[0] - 0.5f) * 0.05f) * static_cast<float>(b);     // a break from near the middle of the kitchen
+            else { const AIPoolShot s = PlanPoolShot(g); score = (s.valid && !s.safety) ? s.quality : (s.valid ? 0.02f : -0.5f); }
+            if (score > bestScore) { bestScore = score; bestX = cx; bestZ = cz; }
+        }
+    x = bestX; z = bestZ;
+}
+
+// ================================================================================================
+//  TEXAS HOLD'EM (Alt+F12, scene 56): the hand ranking and the computer players' betting.  Pure functions of their facts: no state, no allocation.
+//  Cards: Hearts ids (suit * 13 + rank, rank 0 = two .. 12 = ace).
+// ================================================================================================
+namespace
+{
+    // The top rank (0 = two .. 12 = ace) of the highest straight in a 13-bit rank mask, or -1.  The ace also plays low (A-2-3-4-5 has the five on top).
+    inline int HdStraightTop(uint32_t m)
+    {
+        const uint32_t e = (m << 1) | ((m >> 12) & 1u);                      // bit 0 = the low ace, bit r + 1 = rank r
+        for (int t = 13; t >= 4; --t) { const uint32_t need = 0x1Fu << (t - 4); if ((e & need) == need) return t - 1; }
+        return -1;
+    }
+    // The k highest set ranks of a mask, highest first, skipping the ranks in `skip` (also a mask); returns how many were found.
+    inline int HdTopRanks(uint32_t m, uint32_t skip, int k, int* out)
+    {
+        int n = 0; for (int r = 12; r >= 0 && n < k; --r) if (((m >> r) & 1u) && !((skip >> r) & 1u)) out[n++] = r;
+        return n;
+    }
+    inline uint32_t HdPack(int cat, const int* k, int n) { uint32_t v = static_cast<uint32_t>(cat) << 20; for (int i = 0; i < 5; ++i) v |= static_cast<uint32_t>(i < n ? k[i] : 0) << (16 - 4 * i); return v; }
+    inline uint32_t HdRng(uint32_t& s) { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }          // xorshift32
+}
+
+uint32_t GamingAI::HoldemHandRank(const int* cards, int n)
+{
+    int rc[13] = {}, sc[4] = {}; uint32_t sm[4] = {}, all = 0;
+    for (int i = 0; i < n; ++i) { const int c = cards[i], r = c % 13, s = c / 13; ++rc[r]; ++sc[s]; sm[s] |= 1u << r; all |= 1u << r; }
+    int k[5]; int cnt;
+    for (int s = 0; s < 4; ++s) if (sc[s] >= 5) { const int t = HdStraightTop(sm[s]); if (t >= 0) { k[0] = t; return HdPack(8, k, 1); } }            // straight flush (the royal flush is the ace-high one)
+    int quad = -1, trips[2] = { -1, -1 }, pairs[3] = { -1, -1, -1 }, nt = 0, np = 0;
+    for (int r = 12; r >= 0; --r)
+    {
+        if (rc[r] == 4) quad = r;
+        else if (rc[r] == 3) { if (nt < 2) trips[nt++] = r; }
+        else if (rc[r] == 2) { if (np < 3) pairs[np++] = r; }
+    }
+    if (quad >= 0) { k[0] = quad; int o[1] = { 0 }; HdTopRanks(all, 1u << quad, 1, o); k[1] = o[0]; return HdPack(7, k, 2); }
+    if (nt >= 1 && (nt >= 2 || np >= 1)) { k[0] = trips[0]; k[1] = nt >= 2 ? ((np >= 1 && pairs[0] > trips[1]) ? pairs[0] : trips[1]) : pairs[0]; return HdPack(6, k, 2); }      // full house
+    for (int s = 0; s < 4; ++s) if (sc[s] >= 5) { cnt = HdTopRanks(sm[s], 0, 5, k); return HdPack(5, k, cnt); }                                                              // flush
+    { const int t = HdStraightTop(all); if (t >= 0) { k[0] = t; return HdPack(4, k, 1); } }                                                                                    // straight
+    if (nt >= 1) { k[0] = trips[0]; int o[2] = { 0, 0 }; const int m = HdTopRanks(all, 1u << trips[0], 2, o); k[1] = o[0]; k[2] = m > 1 ? o[1] : 0; return HdPack(3, k, 3); }
+    if (np >= 2) { k[0] = pairs[0]; k[1] = pairs[1]; int o[1] = { 0 }; HdTopRanks(all, (1u << pairs[0]) | (1u << pairs[1]), 1, o); k[2] = o[0]; return HdPack(2, k, 3); }
+    if (np == 1) { k[0] = pairs[0]; int o[3] = { 0, 0, 0 }; const int m = HdTopRanks(all, 1u << pairs[0], 3, o); for (int i = 0; i < 3; ++i) k[1 + i] = i < m ? o[i] : 0; return HdPack(1, k, 4); }
+    cnt = HdTopRanks(all, 0, 5, k); return HdPack(0, k, cnt);
+}
+
+const wchar_t* GamingAI::HoldemHandName(uint32_t rank)
+{
+    static const wchar_t* const nm[9] = { L"HIGH CARD", L"A PAIR", L"TWO PAIR", L"THREE OF A KIND", L"A STRAIGHT", L"A FLUSH", L"A FULL HOUSE", L"FOUR OF A KIND", L"A STRAIGHT FLUSH" };
+    const int cat = static_cast<int>(rank >> 20);
+    if (cat == 8 && ((rank >> 16) & 15u) == 12u) return L"A ROYAL FLUSH";
+    return nm[cat > 8 ? 8 : cat];
+}
+
+AIHoldemAction GamingAI::ChooseHoldemAction(const AIHoldemFacts& f)
+{
+    AIHoldemAction out;
+    const int lv = (std::clamp)(f.difficulty, 0, 3);
+    // ---- 1. the chance of winning: deal the unknown cards at random and count how often this hand beats every opponent (a tie counts as a share) ----
+    uint32_t seed = 0x9E3779B9u ^ static_cast<uint32_t>(f.noise[0] * 4.0e9f) ^ (static_cast<uint32_t>(f.hole[0] * 53 + f.hole[1] * 7 + f.pot) * 2654435761u); if (!seed) seed = 1u;
+    int deck[52], dn = 0; bool dead[52] = {};
+    dead[f.hole[0]] = dead[f.hole[1]] = true; for (int i = 0; i < f.boardN; ++i) dead[f.board[i]] = true;
+    for (int c = 0; c < 52; ++c) if (!dead[c]) deck[dn++] = c;
+    const int opp = (std::max)(1, (std::min)(f.opponents, 5)), need = 2 * opp + (5 - f.boardN);
+    static const int samples[4] = { 40, 90, 170, 300 };
+    const int S = samples[lv];
+    float won = 0.0f;
+    for (int sIdx = 0; sIdx < S; ++sIdx)
+    {
+        for (int i = 0; i < need; ++i) { const int j = i + static_cast<int>(HdRng(seed) % static_cast<uint32_t>(dn - i)); std::swap(deck[i], deck[j]); }             // a partial shuffle: the first `need` cards are the draw
+        int seven[7], cardsB[5]; for (int i = 0; i < f.boardN; ++i) cardsB[i] = f.board[i];
+        for (int i = f.boardN; i < 5; ++i) cardsB[i] = deck[2 * opp + (i - f.boardN)];
+        seven[0] = f.hole[0]; seven[1] = f.hole[1]; for (int i = 0; i < 5; ++i) seven[2 + i] = cardsB[i];
+        const uint32_t mine = HoldemHandRank(seven, 7);
+        float share = 1.0f;
+        for (int o = 0; o < opp && share > 0.0f; ++o)
+        {
+            int sv[7]; sv[0] = deck[2 * o]; sv[1] = deck[2 * o + 1]; for (int i = 0; i < 5; ++i) sv[2 + i] = cardsB[i];
+            const uint32_t theirs = HoldemHandRank(sv, 7);
+            if (theirs > mine) share = 0.0f; else if (theirs == mine) share *= 0.5f;
+        }
+        won += share;
+    }
+    const float eq = won / static_cast<float>(S); out.equity = eq;
+    // ---- 2. the play: compare the equity with the pot odds ----
+    static const float margin[4]   = { -0.04f, 0.02f, 0.045f, 0.06f };        // how much better than break-even a call must be (easy players call too much)
+    static const float bluffFreq[4] = { 0.02f, 0.05f, 0.09f, 0.12f };          // how often a hopeless hand bets anyway
+    static const float aggress[4]  = { 0.30f, 0.45f, 0.55f, 0.62f };          // the equity a raise needs above an equal share
+    const float share0 = 1.0f / static_cast<float>(opp + 1);
+    const float raiseAt = (std::max)(0.52f, share0 + aggress[lv] * (1.0f - share0) * 0.62f + (f.position == 2 ? -0.03f : (f.position == 0 ? 0.02f : 0.0f)));
+    const bool canRaise = f.minRaiseTo <= f.maxRaiseTo && f.maxRaiseTo > f.myBet + f.toCall;
+    auto raiseTo = [&](float frac) -> int                                       // a raise of `frac` of the pot on top of the call, kept legal
+    {
+        int to = f.myBet + f.toCall + static_cast<int>(frac * static_cast<float>(f.pot + f.toCall));
+        to = (std::max)(to, f.minRaiseTo); to = (std::min)(to, f.maxRaiseTo);
+        if (static_cast<float>(to - f.myBet) >= 0.62f * static_cast<float>(f.stack)) to = f.maxRaiseTo;         // committed anyway: shove
+        return to;
+    };
+    const float frac = 0.45f + 0.55f * (std::min)(1.0f, (eq - raiseAt) * 2.5f + 0.35f * f.noise[1]);           // the stronger the hand, the bigger the bet
+    if (f.toCall <= 0)                                                            // nothing to call: check or bet
+    {
+        if (canRaise && eq >= raiseAt && f.noise[2] < 0.55f + 0.4f * eq) { out.kind = 2; out.amount = raiseTo(frac); return out; }
+        if (canRaise && eq < share0 * 0.7f && f.noise[3] < bluffFreq[lv] && f.boardN >= 3 && opp <= 2) { out.kind = 2; out.amount = raiseTo(0.55f); return out; }      // a bluff
+        out.kind = 1; return out;
+    }
+    const float odds = static_cast<float>(f.toCall) / static_cast<float>(f.pot + f.toCall);                      // the equity that makes a call break even
+    const bool shortStack = f.toCall >= f.stack;                                                                    // calling is all-in
+    float needEq = odds + margin[lv] * (shortStack ? 0.5f : 1.0f);
+    if (f.boardN < 5) needEq -= 0.03f;                                                                              // cards to come: a hand that can still improve
+    if (canRaise && eq >= raiseAt + 0.06f && eq > odds + 0.18f && f.noise[2] < 0.35f + 0.55f * eq) { out.kind = 2; out.amount = raiseTo(frac); return out; }
+    if (canRaise && eq < share0 * 0.6f && f.noise[3] < bluffFreq[lv] * 0.5f && f.boardN >= 4 && opp == 1 && f.toCall < f.pot / 2) { out.kind = 2; out.amount = raiseTo(0.8f); return out; }   // a rare bluff-raise
+    out.kind = (eq >= needEq || (f.toCall <= f.bigBlind && f.boardN == 0 && eq >= share0 * 0.8f)) ? 1 : 0;       // call, or fold (a cheap blind is always worth a look)
+    return out;
+}
+
+// ---- CLASSIC PINBALL (scene 57): the attract-mode player.  Pure function of the facts: the game reports the balls and keeps the timers,
+// this only decides the three buttons.  Flippers fire on PREDICTION, not on position: the ball falling toward a flipper is projected to the
+// pivot line (linear, no gravity - the window is short and attract mode forgives a late flip) and the flipper on that side fires when the
+// ball is about to arrive; a hold timer keeps the flipper up briefly so a ball arriving a frame late is still caught, and a ball that is
+// barely moving is left alone (no flailing at a cradled ball).  The plunger is held until the charge is full enough to clear the lane,
+// then released; the AI never nudges, so attract mode can never tilt. ----
+AIPinballAction GamingAI::ChoosePinballAction(const AIPinballFacts& f)
+{
+    // The hold timers run down past zero: positive = button held, down to -kRest = the bat is returning and may not fire again yet.
+    constexpr float kHold = 0.13f, kRest = 0.09f, kGravity = 88.0f;
+    AIPinballAction out;
+    out.holdLeft = (std::max)(-kRest, f.holdLeft - f.dt);
+    out.holdRight = (std::max)(-kRest, f.holdRight - f.dt);
+    out.plungeTime = 0.0f;
+
+    // Plunger: a ball in the lane is charged (~0.72, enough to clear the top arch) and released.  Flippers keep working for other balls.
+    for (int i = 0; i < f.ballN; ++i)
+        if (f.inLane[i])
+        {
+            if (f.plungeTime < 0.85f) { out.plunge = true; out.plungeTime = f.plungeTime + f.dt; }
+            break;
+        }
+
+    // Flippers: for every ball and bat, look a few hundredths of a second ahead and strike as the ball arrives on the bat.
+    for (int i = 0; i < f.ballN; ++i)
+    {
+        if (f.inLane[i]) continue;
+        for (int k = 0; k < f.flipN; ++k)
+        {
+            float& hold = f.flipRight[k] ? out.holdRight : out.holdLeft;
+            if (hold > -kRest) continue;                                        // already up, or still returning
+            const float dx = f.tipX[k] - f.pivotX[k], dy = f.tipY[k] - f.pivotY[k];
+            const float len = std::sqrt(dx * dx + dy * dy);
+            if (len <= 0.0f) continue;
+            const float ux = dx / len, uy = dy / len;                           // along the bat, hinge -> tip
+            float nx = uy, ny = -ux;
+            if (ny > 0.0f) { nx = -nx; ny = -ny; }                              // the bat's upper face (y grows down the table)
+            const float speed = std::sqrt(f.vx[i] * f.vx[i] + f.vy[i] * f.vy[i]);
+            if (f.vx[i] * nx + f.vy[i] * ny > 25.0f) continue;                  // already leaving the bat
+            if (f.sweep[k] <= 0.0f || f.sweepRate <= 0.0f) continue;
+            // "If the button goes down NOW, where on the bat does the ball get hit?"  Step the ball and the rising bat forward together;
+            // they meet at the first instant the bat's angle reaches the angle at which it would touch the ball.
+            const float rolling = f.vx[i] * ux + f.vy[i] * uy;                  // speed along the bat, toward the tip
+            const float swingTime = f.sweep[k] / f.sweepRate;
+            float meetAlong = -1.0f;
+            bool lastChance = false;                                            // the ball is about to get under the bat
+            for (float t = 0.0f; t <= swingTime + 0.006f; t += 0.002f)
+            {
+                const float px = f.x[i] + f.vx[i] * t - f.pivotX[k];
+                const float py = f.y[i] + f.vy[i] * t + 0.5f * kGravity * t * t - f.pivotY[k];
+                const float along = px * ux + py * uy, above = px * nx + py * ny;
+                const float dist = std::sqrt(along * along + above * above);
+                if (along <= 0.0f || dist < f.reach || above < -f.reach) continue;
+                // Angle (degrees above the resting bat) at which the bat's face touches the ball.
+                const float contact = (std::atan2(above, along) - std::asin(f.reach / dist)) * 57.2957795f;
+                if (t <= 0.02f && contact < 2.5f && contact > -9.0f && along / len > 0.15f && along / len < 1.12f && above < f.reach + 0.9f) lastChance = true;
+                if (meetAlong < 0.0f && contact <= f.sweepRate * (std::min)(t, swingTime) && contact > -9.0f) meetAlong = along / len;
+            }
+            // The outer part of the bat gives the hardest, best aimed shot: take it as soon as the swing would connect there.
+            bool strike = meetAlong >= 0.56f && meetAlong <= 0.97f;
+            // Otherwise flick it before it is lost - unless it is slowly rolling out toward the sweet spot, which is worth waiting for.
+            if (!strike && lastChance)
+            {
+                const float nowAlong = ((f.x[i] - f.pivotX[k]) * ux + (f.y[i] - f.pivotY[k]) * uy) / len;
+                strike = !(nowAlong < 0.62f && speed < 45.0f && rolling > 4.0f);
+            }
+            if (strike) hold = kHold;
+        }
+    }
+    out.left = out.holdLeft > 0.0f;
+    out.right = out.holdRight > 0.0f;
+    (void)f.noise;                                                 // the policy is deterministic; the noise slot is kept for a future skill level
+    return out;
 }

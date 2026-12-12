@@ -21,6 +21,8 @@
 #include "XMLParser.h"
 #include "Debug.h"
 
+#include <cstring>                                                      // std::memchr (ParseMemorySAX)
+
 // ==============================================================================================
 // Built-in XML entities (XML 1.0 spec, section 4.6)
 // ==============================================================================================
@@ -1555,6 +1557,33 @@ XMLParseResult XMLParser::ParseBytesSAX(const std::vector<uint8_t>& data, const 
     return DoParse(utf8.c_str(), utf8.size(), nullptr, &callbacks);
 }
 
+XMLParseResult XMLParser::ParseMemorySAX(const uint8_t* data, size_t length, const XMLSAXCallbacks& callbacks)
+{
+    if (!data || length == 0)
+    {
+        XMLParseResult r;
+        r.error = XMLParseError::UNEXPECTED_EOF;
+        r.description = "Empty buffer";
+        return r;
+    }
+    // Fast path: UTF-8 / ASCII with LF line endings is already in the form DoParse expects, so the
+    // (possibly hundreds of MB) buffer is parsed where it lies - no vector copy, no UTF-8 conversion
+    // copy and no line-ending copy.  A UTF-8 BOM is skipped rather than copied away.
+    std::string declEnc;
+    const XMLEncoding enc = DetectEncoding(data, length, declEnc);
+    if ((enc == XMLEncoding::UTF_8 || enc == XMLEncoding::US_ASCII || enc == XMLEncoding::UNKNOWN) &&
+        std::memchr(data, '\r', length) == nullptr)
+    {
+        size_t skip = 0;
+        if (length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) skip = 3;
+        return DoParse(reinterpret_cast<const char*>(data) + skip, length - skip, nullptr, &callbacks);
+    }
+    // Other encodings or CRLF text: convert exactly as ParseBytesSAX does.
+    std::string utf8 = ConvertToUTF8(data, length, enc);
+    utf8 = NormalizeLineEndings(utf8);
+    return DoParse(utf8.c_str(), utf8.size(), nullptr, &callbacks);
+}
+
 // ==============================================================================================
 // XMLParser - Character Lexer
 // ==============================================================================================
@@ -2160,9 +2189,16 @@ bool XMLParser::ParseProlog(ParseState& state, std::shared_ptr<XMLNode> parent)
 // ==============================================================================================
 
 bool XMLParser::ParseAttributes(ParseState& state, std::shared_ptr<XMLNode> node,
-                                 std::unordered_map<std::string, std::string>& nsLocalMap)
+                                 std::unordered_map<std::string, std::string>& nsLocalMap,
+                                 std::vector<XMLAttribute>* saxOut)
 {
-    std::unordered_set<std::string> seenNames;
+    // Attributes are collected into the DOM node, or (SAX mode) into the caller's vector.  Previously SAX
+    // mode discarded them, so onStartElement always received an empty list.  The same vector doubles as
+    // the duplicate-name check (a linear scan: elements carry a handful of attributes), which removes
+    // the per-element unordered_set allocation - significant when streaming millions of elements.
+    std::vector<XMLAttribute> scratch;
+    std::vector<XMLAttribute>& sink = node ? node->attributes : (saxOut ? *saxOut : scratch);
+    const size_t firstAttr = sink.size();
 
     while (!IsAtEnd(state))
     {
@@ -2174,9 +2210,9 @@ bool XMLParser::ParseAttributes(ParseState& state, std::shared_ptr<XMLNode> node
         if (attrName.empty())
             return SetError(state, XMLParseError::MALFORMED_TAG, "Expected attribute name");
 
-        if (seenNames.count(attrName))
-            return SetError(state, XMLParseError::DUPLICATE_ATTRIBUTE, "Duplicate attribute: " + attrName);
-        seenNames.insert(attrName);
+        for (size_t i = firstAttr; i < sink.size(); ++i)
+            if (sink[i].name == attrName)
+                return SetError(state, XMLParseError::DUPLICATE_ATTRIBUTE, "Duplicate attribute: " + attrName);
 
         SkipWhitespace(state);
         if (!ExpectChar(state, '=', XMLParseError::INVALID_ATTRIBUTE)) return false;
@@ -2200,12 +2236,9 @@ bool XMLParser::ParseAttributes(ParseState& state, std::shared_ptr<XMLNode> node
                 nsLocalMap[attrName.substr(6)] = attrValue;
         }
 
+        // Store xmlns mappings on the DOM node (before attrValue is moved into the attribute below)
         if (node)
         {
-            XMLAttribute attr(attrName, attrValue);
-            SplitQName(attrName, attr.prefix, attr.localName);
-            node->attributes.push_back(std::move(attr));
-            // Store xmlns mappings on the node
             if (mProcessNamespaces)
             {
                 if (attrName == "xmlns")
@@ -2214,6 +2247,11 @@ bool XMLParser::ParseAttributes(ParseState& state, std::shared_ptr<XMLNode> node
                     node->namespaceMappings[attrName.substr(6)] = attrValue;
             }
         }
+
+        // The attribute itself: DOM node or SAX list
+        XMLAttribute attr(attrName, std::move(attrValue));
+        SplitQName(attrName, attr.prefix, attr.localName);
+        sink.push_back(std::move(attr));
     }
     return true;
 }
@@ -2244,7 +2282,8 @@ bool XMLParser::ParseElement(ParseState& state, std::shared_ptr<XMLNode> parent)
 
     // Parse attributes and collect namespace declarations
     std::unordered_map<std::string, std::string> nsLocalMap;
-    if (!ParseAttributes(state, node, nsLocalMap)) { --state.depth; return false; }
+    std::vector<XMLAttribute> saxAttrs;                                     // SAX-only mode: receives this element's attributes
+    if (!ParseAttributes(state, node, nsLocalMap, (!node && state.callbacks) ? &saxAttrs : nullptr)) { --state.depth; return false; }
 
     // Push namespace scope BEFORE resolving this element's namespaces
     if (mProcessNamespaces) PushNamespaceScope(state, nsLocalMap);
@@ -2272,9 +2311,8 @@ bool XMLParser::ParseElement(ParseState& state, std::shared_ptr<XMLNode> parent)
 
     if (state.callbacks && state.callbacks->onStartElement)
     {
-        std::vector<XMLAttribute> saxAttrs;
-        if (node) saxAttrs = node->attributes;
-        state.callbacks->onStartElement(elemName, nsURI, localName, saxAttrs);
+        // DOM + SAX together: report the node's attributes; SAX only: the list ParseAttributes filled.
+        state.callbacks->onStartElement(elemName, nsURI, localName, node ? node->attributes : saxAttrs);
     }
 
     SkipWhitespace(state);

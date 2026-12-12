@@ -82,8 +82,10 @@ void SystemUtils::CenterSystemWindow(HWND /*hwnd*/)
 
 void SystemUtils::DisableMouseCursor()
 {
-    // No-op in this phase: the OS cursor is left visible; the engine renders
-    // its own cursor in fullscreen. A future XFixes hide can hook in here.
+    // No-op: the system cursor is hidden once, per window, when the X11 window is
+    // created (a transparent cursor defined on it in main.cpp), so it vanishes over
+    // the game area - where the engine draws its own - but still shows over the
+    // window manager's title bar and borders, exactly like Windows' WM_SETCURSOR.
 }
 
 void SystemUtils::EnableMouseCursor()

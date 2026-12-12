@@ -55,7 +55,7 @@ lets make this Engine great!
 #### 2026
 
 - [December 2026](#december-2026---metal-render-platform-macos--ios)
-  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026)
+  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026) · [11](#december-11-2026)
 - [November 2026](#november-2026---vector-system-merged-into-the-base-engine)
   - [11](#november-11-2026) · [23](#november-23-2026) · [24](#november-24-2026)
 - [October 2026](#october-2026---shadows-reflections--engine-merge)
@@ -4410,6 +4410,18 @@ Excluded / preserved by design, same as July 07: TSOO's identity constants (`MY_
 
 
 ### December 2026 - Metal render platform (macOS + iOS)
+
+#### December 11, 2026
+
+Engine-level (non-game) merge from the vector games project (CPGE2026-Vectors), plus a new universal collision library. **Not yet compiled or run on any platform.**
+
+- **New `Collisions.h` / `Collisions.cpp`:** a standalone 2D / 3D collision class using only the C++17 standard library - overlap tests, distances, segment intersection, swept tests, contacts (normal + depth) and bounce / circle-pair response. Static, stateless, no allocation. See [`Docs/Collisions-example-usage.md`](Docs/Collisions-example-usage.md).
+- **New modules:** `MidiInput`, `MicInput`, `SongDecoder`, `OSMImporter` (with `OSMRenderBridge.h`), `GPSTracking`, `AssetCache.h` (decoded-image disk cache) and `LoadTrack.h` (loading-progress registry).
+- **Configuration:** `GameConfig.cfg` is now encrypted and checksummed, written through a temporary file, and reset to defaults if damaged. A plain-text file is still read. New Base Resolution setting. The Enable Recording row is shown on every platform.
+- **Renderers:** `LoadSlotImage` and `DrawTextureQuad` (perspective textured quad), Render Angle and base-resolution updates, display-mode failure recovery.
+- **Platform / `main.cpp`:** single running instance, Linux / Android pointer and touch state, Android asset install, clean activity close and console pinch / drag, system cursor only on the title bar and borders (Windows and Linux), window size lock.
+- **Engine systems:** `GamingAI`, `Physics` (including `BilliardPhysics` slate bounce and flight), `PUNPack`, `XMLParser`, `VectorRender` / `VectorShapes` / `Vectors`, `LightsManager::VectorLightColourAt`, sound-bank load progress, and table-trig / maths optimisations.
+- **Build lists:** the new sources are in the Visual Studio project and the Windows, Linux and Metal CMake files.
 
 #### December 04, 2026
 

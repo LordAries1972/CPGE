@@ -968,6 +968,33 @@ bool XMMODPlayer::IsPlaying() const {
     return isPlaying && !isPaused && !isTerminating;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Pitch-slide multipliers.  Portamento / arpeggio parameters are 4-bit or 8-bit values, so every
+// possible multiplier is precomputed ONCE at start-up (exact powf, identical results to the old
+// per-tick calls).  Playback then does a table read instead of a powf per channel per tick.
+// ---------------------------------------------------------------------------------------------
+namespace {
+    struct XmPitchTables {
+        float up[256];      // 2^( 4*k/768): 1xx / 3xx / E1x style slides, k = parameter 0..255
+        float down[256];    // 2^(-4*k/768)
+        float fineUp[16];   // 2^( k/768): extra-fine slides (X1x), k = nibble
+        float fineDown[16]; // 2^(-k/768)
+        float semi[16];     // 2^(k/12):  arpeggio semitone offsets, k = nibble
+        XmPitchTables() {
+            for (int k = 0; k < 256; ++k) {
+                up[k]   = powf(2.0f, (4.0f * k) / 768.0f);
+                down[k] = powf(2.0f, (-4.0f * k) / 768.0f);
+            }
+            for (int k = 0; k < 16; ++k) {
+                fineUp[k]   = powf(2.0f, (1.0f * k) / 768.0f);
+                fineDown[k] = powf(2.0f, (-1.0f * k) / 768.0f);
+                semi[k]     = powf(2.0f, static_cast<float>(k) / 12.0f);
+            }
+        }
+    };
+    const XmPitchTables kXmPitch;   // built during static initialisation (no dependencies)
+}
+
 float XMMODPlayer::NoteToFrequency(uint8_t note, int8_t finetune, int8_t relativeNote) {
     // XM default C-4 is 8363 Hz
     // Note value is 1�96, where 49 = C-4 (note 48 zero-based)
@@ -981,7 +1008,7 @@ float XMMODPlayer::NoteToFrequency(uint8_t note, int8_t finetune, int8_t relativ
     float finetuneOffset = finetune / 128.0f;
 
     // Convert to frequency using 2^(n/12)
-    float freq = baseFreq * powf(2.0f, (semitoneOffset + finetuneOffset) / 12.0f);
+    float freq = baseFreq * exp2f((semitoneOffset + finetuneOffset) / 12.0f);
 
     return freq;
 }
@@ -1215,13 +1242,13 @@ void XMMODPlayer::TickRow() {
             switch (sub) {
             case 0x1: // Fine Portamento Up (once per row)
                 if (voice.baseStep > 0.0f) {
-                    voice.baseStep *= powf(2.0f, (4.0f * val) / 768.0f);
+                    voice.baseStep *= kXmPitch.up[val];
                     voice.step = voice.baseStep;
                 }
                 break;
             case 0x2: // Fine Portamento Down (once per row)
                 if (voice.baseStep > 0.0f) {
-                    voice.baseStep *= powf(2.0f, (-4.0f * val) / 768.0f);
+                    voice.baseStep *= kXmPitch.down[val];
                     voice.step = voice.baseStep;
                 }
                 break;
@@ -1275,8 +1302,8 @@ void XMMODPlayer::TickRow() {
             const uint8_t sub = data >> 4;
             const uint8_t val = data & 0x0F;
             if (voice.baseStep > 0.0f) {
-                if (sub == 0x01)      voice.baseStep *= powf(2.0f, (1.0f * val) / 768.0f);
-                else if (sub == 0x02) voice.baseStep *= powf(2.0f, (-1.0f * val) / 768.0f);
+                if (sub == 0x01)      voice.baseStep *= kXmPitch.fineUp[val];
+                else if (sub == 0x02) voice.baseStep *= kXmPitch.fineDown[val];
                 voice.step = voice.baseStep;
             }
             break;
@@ -1374,22 +1401,22 @@ void XMMODPlayer::ApplyTickEffects() {
             if (data) {
                 const int sel = tick % 3;
                 float mult = 1.0f;
-                if (sel == 1)      mult = powf(2.0f, static_cast<float>(data >> 4) / 12.0f);
-                else if (sel == 2) mult = powf(2.0f, static_cast<float>(data & 0x0F) / 12.0f);
+                if (sel == 1)      mult = kXmPitch.semi[data >> 4];
+                else if (sel == 2) mult = kXmPitch.semi[data & 0x0F];
                 voice.step = voice.baseStep * mult;
             }
             break;
 
         case 0x01: // Portamento Up
             if (voice.baseStep > 0.0f) {
-                voice.baseStep *= powf(2.0f, (4.0f * voice.portaUpMem) / 768.0f);
+                voice.baseStep *= kXmPitch.up[voice.portaUpMem];
                 voice.step = voice.baseStep;
             }
             break;
 
         case 0x02: // Portamento Down
             if (voice.baseStep > 0.0f) {
-                voice.baseStep *= powf(2.0f, (-4.0f * voice.portaDownMem) / 768.0f);
+                voice.baseStep *= kXmPitch.down[voice.portaDownMem];
                 voice.step = voice.baseStep;
             }
             break;
@@ -1520,7 +1547,7 @@ void XMMODPlayer::ApplyTickEffects_TonePortamento(ChannelVoice& voice) {
         return;
 
     // FT2 linear mode: 3xx changes the period by 4*speed per tick
-    const float mult = powf(2.0f, (4.0f * voice.portaSpeed) / 768.0f);
+    const float mult = kXmPitch.up[voice.portaSpeed];
 
     if (voice.baseStep < voice.targetStep) {
         voice.baseStep *= mult;
@@ -1543,7 +1570,7 @@ void XMMODPlayer::ApplyTickEffects_Vibrato(ChannelVoice& voice) {
     // Temporary period offset around baseStep (about 2 semitones at depth 15,
     // matching FT2); the base pitch is restored at the next row
     const float periodDelta = VibratoTable(voice.vibratoPos) * depth * 8.0f;
-    voice.step = voice.baseStep * powf(2.0f, -periodDelta / 768.0f);
+    voice.step = voice.baseStep * exp2f(-periodDelta / 768.0f);   // continuous value: exp2f is cheaper than powf(2, x)
     voice.vibratoPos = (voice.vibratoPos + speed) & 63;
 }
 

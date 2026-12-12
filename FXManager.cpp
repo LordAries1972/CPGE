@@ -3740,7 +3740,7 @@ void FXManager::UpdateEmissionPulsator(FXItem& fx, float deltaTime)
     // therefore never reaches 1.0 -- only StopEmissionPulsator (progress = 1) or clearing the FX ends it.
     d.elapsed = fmodf(d.elapsed + deltaTime, d.totalTime);
     fx.progress = d.elapsed / d.totalTime;
-    const float pulse = sinf(3.14159265358979f * fx.progress);                  // 0 -> 1 -> 0, peak exactly at the half-way point
+    const float pulse = FastTrig::SinF(3.14159265358979f * fx.progress);   // table sine (per-frame call)                  // 0 -> 1 -> 0, peak exactly at the half-way point
     config.myConfig.emissionPulse = pulse < 0.0f ? 0.0f : (pulse > 1.0f ? 1.0f : pulse);
 }
 

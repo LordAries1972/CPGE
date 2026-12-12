@@ -16,6 +16,7 @@
     #include "ExceptionHandler.h"
     #include "WinSystem.h"
     #include "Configuration.h"
+    #include "AssetCache.h"
     #include "FXManager.h"
     #include "GUIManager.h"
     #include "Models.h"
@@ -1518,6 +1519,40 @@ void DX11Renderer::DrawTexture(int textureIndex, const Vector2& position, const 
     }
 }
 
+// Perspective texture quad (Direct2D 1.1): the bitmap part is drawn into a square which a projective
+// transform maps onto the screen quad.
+bool DX11Renderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    Gpu2DFlush();                                                   // keep painter's order
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_d2dTextures[textureId]) return false;
+    ComPtr<ID2D1DeviceContext> dc;
+    if (!m_d2dRenderTarget || FAILED(m_d2dRenderTarget.As(&dc))) return false;
+    float m[8];
+    QuadHomography(quad, m);
+    constexpr float kS = 256.0f;                                    // size of the intermediate square
+    D2D1_MATRIX_4X4_F p = {};
+    p._11 = m[0] / kS; p._12 = m[3] / kS; p._14 = m[6] / kS;
+    p._21 = m[1] / kS; p._22 = m[4] / kS; p._24 = m[7] / kS;
+    p._33 = 1.0f;
+    p._41 = m[2];      p._42 = m[5];      p._44 = 1.0f;
+    const D2D1_SIZE_F sz = m_d2dTextures[textureId]->GetSize();
+    const D2D1_RECT_F dst = D2D1::RectF(0.0f, 0.0f, kS, kS);
+    const D2D1_RECT_F src = D2D1::RectF(u0 * sz.width, v0 * sz.height, u1 * sz.width, v1 * sz.height);
+    const D2D1_ANTIALIAS_MODE aa = dc->GetAntialiasMode();
+    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);              // no hairline seams between neighbouring tiles
+    dc->DrawBitmap(m_d2dTextures[textureId].Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, &p);
+    dc->SetAntialiasMode(aa);
+    return true;
+}
+
+bool DX11Renderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    const std::filesystem::path file = AssetsDir / assetName;
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) return false;
+    return LoadTexture(slot, file.wstring(), true);
+}
+
 void DX11Renderer::RendererName(std::string sThisName)
 {
     sName = sThisName;
@@ -2099,6 +2134,7 @@ bool DX11Renderer::LoadAllKnownTextures()
 }
 
 bool DX11Renderer::LoadTexture(int textureIndex, const std::wstring& filename, bool is2D) {
+    LoadTrack::Note(is2D ? LoadTrack::kImage2D : LoadTrack::kTexture3D, filename);   // loading-screen registry
 #ifdef RENDERER_IS_THREAD
     std::lock_guard<std::mutex> lock(s_renderMutex);
 #endif
@@ -2114,6 +2150,27 @@ bool DX11Renderer::LoadTexture(int textureIndex, const std::wstring& filename, b
         if (!m_d2dRenderTarget) {
             ThrowError("Direct2D render target is not initialized");
             return false;
+        }
+
+        // Decoded-pixel cache (AssetCache: PUNPack-compressed, encrypted, checksum-verified): a picture decoded on an earlier run is read back as
+        // ready premultiplied BGRA pixels, skipping the PNG decode.  Layout of the payload: width, height (uint32 each), then w * h * 4 bytes.
+        // Any cache problem (missing, stale, corrupt) falls straight through to the normal WIC decode below.
+        {
+            std::vector<uint8_t> px;
+            if (AssetCache::Load(filename, "img", 0, px) && px.size() > 8)
+            {
+                uint32_t cw = 0, ch = 0; std::memcpy(&cw, px.data(), 4); std::memcpy(&ch, px.data() + 4, 4);
+                if (cw > 0 && ch > 0 && cw <= 16384 && ch <= 16384 && px.size() == 8 + static_cast<size_t>(cw) * ch * 4)
+                {
+                    const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+                    ComPtr<ID2D1Bitmap> cached;
+                    if (SUCCEEDED(m_d2dRenderTarget->CreateBitmap(D2D1::SizeU(cw, ch), px.data() + 8, cw * 4, &bp, &cached)) && cached)
+                    {
+                        m_d2dTextures[textureIndex] = cached;
+                        return true;
+                    }
+                }
+            }
         }
 
         // Initialize WIC factory
@@ -2173,6 +2230,18 @@ bool DX11Renderer::LoadTexture(int textureIndex, const std::wstring& filename, b
         if (FAILED(hr)) {
             ThrowError("Failed to initialize WIC format converter");
             return false;
+        }
+
+        // First decode of a large picture: hand the pixels to the cache writer (one background worker; small UI images are not worth a file).
+        {
+            UINT iw = 0, ih = 0;
+            if (SUCCEEDED(converter->GetSize(&iw, &ih)) && static_cast<size_t>(iw) * ih >= 65536u && iw <= 16384 && ih <= 16384)
+            {
+                std::vector<uint8_t> px(8 + static_cast<size_t>(iw) * ih * 4);
+                const uint32_t uw = iw, uh = ih; std::memcpy(px.data(), &uw, 4); std::memcpy(px.data() + 4, &uh, 4);
+                if (SUCCEEDED(converter->CopyPixels(nullptr, iw * 4, static_cast<UINT>(px.size() - 8), px.data() + 8)))
+                    AssetCache::Store(filename, "img", px.data(), px.size());
+            }
         }
 
         // Create Direct2D bitmap
@@ -2632,7 +2701,7 @@ HRESULT DX11Renderer::GetFrameBuffer(ComPtr<ID3D11Texture2D>& out)
             debug.logDebugMessage(LogLevel::LOG_ERROR, L"DX11Renderer: Render Angle canvas %ux%u failed (0x%08X) - rendering unrotated.", cw, ch, chr);
             m_angleCanvasSRV.Reset();
             m_angleCanvasTex.Reset();
-            m_angle = RenderAngle::Latch(0);
+            m_angle = RenderAngle::Disable();                                   // no canvas: angle AND base resolution off for this run
             out = back;
             return hr;
         }
@@ -2685,7 +2754,7 @@ void DX11Renderer::SyncRenderAngleTargets()
 void DX11Renderer::ApplyRenderAngleChange()
 {
     std::lock_guard<std::mutex> guard(s_renderMutex);
-    m_angle = RenderAngle::Get();
+    m_angle = RenderAngle::Mode();                                              // angle + base-resolution bit
     if (!m_swapChain || !m_d3dDevice || !m_d3dContext || !m_d2dFactory) return;
     try
     {
@@ -2751,27 +2820,60 @@ void DX11Renderer::PresentRenderAngle()
     if (m_angle == 0 || !m_angleCanvasSRV || !m_anglePresentRTV || !m_d3dContext) return;
     if (!CreateMsaaBlitResources()) return;                                     // shared full-screen VS + no-depth / no-cull states
 
+    // The picture rectangle (base resolution: the canvas is scaled into a letterboxed 49:36 rectangle).  The shader has the rectangle baked in, so it
+    // is rebuilt only when the rectangle changes (a window resize), never per frame.
+    const RenderAngle::Layout lay = RenderAngle::GetLayout(static_cast<int>(m_anglePresentW), static_cast<int>(m_anglePresentH), m_angle);
+    const uint64_t layKey = lay.scaled ? ((static_cast<uint64_t>(lay.rectX) << 48) | (static_cast<uint64_t>(lay.rectY) << 32) | (static_cast<uint64_t>(lay.rectW) << 16) | static_cast<uint64_t>(lay.rectH) | (1ull << 63)) : 0ull;
+    if (m_anglePS && layKey != m_angleLayoutKey) m_anglePS.Reset();
+
     if (!m_anglePS)
     {
-        // ANGLE is baked in at compile time (the angle never changes while this renderer lives), so the shader has no
-        // constant buffer and no branches.  GetDimensions gives the canvas size.
+        // ANGLE and the rectangle are baked in at compile time, so the shader has no constant buffer.  GetDimensions gives the canvas size.
+        //   SCALED = 0: the exact 1:1 copy (one Load per pixel), rotated by ANGLE (0 = plain copy).
+        //   SCALED = 1: base resolution - black outside the rectangle, inside it a 4-tap bilinear read of the canvas (no sampler needed).
         static const char kPS[] =
-            "Texture2D<float4> canvasTex : register(t0);\n"
-            "float4 main(float4 pos : SV_Position) : SV_Target\n"
-            "{\n"
-            "    uint cw, ch; canvasTex.GetDimensions(cw, ch);\n"
-            "    int2 p = int2(pos.xy);\n"
-            "#if ANGLE == 1\n"
-            "    int2 c = int2(p.y, (int)ch - 1 - p.x);\n"                       // 90 CW : canvas top -> window right
-            "#elif ANGLE == 2\n"
-            "    int2 c = int2((int)cw - 1 - p.x, (int)ch - 1 - p.y);\n"
-            "#else\n"
-            "    int2 c = int2((int)cw - 1 - p.y, p.x);\n"                       // 270 CW: canvas top -> window left
-            "#endif\n"
-            "    return canvasTex.Load(int3(c, 0));\n"
-            "}\n";
-        char angleText[2] = { static_cast<char>('0' + m_angle), 0 };
-        const D3D_SHADER_MACRO defines[] = { { "ANGLE", angleText }, { nullptr, nullptr } };
+        "Texture2D<float4> canvasTex : register(t0);\n"
+        "float4 main(float4 pos : SV_Position) : SV_Target\n"
+        "{\n"
+        "    uint cw, ch; canvasTex.GetDimensions(cw, ch);\n"
+        "#if SCALED\n"
+        "        float2 uv = (pos.xy - float2(RECT_X, RECT_Y)) / float2(RECT_W, RECT_H);\n"
+        "        if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return float4(0.0, 0.0, 0.0, 1.0);\n"
+        "#if ANGLE == 1\n"
+        "        float2 st = float2(uv.y, 1.0 - uv.x);\n"
+        "#elif ANGLE == 2\n"
+        "        float2 st = float2(1.0 - uv.x, 1.0 - uv.y);\n"
+        "#elif ANGLE == 3\n"
+        "        float2 st = float2(1.0 - uv.y, uv.x);\n"
+        "#else\n"
+        "        float2 st = uv;\n"
+        "#endif\n"
+        "        float2 q = st * float2((float)cw, (float)ch) - 0.5;\n"
+        "        int2 q0 = (int2)floor(q); float2 f = q - (float2)q0;\n"
+        "        int2 mx = int2((int)cw - 1, (int)ch - 1);\n"
+        "        int2 a = clamp(q0, int2(0, 0), mx), b = clamp(q0 + 1, int2(0, 0), mx);\n"
+        "        float4 c00 = canvasTex.Load(int3(a.x, a.y, 0)), c10 = canvasTex.Load(int3(b.x, a.y, 0));\n"
+        "        float4 c01 = canvasTex.Load(int3(a.x, b.y, 0)), c11 = canvasTex.Load(int3(b.x, b.y, 0));\n"
+        "        return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);\n"
+        "#else\n"
+        "    int2 p = int2(pos.xy);\n"
+        "#if ANGLE == 1\n"
+        "    int2 c = int2(p.y, (int)ch - 1 - p.x);\n"
+        "#elif ANGLE == 2\n"
+        "    int2 c = int2((int)cw - 1 - p.x, (int)ch - 1 - p.y);\n"
+        "#elif ANGLE == 3\n"
+        "    int2 c = int2((int)cw - 1 - p.y, p.x);\n"
+        "#else\n"
+        "    int2 c = p;\n"
+        "#endif\n"
+        "    return canvasTex.Load(int3(c, 0));\n"
+        "#endif\n"
+        "}\n";
+        char angleText[2] = { static_cast<char>('0' + (m_angle & 3)), 0 };
+        char sx[16], sy[16], sw[16], sh[16];
+        _snprintf_s(sx, sizeof(sx), _TRUNCATE, "%d.0", lay.rectX);  _snprintf_s(sy, sizeof(sy), _TRUNCATE, "%d.0", lay.rectY);
+        _snprintf_s(sw, sizeof(sw), _TRUNCATE, "%d.0", lay.rectW);  _snprintf_s(sh, sizeof(sh), _TRUNCATE, "%d.0", lay.rectH);
+        const D3D_SHADER_MACRO defines[] = { { "ANGLE", angleText }, { "SCALED", lay.scaled ? "1" : "0" }, { "RECT_X", sx }, { "RECT_Y", sy }, { "RECT_W", sw }, { "RECT_H", sh }, { nullptr, nullptr } };
         ComPtr<ID3DBlob> psBlob, err;
         HRESULT hr = D3DCompile(kPS, sizeof(kPS) - 1, "RenderAnglePS", defines, nullptr, "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &err);
         if (FAILED(hr) || FAILED(m_d3dDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_anglePS)))
@@ -2779,6 +2881,7 @@ void DX11Renderer::PresentRenderAngle()
             if (err) debug.logDebugMessage(LogLevel::LOG_ERROR, L"[DX11Renderer] Render Angle PS compile error: %hs", static_cast<const char*>(err->GetBufferPointer()));
             return;
         }
+        m_angleLayoutKey = layKey;
     }
 
     ID3D11DeviceContext* ctx = m_d3dContext.Get();

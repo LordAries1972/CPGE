@@ -688,6 +688,26 @@ public:
     virtual void DrawMyText(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize) = 0;
     virtual void DrawMyText(const std::wstring& text, const Vector2& position, const Vector2& size, const MyColor& color, const float FontSize) = 0;
     virtual void DrawTexture(int textureId, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) = 0;
+
+    // (Re)load Assets/<assetName> into a 2D texture slot.  False if it cannot be loaded.
+    virtual bool LoadSlotImage(int slot, const std::wstring& assetName) { (void)slot; (void)assetName; return false; }
+    // Draw the (u0,v0)-(u1,v1) part of a 2D texture into any convex screen quad, corners in the order
+    // top-left, top-right, bottom-right, bottom-left, in correct perspective.  False if unsupported.
+    virtual bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+    { (void)textureId; (void)quad; (void)u0; (void)v0; (void)u1; (void)v1; return false; }
+    // The projective map taking the unit square onto `q` (same corner order): coefficients a b c d e f g h of
+    // x = (a u + b v + c) / (g u + h v + 1),  y = (d u + e v + f) / (g u + h v + 1).
+    static void QuadHomography(const Vector2* q, float* m)
+    {
+        const float sx = q[0].x - q[1].x + q[2].x - q[3].x, sy = q[0].y - q[1].y + q[2].y - q[3].y;
+        const float dx1 = q[1].x - q[2].x, dx2 = q[3].x - q[2].x, dy1 = q[1].y - q[2].y, dy2 = q[3].y - q[2].y;
+        const float den = dx1 * dy2 - dx2 * dy1;
+        float g = 0.0f, h = 0.0f;
+        if (den > 1.0e-6f || den < -1.0e-6f) { g = (sx * dy2 - dx2 * sy) / den; h = (dx1 * sy - sx * dy1) / den; }
+        m[0] = q[1].x - q[0].x + g * q[1].x; m[1] = q[3].x - q[0].x + h * q[3].x; m[2] = q[0].x;
+        m[3] = q[1].y - q[0].y + g * q[1].y; m[4] = q[3].y - q[0].y + h * q[3].y; m[5] = q[0].y;
+        m[6] = g; m[7] = h;
+    }
     virtual void DrawMyTextCentered(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, float controlWidth, float controlHeight, bool bold = false) = 0;
     virtual void DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, const std::wstring& fontName) = 0;
     virtual void DrawMyTextStyled(const std::wstring& text, const Vector2& position, const MyColor& color, const TextRenderStyle& style) = 0;

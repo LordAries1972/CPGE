@@ -1531,6 +1531,273 @@ namespace MyShapes
         return m;
     }
 
+    // A tapered capsule (see the declaration in VectorShapes.h): rings of the precalculated unit
+    // circle, squashed vertically by `flat`, at stations along +X - a pole and latitude bands for
+    // each hemispherical end, one band for the frustum between them.  Faces go through AddFaceVec
+    // (the normal is flipped to point away from the axis point), with a tone from the face's
+    // outward direction so the top catches the light and the underside stays dark.  Length 0
+    // with equal radii is a sphere: the two equator rings coincide, so the frustum band is
+    // skipped and the hemispheres join at the one ring.
+    Mesh BuildCapsuleMesh(float length, float radiusBase, float radiusTip, int segments, float flat)
+    {
+        Mesh m;
+        if (length < 0.0f) length = 0.0f;
+        if (radiusBase < 0.01f) radiusBase = 0.01f;
+        if (radiusTip < 0.01f) radiusTip = 0.01f;
+        if (flat < 0.1f) flat = 0.1f;
+        if (flat > 1.0f) flat = 1.0f;
+        static const int kCapsuleRings[7] = { 8, 10, 12, 16, 20, 24, 32 };
+        int N = 8;                                                     // the largest precomputed ring count at or below the request
+        for (int c : kCapsuleRings) if (c <= segments) N = c;
+        const int H = (std::max)(3, N / 3);                           // latitude bands per hemisphere
+        const auto& ring = FAST_UNIT_CIRCLE(N);
+        if (static_cast<int>(ring.size()) != N) return m;             // table missing: empty mesh (nothing drawn)
+
+        // Stations along +X: the base pole, H-1 hemisphere rings, the base equator, the tip
+        // equator, H-1 hemisphere rings, the tip pole.  A station is (x, radius); a ring point
+        // at angle a is (x, radius*cos a, radius*sin a * flat).
+        struct Station { float x, r; };
+        std::vector<Station> st;
+        st.push_back({ -radiusBase, 0.0f });                          // base pole
+        for (int k = 1; k < H; ++k)
+        {
+            float s = 0.0f, c = 0.0f;
+            FAST_SINCOS_DEG(90.0f * static_cast<float>(k) / static_cast<float>(H), s, c);
+            st.push_back({ -radiusBase * c, radiusBase * s });
+        }
+        st.push_back({ 0.0f, radiusBase });                            // base equator
+        const bool twoEquators = (length > 0.001f || radiusTip != radiusBase);
+        if (twoEquators) st.push_back({ length, radiusTip });         // tip equator
+        for (int k = H - 1; k >= 1; --k)
+        {
+            float s = 0.0f, c = 0.0f;
+            FAST_SINCOS_DEG(90.0f * static_cast<float>(k) / static_cast<float>(H), s, c);
+            st.push_back({ length + radiusTip * s, radiusTip * c });
+        }
+        st.push_back({ length + radiusTip, 0.0f });                   // tip pole
+
+        std::vector<int> first(st.size(), -1);                        // first vertex of each ring, -1 for a pole
+        for (size_t sIdx = 0; sIdx < st.size(); ++sIdx)
+        {
+            if (st[sIdx].r <= 0.0f) { m.verts.push_back(MyVector(st[sIdx].x, 0.0f, 0.0f)); continue; }   // a pole: one vertex
+            first[sIdx] = static_cast<int>(m.verts.size());
+            for (int i = 0; i < N; ++i)
+                m.verts.push_back(MyVector(st[sIdx].x, st[sIdx].r * ring[i].x, st[sIdx].r * ring[i].y * flat));
+        }
+        // Pole vertex indices: the base pole is vertex 0, the tip pole the last vertex.
+        const int poleB = 0, poleT = static_cast<int>(m.verts.size()) - 1;
+
+        // One face per ring step, with a tone from the outward direction: the centroid minus the
+        // nearest point on the axis, so the top of the capsule is lightest (tone 1.0) and the
+        // underside and end caps darkest (0.72).
+        auto addFace = [&](const std::vector<int>& idx, const MyVector& interior)
+        {
+            MyVector centroid;
+            for (int i : idx) centroid += m.verts[i];
+            centroid = centroid / static_cast<float>(idx.size());
+            const float ax = (std::min)((std::max)(centroid.x, 0.0f), length);
+            MyVector out = centroid - MyVector(ax, 0.0f, 0.0f);
+            const float ol = out.Magnitude();
+            const float tone = 0.72f + 0.28f * (ol > 1e-6f ? (std::max)(0.0f, out.z / ol) : 0.0f);
+            AddFaceVec(m, idx, interior, tone);
+        };
+        for (size_t sIdx = 0; sIdx + 1 < st.size(); ++sIdx)
+        {
+            const MyVector interior((st[sIdx].x + st[sIdx + 1].x) * 0.5f, 0.0f, 0.0f);
+            if (first[sIdx] < 0)                                       // base pole fan
+            {
+                for (int i = 0; i < N; ++i)
+                {
+                    const int j = (i + 1) % N;
+                    addFace({ poleB, first[sIdx + 1] + j, first[sIdx + 1] + i }, interior);
+                }
+            }
+            else if (first[sIdx + 1] < 0)                             // tip pole fan
+            {
+                for (int i = 0; i < N; ++i)
+                {
+                    const int j = (i + 1) % N;
+                    addFace({ poleT, first[sIdx] + i, first[sIdx] + j }, interior);
+                }
+            }
+            else                                                       // band of quads between two rings
+            {
+                for (int i = 0; i < N; ++i)
+                {
+                    const int j = (i + 1) % N;
+                    addFace({ first[sIdx] + i, first[sIdx] + j, first[sIdx + 1] + j, first[sIdx + 1] + i }, interior);
+                }
+            }
+        }
+        FinalizeMesh(m);
+        return m;
+    }
+
+    // A plain cone, apex along +X (see the declaration in VectorShapes.h): one ring of
+    // base vertices, a base disc facing -X and one side triangle per segment, with a tone
+    // from the face's outward direction so the sunlit side is lightest.
+    Mesh BuildConeMesh(float height, float radius, int segments)
+    {
+        Mesh m;
+        if (height < 0.01f) height = 0.01f;
+        if (radius < 0.01f) radius = 0.01f;
+        static const int kConeRings[7] = { 8, 10, 12, 16, 20, 24, 32 };
+        int N = 8;                                                     // the largest precomputed ring count at or below the request
+        for (int c : kConeRings) if (c <= segments) N = c;
+        const auto& ring = FAST_UNIT_CIRCLE(N);
+        if (static_cast<int>(ring.size()) != N) return m;             // table missing: empty mesh (nothing drawn)
+        const float xBase = -0.5f * height, xTip = 0.5f * height;
+        for (int i = 0; i < N; ++i)
+            m.verts.push_back(MyVector(xBase, radius * ring[i].x, radius * ring[i].y));
+        const int tip = static_cast<int>(m.verts.size());
+        m.verts.push_back(MyVector(xTip, 0.0f, 0.0f));
+        const MyVector core(0.0f, 0.0f, 0.0f);
+        std::vector<int> base;
+        for (int i = 0; i < N; ++i) base.push_back(i);
+        AddFaceVec(m, base, core, 0.55f);                             // base disc, facing -X (the dark end)
+        for (int i = 0; i < N; ++i)
+        {
+            const int j = (i + 1) % N;
+            const float mz = 0.5f * (ring[i].y + ring[j].y);           // the face's outward z: the top is lightest
+            AddFaceAuto(m, { i, j, tip }, core, 0.72f + 0.28f * (std::max)(0.0f, mz));
+        }
+        FinalizeMesh(m);
+        return m;
+    }
+
+    // A right wedge (see the declaration in VectorShapes.h): 6 vertices, 5 faces -
+    // two triangular ends, the flat base, the flat back and the sloped face.
+    Mesh BuildWedgeMesh()
+    {
+        Mesh m;
+        m.verts = { MyVector(-0.5f, -0.25f, -0.5f), MyVector(0.5f, -0.25f, -0.5f), MyVector(0.5f, 0.25f, -0.5f),
+                    MyVector(-0.5f, -0.25f,  0.5f), MyVector(0.5f, -0.25f,  0.5f), MyVector(0.5f, 0.25f,  0.5f) };
+        const MyVector core(0.0f, 0.0f, 0.0f);
+        AddFaceAuto(m, { 0, 2, 1 }, core, 0.85f);                     // -Z end triangle
+        AddFaceAuto(m, { 3, 4, 5 }, core, 0.85f);                     // +Z end triangle
+        AddFaceAuto(m, { 0, 1, 4, 3 }, core, 0.55f);                  // base (the dark underside)
+        AddFaceAuto(m, { 1, 2, 5, 4 }, core, 0.70f);                  // back (the tall end)
+        AddFaceAuto(m, { 0, 3, 5, 2 }, core, 1.0f);                   // the slope (the sunlit face)
+        FinalizeMesh(m);
+        return m;
+    }
+
+    // A torus in the XY plane (see the declaration in VectorShapes.h): `major` rings
+    // round the hole, `minor` round the tube, one quad per (major, minor) step, with a
+    // tone from the tube point's height so the top of the tube is lightest.
+    Mesh BuildTorusMesh(float tube, int major, int minor)
+    {
+        Mesh m;
+        if (tube < 0.02f) tube = 0.02f;
+        if (tube > 0.45f) tube = 0.45f;
+        static const int kTorusRings[7] = { 8, 10, 12, 16, 20, 24, 32 };
+        int N = 8, M = 8;                                              // the smallest precomputed ring count (there is no 4-ring)
+        for (int c : kTorusRings) if (c <= major) N = c;
+        for (int c : kTorusRings) if (c <= minor) M = c;
+        const auto& ring = FAST_UNIT_CIRCLE(N);
+        const auto& tubeRing = FAST_UNIT_CIRCLE(M);
+        if (static_cast<int>(ring.size()) != N || static_cast<int>(tubeRing.size()) != M) return m;
+        const float R = 0.5f;
+        for (int i = 0; i < N; ++i)
+            for (int k = 0; k < M; ++k)
+                m.verts.push_back(MyVector((R + tube * tubeRing[k].x) * ring[i].x,
+                                           (R + tube * tubeRing[k].x) * ring[i].y,
+                                           tube * tubeRing[k].y));
+        const MyVector core(0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < N; ++i)
+        {
+            const int ni = (i + 1) % N;
+            for (int k = 0; k < M; ++k)
+            {
+                const int nk = (k + 1) % M;
+                const float tz = tubeRing[k].y;
+                AddFaceAuto(m, { i * M + k, ni * M + k, ni * M + nk, i * M + nk }, core,
+                            0.72f + 0.28f * (std::max)(0.0f, tz));
+            }
+        }
+        FinalizeMesh(m);
+        return m;
+    }
+
+    // A hemisphere dome (see the declaration in VectorShapes.h): rings of the
+    // precalculated unit circle stacked from the base (y = 0) to the crown (y = 0.5),
+    // one quad per ring step plus a pole fan at the crown and a base disc facing -Y.
+    Mesh BuildDomeMesh(int segments, int bands)
+    {
+        Mesh m;
+        static const int kDomeRings[7] = { 8, 10, 12, 16, 20, 24, 32 };
+        int N = 8;
+        for (int c : kDomeRings) if (c <= segments) N = c;
+        if (bands < 1) bands = 1;
+        if (bands > 6) bands = 6;
+        const auto& ring = FAST_UNIT_CIRCLE(N);
+        if (static_cast<int>(ring.size()) != N) return m;             // table missing: empty mesh (nothing drawn)
+        const float R = 0.5f;
+        std::vector<int> first(bands + 1, -1);                        // first vertex of each ring, -1 for the crown pole
+        for (int b = 0; b < bands; ++b)
+        {
+            float s = 0.0f, c = 0.0f;
+            FAST_SINCOS_DEG(90.0f * static_cast<float>(b) / static_cast<float>(bands), s, c);
+            const float y = R * s, r = R * c;
+            first[b] = static_cast<int>(m.verts.size());
+            for (int i = 0; i < N; ++i)
+                m.verts.push_back(MyVector(r * ring[i].x, y, r * ring[i].y));
+        }
+        const int crown = static_cast<int>(m.verts.size());
+        m.verts.push_back(MyVector(0.0f, R, 0.0f));
+        first[bands] = -1;
+        const MyVector core(0.0f, 0.25f, 0.0f);
+        std::vector<int> base;
+        for (int i = 0; i < N; ++i) base.push_back(i);
+        AddFaceVec(m, base, core, 0.5f);                              // base disc, facing -Y (the dark underside)
+        for (int b = 0; b < bands; ++b)
+        {
+            const float tone = 0.72f + 0.28f * (static_cast<float>(b) + 0.5f) / static_cast<float>(bands);   // the crown is lightest
+            if (b + 1 < bands)
+            {
+                for (int i = 0; i < N; ++i)
+                {
+                    const int j = (i + 1) % N;
+                    AddFaceAuto(m, { first[b] + i, first[b] + j, first[b + 1] + j, first[b + 1] + i }, core, tone);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < N; ++i)
+                {
+                    const int j = (i + 1) % N;
+                    AddFaceAuto(m, { first[b] + i, first[b] + j, crown }, core, tone);
+                }
+            }
+        }
+        FinalizeMesh(m);
+        return m;
+    }
+
+    // A flat annulus in the XZ plane (see the declaration in VectorShapes.h): one quad
+    // per segment between the inner and outer rings, facing +Y.
+    Mesh BuildRingMesh(float inner, int segments)
+    {
+        Mesh m;
+        if (inner < 0.01f) inner = 0.01f;
+        if (inner > 0.49f) inner = 0.49f;
+        static const int kRingSegs[7] = { 8, 10, 12, 16, 20, 24, 32 };
+        int N = 8;
+        for (int c : kRingSegs) if (c <= segments) N = c;
+        const auto& ring = FAST_UNIT_CIRCLE(N);
+        if (static_cast<int>(ring.size()) != N) return m;             // table missing: empty mesh (nothing drawn)
+        for (int i = 0; i < N; ++i) m.verts.push_back(MyVector(0.5f * ring[i].x, 0.0f, 0.5f * ring[i].y));
+        for (int i = 0; i < N; ++i) m.verts.push_back(MyVector(inner * ring[i].x, 0.0f, inner * ring[i].y));
+        const MyVector core(0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < N; ++i)
+        {
+            const int j = (i + 1) % N;
+            AddFaceAuto(m, { i, j, N + j, N + i }, core, 1.0f);
+        }
+        FinalizeMesh(m);
+        return m;
+    }
+
     // A patrol robot for Jumpman: treads, red torso, grey head with a glowing visor, antenna and arms.  Faces +X, feet at y = 0.
     Mesh BuildRobotMesh()
     {

@@ -17,6 +17,7 @@
 // -------------------------------------------------------------------------------------------------------------
 #define NOMINMAX
 #include "Includes.h"
+#include "LoadingScreen.h"
 #include "macos-metal-render.h"
 #include "AppleApp.h"
 
@@ -761,6 +762,7 @@ void MetalRenderer::RenderPlatformOverlay()
     m_drawToBackground = bg2D;
     try { fxManager.Render2D(); } catch (...) {} // intentional silent swallow (per-frame path)
     m_drawToBackground = false;
+    LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight, true);   // loading.png + animation (only while loading)
     try { guiManager.Render();  } catch (...) {} // intentional silent swallow (per-frame path)
 }
 

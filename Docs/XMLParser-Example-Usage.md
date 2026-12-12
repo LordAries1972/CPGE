@@ -817,6 +817,25 @@ XMLParser parser;
 XMLParseResult result = parser.ParseFileSAX("enemies.xml", callbacks);
 ```
 
+### Zero-Copy SAX Parse of a Large Buffer — `ParseMemorySAX`
+
+`ParseBytesSAX` takes a `std::vector` and then copies the text twice more (UTF-8 conversion and line-ending
+normalisation).  For big inputs such as OpenStreetMap extracts (hundreds of MB), parse the caller's buffer in
+place instead.  UTF-8 / ASCII text without CR characters is parsed with no copy at all; any other encoding or
+CRLF text falls back to the `ParseBytesSAX` conversion path automatically.
+
+```cpp
+// data / size: a memory-mapped file, an Android asset buffer, a decompressed download ...
+XMLParser parser;
+parser.SetNamespaceProcessing(false);              // optional: skip prefix bookkeeping for namespace-free formats
+XMLParseResult result = parser.ParseMemorySAX(data, size, callbacks);   // buffer must outlive the call
+```
+
+Attributes are delivered to `onStartElement` in pure SAX mode (no `XMLDocument`).  Before 2026-12-06 the
+SAX-only path dropped them (the list was always empty); duplicate-attribute checking now uses that same list
+instead of a per-element hash set, so streaming millions of elements no longer allocates a set per element.
+OSMImporter (OSM XML) and GPSTracking (GPX) both read their files this way.
+
 ### SAX State-Machine Example — Extract All Enemy Names
 
 ```cpp
@@ -1380,6 +1399,7 @@ bool LoadGameConfig(const std::string& filepath)
 | `ParseFileSAX(wpath, cbs)` | SAX parse from file (std::wstring) |
 | `ParseStringSAX(str, cbs)` | SAX parse from string |
 | `ParseBytesSAX(bytes, cbs)` | SAX parse from byte buffer |
+| `ParseMemorySAX(ptr, len, cbs)` | Zero-copy SAX parse of a caller-owned buffer (large files) |
 | `SetPreserveWhitespace(b)` | Preserve all whitespace nodes |
 | `SetValidationMode(b)` | Enable entity/DTD validation |
 | `SetNamespaceProcessing(b)` | Enable XML namespace resolution |

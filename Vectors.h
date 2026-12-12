@@ -1098,7 +1098,7 @@ private:
 class MyHighScores
 {
 public:
-    static constexpr int kMaxGames = 49;  /* High Rise Agent 2027 is scene 48 */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
+    static constexpr int kMaxGames = 58;  /* Classic Pinball is scene 57 (Texas Hold'em is scene 56 (Pool 55 (Cribbage 54, Five Hundred 53, Music Master 2027 52) */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
     static constexpr int kTopCount = 5;
     static constexpr int kMaxModes = 8;                   // separate tables per game
     // Records written before modes were kept apart, whose mode cannot be known: preserved (with their recordings) in this slot, which no screen shows, so they never mix into a real table.
@@ -1111,6 +1111,11 @@ public:
         int mode = 0;                                       // the game mode the score was set in
         int startWave = 0;                                  // the wave the run began on (0 = not recorded); a time-ranked table lists startWave -> wave
     };
+
+    // PER-TABLE SCORES (Classic Pinball, game 57): a separate top 5 for every table in every mode.  The record's `wave` is the table number, so the file format is unchanged and
+    // records saved before this split sort themselves into their tables on load.  Ranking a run uses the run's own table; Top() / Best() read the table chosen with SetTable().
+    static bool TableScoped(int game) { return game == 57; }
+    void SetTable(int table) { m_viewTable = table; }       // which table the queries show (a view only: it records nothing, so it is not muted)
 
     void SetFile(const std::filesystem::path& file);        // also loads the saved table (first call only)
     void SetActiveGame(int game, bool autonomous = false);   // enters the old run in the table, flushes, starts a fresh run
@@ -1130,7 +1135,8 @@ public:
     int  PendingRank() const
     {
         const int m = ModeOf(m_active, m_pendingMode); int r = 0;
-        while (r < kTopCount && !Beats(m_pendingScore, m_pendingSeconds, m_top[Clamp(m_active)][m][r], TimeRanked(m_active, m))) ++r;
+        const Entry* t = Slots(m_active, m, m_pendingWave);
+        while (r < kTopCount && !Beats(m_pendingScore, m_pendingSeconds, t[r], TimeRanked(m_active, m))) ++r;
         return r;
     }
     // The mode `game` is being played in.  Changing it while a run is in progress first enters that run in the OLD mode's table.  Cheap enough to call every frame.
@@ -1163,16 +1169,16 @@ public:
     int  RunWave() const { return m_runWave; }
     int  ActiveGame() const { return m_active; }
     // Best score of a game (in the given mode; -1 = its current mode) together with the best wave ever reached in it.
-    Entry Best(int game, int mode = -1) const { const int m = ModeOf(game, mode); Entry e = m_top[Clamp(game)][m][0]; e.wave = m_bestWave[Clamp(game)][m]; return e; }
+    Entry Best(int game, int mode = -1) const { const int m = ModeOf(game, mode); Entry e = Slots(game, m, m_viewTable)[0]; e.wave = m_bestWave[Clamp(game)][m]; return e; }
     Entry ActiveBest() const { return Best(m_active); }
-    const Entry& Top(int game, int rank, int mode = -1) const { return m_top[Clamp(game)][ModeOf(game, mode)][(rank >= 0 && rank < kTopCount) ? rank : 0]; }
+    const Entry& Top(int game, int rank, int mode = -1) const { return Slots(game, ModeOf(game, mode), m_viewTable)[(rank >= 0 && rank < kTopCount) ? rank : 0]; }
     int  LastRank() const { return m_lastRank; }            // 0-based rank the most recent finished run took in the top 5, or -1
     bool IsNewBest(int score) const { const Entry b = Best(m_active); return score > 0 && (ActiveTimeRanked() ? m_runSeconds >= b.seconds : score >= b.score); }
     // Would a run with this score and duration make the active table?
     bool Qualifies(int score, double seconds) const
     {
         const int m = ModeOf(m_active, -1);
-        return score > 0 && Beats(score, seconds, m_top[Clamp(m_active)][m][kTopCount - 1], TimeRanked(m_active, m));
+        return score > 0 && Beats(score, seconds, Slots(m_active, m, m_pending ? m_pendingWave : m_runWave)[kTopCount - 1], TimeRanked(m_active, m));
     }
 
 private:
@@ -1190,6 +1196,19 @@ private:
     bool RunQualifiesTime() const;
     void InsertTime(int game, int context, const Entry& entry);
     void CommitTimes(const char* name, bool autonomous, double seconds, uint64_t replay);
+
+    // The per-table tables of a TableScoped game, created only for table / mode pairs that have a score (at most 100 tables x 4 modes); never allocated during play frames.
+    struct ScopedTable { int table = 0, mode = 0; Entry entries[kTopCount]; };
+    std::vector<ScopedTable> m_scoped;
+    Entry m_noScores[kTopCount];                                  // what a table nobody has scored on reads as
+    int   m_viewTable = 1;                                        // see SetTable
+    // The five entries a (game, mode, table) reads; `table` only matters for a TableScoped game.
+    const Entry* Slots(int game, int mode, int table) const
+    {
+        if (!TableScoped(game)) return m_top[Clamp(game)][mode];
+        for (const ScopedTable& s : m_scoped) if (s.table == table && s.mode == mode) return s.entries;
+        return m_noScores;
+    }
 
     std::filesystem::path m_file;
     Entry m_top[kMaxGames][kMaxModes][kTopCount];                 // (a static object: about 200 KB, nothing allocated)

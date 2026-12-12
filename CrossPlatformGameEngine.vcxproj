@@ -162,6 +162,8 @@
     <ClCompile Include="GUIConfigWindow.cpp" />
     <ClCompile Include="GUIManager.cpp" />
     <ClCompile Include="GUIWindows.cpp" />
+    <ClCompile Include="LoadingScreen.cpp" />
+    <ClInclude Include="LoadingScreen.h" />
     <ClCompile Include="IOLoaderThread.cpp" />
     <ClCompile Include="Joystick.cpp" />
     <ClCompile Include="KBHandlersCode.cpp" />
@@ -203,6 +205,12 @@
     <ClCompile Include="VectorShapes.cpp" />
     <ClCompile Include="VectorRadar.cpp" />
     <ClCompile Include="VectorRender.cpp" />
+    <ClCompile Include="MidiInput.cpp" />
+    <ClCompile Include="MicInput.cpp" />
+    <ClCompile Include="SongDecoder.cpp" />
+    <ClCompile Include="OSMImporter.cpp" />
+    <ClCompile Include="GPSTracking.cpp" />
+    <ClCompile Include="Collisions.cpp" />
     <ClCompile Include="SingleInstance.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -274,6 +282,15 @@
     <ClInclude Include="VectorShapes.h" />
     <ClInclude Include="VectorRadar.h" />
     <ClInclude Include="VectorRender.h" />
+    <ClInclude Include="AssetCache.h" />
+    <ClInclude Include="LoadTrack.h" />
+    <ClInclude Include="MidiInput.h" />
+    <ClInclude Include="MicInput.h" />
+    <ClInclude Include="SongDecoder.h" />
+    <ClInclude Include="OSMImporter.h" />
+    <ClInclude Include="OSMRenderBridge.h" />
+    <ClInclude Include="GPSTracking.h" />
+    <ClInclude Include="Collisions.h" />
     <ClInclude Include="SingleInstance.h" />
     <ClInclude Include="FastTrig.h" />
     <ClInclude Include="SystemInfo.h" />

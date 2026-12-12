@@ -832,10 +832,15 @@ void VulkanRenderer::CreateSwapChain(uint32_t width, uint32_t height)
     if (m_angle != 0 && !EnsureRenderAnglePipeline(fmt.format))
     {
         debug.logLevelMessage(LogLevel::LOG_ERROR, L"[VulkanRenderer] Render Angle pipeline unavailable - rendering unrotated.");
-        m_angle = RenderAngle::Latch(0);
+        m_angle = RenderAngle::Disable();                                   // no canvas: angle AND base resolution off for this run
     }
-    if (m_angle != 0 && RenderAngle::SwapsAxes())
-        m_swapchainExtent = VkExtent2D{ ext.height, ext.width };
+    if (m_angle != 0)
+    {
+        // The canvas (the game's screen): the window size swapped at 90 / 270, or the fixed base resolution (1176 x 864) when the window is larger.
+        uint32_t cw = ext.width, ch = ext.height;
+        RenderAngle::CanvasSize<uint32_t>(ext.width, ext.height, cw, ch);
+        m_swapchainExtent = VkExtent2D{ cw, ch };
+    }
     m_renderTargetWidth  = static_cast<int>(m_swapchainExtent.width);
     m_renderTargetHeight = static_cast<int>(m_swapchainExtent.height);
     iOrigWidth  = m_renderTargetWidth;
@@ -2212,6 +2217,7 @@ VkCommandBuffer VulkanRenderer::GetCurrentCommandBuffer() const
 // ---------------------------------------------------------------------------------------------------------------
 bool VulkanRenderer::LoadTexture(int textureId, const std::wstring& filename, bool is2D)
 {
+    LoadTrack::Note(is2D ? LoadTrack::kImage2D : LoadTrack::kTexture3D, filename);   // loading-screen registry
     // Bounds guard — catch bad indices before any array access.
     const int maxIdx = is2D ? MAX_TEXTURE_BUFFERS : MAX_TEXTURE_BUFFERS_3D;
     if (textureId < 0 || textureId >= maxIdx) {
@@ -3912,8 +3918,14 @@ bool VulkanRenderer::EnsureRenderAnglePipeline(VkFormat format)
     VkDescriptorSetLayoutCreateInfo dsl{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     dsl.bindingCount = 1;  dsl.pBindings = &binding;
     if (vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_angleSetLayout) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
+    // Push constants: the picture rectangle of the base-resolution scale (x, y, w, h in window pixels; w = 0 = the unscaled exact copy).
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pcr.offset     = 0;
+    pcr.size       = 4 * sizeof(float);
     VkPipelineLayoutCreateInfo pl{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pl.setLayoutCount = 1;  pl.pSetLayouts = &m_angleSetLayout;
+    pl.pushConstantRangeCount = 1;  pl.pPushConstantRanges = &pcr;
     if (vkCreatePipelineLayout(m_device, &pl, nullptr, &m_anglePipeLayout) != VK_SUCCESS) { DestroyRenderAnglePipeline(); return false; }
 
     VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -3934,21 +3946,46 @@ bool VulkanRenderer::EnsureRenderAnglePipeline(VkFormat format)
         "}\n";
     const std::string fs =
         "#version 450\n"
-        "#define ANGLE " + std::to_string(m_angle) + "\n"
+        "#define ANGLE " + std::to_string(m_angle & 3) + "\n"
         "layout(set = 0, binding = 0) uniform sampler2D uCanvas;\n"
+        "layout(push_constant) uniform PictureRect { vec4 rect; } pc;\n"
         "layout(location = 0) out vec4 fragColor;\n"
         "void main()\n"
         "{\n"
         "    ivec2 sz = textureSize(uCanvas, 0);\n"
+        "    if (pc.rect.z > 0.0)\n"
+        "    {\n"
+        "        vec2 uv = (gl_FragCoord.xy - pc.rect.xy) / pc.rect.zw;\n"
+        "        if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+        "#if ANGLE == 1\n"
+        "        vec2 st = vec2(uv.y, 1.0 - uv.x);\n"
+        "#elif ANGLE == 2\n"
+        "        vec2 st = vec2(1.0 - uv.x, 1.0 - uv.y);\n"
+        "#elif ANGLE == 3\n"
+        "        vec2 st = vec2(1.0 - uv.y, uv.x);\n"
+        "#else\n"
+        "        vec2 st = uv;\n"
+        "#endif\n"
+        "        vec2 q = st * vec2(sz) - 0.5;\n"
+        "        ivec2 q0 = ivec2(floor(q)); vec2 f = q - vec2(q0);\n"
+        "        ivec2 mx = sz - 1;\n"
+        "        ivec2 a = clamp(q0, ivec2(0), mx), b = clamp(q0 + 1, ivec2(0), mx);\n"
+        "        vec4 c00 = texelFetch(uCanvas, ivec2(a.x, a.y), 0), c10 = texelFetch(uCanvas, ivec2(b.x, a.y), 0);\n"
+        "        vec4 c01 = texelFetch(uCanvas, ivec2(a.x, b.y), 0), c11 = texelFetch(uCanvas, ivec2(b.x, b.y), 0);\n"
+        "        fragColor = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);\n"
+        "        return;\n"
+        "    }\n"
         "    ivec2 p  = ivec2(gl_FragCoord.xy);\n"
         "#if ANGLE == 1\n"
-        "    ivec2 c = ivec2(p.y, sz.y - 1 - p.x);\n"                           // 90 CW : canvas top -> window right
+        "    ivec2 c = ivec2(p.y, sz.y - 1 - p.x);\n"
         "#elif ANGLE == 2\n"
         "    ivec2 c = ivec2(sz.x - 1 - p.x, sz.y - 1 - p.y);\n"
+        "#elif ANGLE == 3\n"
+        "    ivec2 c = ivec2(sz.x - 1 - p.y, p.x);\n"
         "#else\n"
-        "    ivec2 c = ivec2(sz.x - 1 - p.y, p.x);\n"                           // 270 CW: canvas top -> window left
+        "    ivec2 c = p;\n"
         "#endif\n"
-        "    fragColor = texelFetch(uCanvas, c, 0);\n"                           // sRGB canvas -> sRGB target: exact copy
+        "    fragColor = texelFetch(uCanvas, c, 0);\n"
         "}\n";
     VkShaderModule vsMod = CreateShaderModuleFromGLSL(kVS, VK_SHADER_STAGE_VERTEX_BIT);
     VkShaderModule fsMod = CreateShaderModuleFromGLSL(fs,  VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -4106,6 +4143,11 @@ void VulkanRenderer::RecordRenderAngle(VkCommandBuffer cmd, uint32_t imageIndex)
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_anglePipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_anglePipeLayout, 0, 1, &m_angleSets[imageIndex], 0, nullptr);
+    {   // base resolution: the letterboxed picture rectangle in window pixels (w = 0: the unscaled exact copy).  Same maths as RenderAngle::GetLayout.
+        const RenderAngle::Layout lay = RenderAngle::GetLayout(static_cast<int>(m_anglePresentExtent.width), static_cast<int>(m_anglePresentExtent.height), m_angle);
+        const float rect[4] = { static_cast<float>(lay.rectX), static_cast<float>(lay.rectY), lay.scaled ? static_cast<float>(lay.rectW) : 0.0f, static_cast<float>(lay.rectH) };
+        vkCmdPushConstants(cmd, m_anglePipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rect), rect);
+    }
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(cmd);                                                    // swapchain image -> PRESENT_SRC
 }
@@ -4118,7 +4160,7 @@ void VulkanRenderer::ApplyRenderAngleChange()
     const uint32_t pw = m_anglePresentExtent.width, ph = m_anglePresentExtent.height;
     if (pw == 0 || ph == 0) return;
     WaitForGPUToFinish();
-    m_angle = RenderAngle::Get();
+    m_angle = RenderAngle::Mode();                                              // angle + base-resolution bit
     DestroyRenderAnglePipeline();
     RebuildForSize(pw, ph);
     if (iOrigWidth > 0 && iOrigHeight > 0)

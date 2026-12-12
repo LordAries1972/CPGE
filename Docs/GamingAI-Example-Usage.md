@@ -1712,3 +1712,36 @@ The game owns the building, elevators, bullets and drawing; GamingAI owns three 
 AIRiseFoeFacts F; /* floor, x, kind, face, player floor / x / ducking / airborne / hidden, light, stairs, gun timers, incoming bullets */
 const AIRiseFoeOrder o = gamingAI.ChooseRiseFoe(F, gamingAI.PlanRisePace(level, difficulty));
 ```
+
+## Vault Runner 2026 (Alt+F5, scene 49 = `kVaultScene`; 2026-12-04, uncompiled)
+The game owns the grid, holes, gold and drawing; GamingAI owns three pure policies (no state, no allocation) over a 28 x 16 navigation map of `AIVaultCell` flags (Solid, Ladder, Bar, Hole, Trap, Head = a trapped warden to stand on, Guard, Brick) that the game rebuilds every step (`VrBuildNav`). History id `vault-runner-2026`; `kAiLastArcadeScene` is now 49.
+* `AIVaultPace GamingAI::PlanVaultPace(int level, int difficulty)`: vault 1 .. 2000 at difficulty 0 .. 3. Pressure p = climb / (climb + 120) rises with every vault: warden speed ratio (0.46 / 0.54 / 0.62 / 0.70 of the runner at vault 1, toward 0.95 - never as fast as him), vault height `rows` (16 at vault 1 .. 48 at 2000, square-root growth; `kAiVaultRows` = 48 is the most, and `AIVaultFacts::topRow` tells `PilotVault` where the exit row is), warden count (1 - 2, up to 14 in the tallest vaults), seconds trapped in a hole, seconds a hole stays open, gold-pickup chance, how far a warden carries gold, route skill, bark gap, and how many warden kinds are unlocked (vaults 5, 12, 20, 35).
+* `AIVaultGuardOrder GamingAI::ChooseVaultGuard(const AIVaultGuardFacts& f)`: one warden's next cell step. With chance `skill` a breadth-first route to the runner (scored by (3|dr| + |dc|) * 64 + path length, so he first fixes the row), otherwise the classic greedy chase. He never steps first into a cell another warden holds.
+* `AIVaultOrder GamingAI::PilotVault(const AIVaultFacts& f)`: the attract-mode runner. 1 dig toward a free warden 2 - 4 cells away on its row; 2 a breadth-first route to the nearest gold (or to row 0 once the escape ladder stands), first avoiding cells within one of a warden, never through pits; 3 chase a warden carrying gold; 4 otherwise flee to the reachable cell furthest from the wardens.
+
+```cpp
+AIVaultFacts f; f.nav = g.nav; f.col = c; f.row = r; f.face = face; /* gold cells, wardens (trapped / carrying), escapeOpen */
+const AIVaultOrder o = gamingAI.PilotVault(f);   // o.dx / o.dy = the step (dy < 0 = up), o.dig = -1 / +1 = dig that side
+```
+
+### Vault Runner 2026: the adaptive demo runner (2026-12-04, uncompiled)
+`PilotVault(facts, AIVaultMemory&)` now learns. The game holds one `AIVaultMemory g_vrBrain` for the session and calls `BeginVaultRun(memory, seed, true)` at every demo vault and `LearnVault(memory, event, col, row)` on gold, trap, burial, caught and cleared (demo only). STYLES: GREEDY / CAUTIOUS (berth 2, dig range 2 - 3, gap-weighted targets) / TRAPPER (dig range 2 - 6, prefers gold on warden rows) / SWEEPER (highest storey first), chosen by UCB1 with a 20 % seeded exploration roll; values move at rate 0.3 (caught -> 0 and the style is swapped at once; cleared -> 1.5; gold +0.04, burial +0.04, trap +0.015). DANGER MAP: capture cells (+1, neighbours +0.5) are avoided by the first routing pass and weigh on target scores. VISIT MAP (decays 12 %/s): a cell visited 5+ times or 14 s without gold = stuck: the style pays 0.1, is swapped, and the runner takes a random target for 4 s. Targets are committed for 3 s (kept unless 5 points worse). Seeds break ties so runs differ. Memory is session-only (not saved).
+
+### Street Thug: the demo thug's learning playing styles (2026-12-04, uncompiled)
+The Vault Runner learning approach, applied to Street Thug. `AIStreetStyleMemory g_stStyle` (StreetThugBot.inl) is held by the bot; `BeginStreetRun(memory, seed, citySize, true)` on each new city (seed / level change), `LearnStreet(memory, event, x, z, amount)` for a lost life (killed or busted: danger +1 at its last street spot, neighbours +0.5, value -> 0, style swapped, new seed), a finished job (value -> 1.5), points (+0.00004 per point, at most +0.05), street damage (value -0.0006 per hp, light danger mark) and loop-guard strikes (-0.1, swapped). Styles (`StreetStyleKnobs`): BALANCED; AGGRESSIVE (fight on sight, dps x1.4, hunted 4 s, danger x0.6); STEALTHY (dps x0.8, hunted 10 s, danger x2, car past 120 m); DRIVER (car past 40 m); PREPARED (heal below 60 %, danger x1.3). `StreetMovePenalty` adds the 64 x 64 danger map (x weight x 0.12, capped at 4) and a 0.02 seeded tie-break to each street move candidate. Both games now share `StyleBanditPick` (UCB1 + 20 % seeded exploration). The AIStreetThugBrain strategic layer is unchanged and still chooses goals and persists its own learning; the style memory is session-only.
+
+## Speed Raider 2026 (Alt+F6, scene 51 = `kSpeedScene`; 2026-12-05, uncompiled)
+* `AISpeedPace PlanSpeedPace(int level, int difficulty)` - the pace of a track (1-2000): scroll, trackLength, density, gapWidth, narrow, curve, fireInterval, shotSpeed, armour, variety (hazard kinds unlocked), rivalSkill, laserCycle, scrollRise (in-track speed-up to the finish line). Enemy fleets: fleetKinds (1-5: interceptors, gunships, saucers, bombers, kamikazes; open from track 1); capital ships: capitalKinds (0-2: carrier from track 6, dreadnought from 12 on NORMAL), capitalChance; reverseChance; variety unlocks a kind every 2nd track (28 kinds); trackLength 700 + 5 lv + 60 d, fleetChance (per 12-unit stretch), fleetSize, fleetSpeed, fleetFire (multiplier on time between shots). Every value eases in exponentially and saturates; scroll climbs steeply (NORMAL: 10 on track 1, 24 by track 40, 40 by track 200, cap 44, steeper on harder difficulties).
+* `AISpeedOrder PilotSpeed(const AISpeedFacts&)` - the attract-mode raider: picks the cheapest of 15 lanes (walls, rails ahead, shots over the next 1.2 s, reachability, targets, pickups), hops low walls, backs off for live laser gates, fires, and spends the special when energy is low or the air is full.
+* `AISpeedOrder SteerSpeedRival(const AISpeedFacts&, float skill)` - a rival raider: the same lane choice pulled toward the player's lane; weaker rivals react late.
+* The game supplies `AISpeedFacts` from `ZrDriveFacts` (SpeedRaiderPlay.inl) and applies the order; see `Docs/SpeedRaider-Example-Usage.md`.
+
+Speed Raider 2026: `kAiSpeedKinds` is 20 (2026-12-05: bollards, flame vents, piston rams, shock plates, gunships, bombers, interceptors, lancer towers, spiral turrets, mortars). The adapter reports live vents / shock plates, a lancer's locked line and bomb / shell landing spots as blocks, so `SpeedBestLane` steers round them with no policy change.
+
+
+## Card and pool policies (Alt+F9 / F10 / F11)
+`ChooseFiveHundredBid / Kitty / Card` (3, 4 or 6 players; `AIFhBidFacts::players`), `ChooseCribbageDiscard / Peg`, `CribbageScoreShow`, `CribbagePegPoints`, `PlanPoolShot`, `PlanPoolPlacement`. See `Docs/FiveHundred-Example-Usage.md`, `Docs/Cribbage-Example-Usage.md`, `Docs/Pool-Example-Usage.md`.
+
+
+## Texas Hold'em (Alt+F12)
+`HoldemHandRank` (best five of 5-7 cards: category << 20 | five kickers), `HoldemHandName` and `ChooseHoldemAction(AIHoldemFacts)` (fold / check-call / raise-to). See `Docs/Holdem-Example-Usage.md`.

@@ -19,6 +19,7 @@ The **Render Angle** option (Settings > Video, the **first row** of DISPLAY AND 
 ## Getting back to normal
 
 * **Reset Angle button.** While an angle is in use (or has just been chosen), the configuration window shows a **Reset Angle** button at the right of the bottom row. It sets the angle to 0, saves `GameConfig.cfg` and restarts the program, the same way as Restart Game. At angle 0 the button is not shown.
+* **Ctrl+Shift+Alt+R.** A complete reset of the program on any screen: the settings are saved, everything is shut down through the normal exit path (all resources released) and the program starts again from the very beginning.
 * **Ctrl+Shift+Alt+0.** This does the same reset from the keyboard on Windows, Linux and macOS, even with a menu or the configuration window open. It is read straight from the keyboard handler, for when a rotated picture makes the pointer hard to use.
 * Both use `RenderAngleResetAndRestart()` in `GUIConfigWindow.cpp`.
 * By hand: set `"renderAngle": 0` in `GameConfig.cfg`.
@@ -72,8 +73,6 @@ const float mx = p.x * W / float(rc.right - rc.left);
 
 ## Interleave and Render Angle
 
-> **Base engine note:** Interleave (`vectorInterleaveH / V`) is a Vector Demo (games project) option drawn by that project's frame loop. This engine has no Interleave rows or settings; this section describes the games project and is kept for reference.
-
 **Horiz Interleave** and **Vert Interleave** (Video tab, VECTOR SYSTEM) name lines on the **physical monitor**, not on the game canvas:
 
 | Render Angle | Horiz Interleave blacks out ... | Vert Interleave blacks out ... |
@@ -100,3 +99,16 @@ OpenGL (bottom-left origin for both the FBO and the window, v' = 1 - v): angle 1
 
 * OpenGL: the canvas FBO is single-sample. A multisampled default framebuffer (if the pixel format asked for one) no longer smooths the 3D at angles 1 - 3; the vector games' own anti-aliasing is unaffected.
 * A window resized to exactly the swapped size of the previous canvas (OpenGL only) is not seen as a resize until the next size change. This is harmless and extremely unlikely.
+
+## Base resolution (2026-12-07, not compiled yet)
+
+A fixed **1176 x 864** internal resolution for desktop builds, so GPU cost stays flat at 1440p / 4K. It reuses the Render Angle canvas and present pass.
+
+* `RenderAngle::kBaseW` / `kBaseH` = 1176 / 864. `RenderAngle::GetLayout(winW, winH, mode)` returns the canvas size and the picture rectangle (letterbox / pillarbox) inside the window. It is the one place the maths lives.
+* **Window larger than the base in either direction:** the canvas is 1176 x 864 (swapped at 90 / 270). The present pass scales it up into the largest 49:36 rectangle that fits the window, with black bars and a 4-tap bilinear filter. The rectangle is never stretched.
+* **Window at or below the base:** the canvas is the window and the pass is the exact 1:1 copy it always was.
+* **Mode:** renderers keep a *mode* in `m_angle`: bits 0-1 = the angle, bit 2 = base resolution on. `RenderAngle::Mode()` is that value, `Get()` is still the plain angle (0-3) the Video tab shows. Mode 0 still means "no canvas". If a renderer cannot build its canvas it calls `RenderAngle::Disable()`, which turns off both angle and base resolution for that run.
+* **Setting:** `"baseResolution": 1` in `GameConfig.cfg` (default on, 0 = render at the window's size). It is read when the renderer starts, so a change needs a restart. It is not part of the checksum. There is no Video tab row for it yet.
+* **Present shaders** (all baked with the angle; the rectangle is passed as 4 floats): DX11 recompiles its pixel shader when the rectangle changes (window resize only), DX12 uses 4 root constants (b0), Vulkan a fragment push constant, OpenGL the `uRect` uniform (y from the bottom), Metal `setFragmentBytes`. The bilinear filter is 4 `Load` / `texelFetch` calls, so no sampler state is needed.
+* **Pointer:** `WindowToCanvas`, `WindowToCanvasClamped`, `ClientToCanvas` and `RenderAnglePointerToCanvas` (main.cpp) work through fractions of the picture rectangle, so clicks land on the right pixel with bars and rotation together. The pointer is clamped onto the canvas over the black bars.
+* **Known limit (OpenGL):** the canvas is rebuilt when `iOrigWidth` / `iOrigHeight` stop matching the canvas. Resizing a scaled window to exactly 1176 x 864 is not seen as a resize, so the physical size stays stale until the next real resize.

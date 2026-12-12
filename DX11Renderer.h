@@ -311,6 +311,8 @@ public:
     void DrawMyTextStyled(const std::wstring& text, const Vector2& position,
         const MyColor& color, const TextRenderStyle& style) override;
 
+    bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1) override;
+    bool LoadSlotImage(int slot, const std::wstring& assetName) override;
     void DrawTexture(int textureId, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) override;
     void RendererName(std::string sThisName) override;
 
@@ -398,6 +400,7 @@ private:
     ComPtr<ID3D11Texture2D>          m_angleCanvasTex;             // logical frame (portrait at 90 / 270)
     ComPtr<ID3D11ShaderResourceView> m_angleCanvasSRV;
     ComPtr<ID3D11RenderTargetView>   m_anglePresentRTV;            // RTV on the REAL back buffer; released before every ResizeBuffers
+    uint64_t                         m_angleLayoutKey = 0;         // the picture rectangle the present shader was compiled for (base resolution): 0 = unscaled
     ComPtr<ID3D11PixelShader>        m_anglePS;                    // rotate copy (angle baked in by a #define)
     UINT                             m_angleCanvasW = 0, m_angleCanvasH = 0;
     UINT                             m_anglePresentW = 0, m_anglePresentH = 0;

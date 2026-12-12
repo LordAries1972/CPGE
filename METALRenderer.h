@@ -175,6 +175,8 @@ struct MetalBlitQuad
     float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;   // source UV rect
     float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;       // tint (0..1)
     bool  background = false;   // true = replay before 3D, false = replay after overlay
+    bool  warped = false;       // true = corners below (TL, TR, BL, BR) in pixels; the rect is then 0,0,1,1
+    float px[4] = {}, py[4] = {};
 };
 
 // One GPU texture slot — mirrors VulkanTexture (texture + sampler are
@@ -314,6 +316,8 @@ public:
     // Text + textures
     virtual void DrawMyText(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize) override;
     virtual void DrawMyText(const std::wstring& text, const Vector2& position, const Vector2& size, const MyColor& color, const float FontSize) override;
+    bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1) override;
+    bool LoadSlotImage(int slot, const std::wstring& assetName) override;
     virtual void DrawTexture(int textureId, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) override;
     virtual void DrawMyTextCentered(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, float controlWidth, float controlHeight, bool bold = false) override;
     virtual void DrawMyTextWithFont(const std::wstring& text, const Vector2& position, const MyColor& color, const float FontSize, const std::wstring& fontName) override;

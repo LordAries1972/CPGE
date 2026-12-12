@@ -1750,6 +1750,8 @@ void StopMusic() { music.stopPlaylistThread(); }               // stops the musi
 
 Fixed in the same change: `loadFile` now always releases the previous track's player (`cleanup()` only worked once, so the second and later tracks were created on top of a player that was never released), and the end-of-track event no longer reloads the player from inside that player's own callback.
 
+Fixed 2026-12-05 (crash on a track change: access violation in `MMDevApi.dll` / `AUDIOSES.DLL`): every old player is now released through `releasePlayer()`, which calls `IMFPMediaPlayer::Shutdown()` before the last release. A bare release left the old track's media session and WASAPI audio client running orphaned on Media Foundation threads. `setVolume()` (called from the main thread and the fade threads) works on a counted snapshot of the player taken under a mutex, so a track switch can no longer free it mid-call, and `applyPlayMusic()` from another thread is only recorded and then applied on the playlist thread. The thread now ends with `Shutdown()` + `MFShutdown()`.
+
 ## Conclusion
 
 The SoundManager class provides a robust, professional-grade audio system suitable for games and real-time applications. Its DirectSound foundation ensures stability and performance, while advanced features like priority queuing, fade effects, and cooldown management provide the flexibility needed for complex audio scenarios.
@@ -1795,3 +1797,6 @@ On Linux and Android, `SoundManager` streams through miniaudio v0.11.26 (vendore
 ## Platform-directive re-guard (24 November 2026)
 
 The miniaudio backend in `SoundManager::Initialize()` / `RegisterBankSound()` was sitting in a bare `#else` (the unguarded default branch), which would not compile on macOS/iOS. It is now explicitly `#elif defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)`, with the Windows DirectSound backend under `#if defined(PLATFORM_WINDOWS)` and the disabled-stub fallback kept as `#else`. The debug-log message for the backend is guarded the same way, and other platforms now get an explicit "unsupported" message instead of silence. No behaviour change on any platform.
+
+## One voice at a time (2026-12-03, uncompiled)
+main.cpp's bank wrappers enforce a rule for EVERY game: only one VOCAL (a spoken line) may sound at once. `SfxInit` marks a bank entry as a vocal when its file name contains `_vo_`, starts with `vo-` / `vo_`, or contains `voice`. `PlaySfx` asks `SfxVocalGate(id, rate)`: while another vocal is still speaking the new line is DISCARDED (never queued, because the moment would have passed); otherwise it plays and the gate stays shut for its length. The length is read once from the WAV header (`SfxWavSeconds`: the `fmt ` byte rate and the `data` size), capped by the entry's `maxMs`, divided by the playback rate, plus 60 ms; an unreadable header counts as 2 s. Non-vocal effects are never held.

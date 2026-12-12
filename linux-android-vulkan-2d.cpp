@@ -22,6 +22,7 @@
 // -------------------------------------------------------------------------------------------------------------
 #define NOMINMAX
 #include "Includes.h"
+#include "LoadingScreen.h"
 #if defined(PLATFORM_ANDROID)
     #include "android-vulkan-render.h"
 #else
@@ -360,6 +361,39 @@ void VulkanRenderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
     Blit2DObjectToSizeWithAlpha(iIndex, iX, iY, static_cast<int>(m_textures2D[idx].width), static_cast<int>(m_textures2D[idx].height), 1.0f);
 }
 
+// Perspective texture quad: a 4 x 4 grid of cells whose corners follow the projective map.
+bool VulkanRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_textures2D[textureId].isValid) return false;
+    constexpr int kN = 4;
+    VkVertex2D* v = Add2DVertices(textureId, kN * kN * 6);
+    if (!v) return false;
+    const VkVertex2D base = Colour2DVertex(MyColor(255, 255, 255, 255));
+    float m[8];
+    QuadHomography(quad, m);
+    auto put = [&](float s, float t)
+    {
+        const float w = m[6] * s + m[7] * t + 1.0f;
+        *v = base; v->x = (m[0] * s + m[1] * t + m[2]) / w; v->y = (m[3] * s + m[4] * t + m[5]) / w;
+        v->u = u0 + (u1 - u0) * s; v->v = v0 + (v1 - v0) * t; ++v;
+    };
+    for (int j = 0; j < kN; ++j)
+        for (int i = 0; i < kN; ++i)
+        {
+            const float s0 = static_cast<float>(i) / kN, s1 = static_cast<float>(i + 1) / kN;
+            const float t0 = static_cast<float>(j) / kN, t1 = static_cast<float>(j + 1) / kN;
+            put(s0, t0); put(s1, t0); put(s1, t1); put(s0, t0); put(s1, t1); put(s0, t1);
+        }
+    return true;
+}
+
+bool VulkanRenderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    if (slot < 0 || slot >= MAX_TEXTURE_BUFFERS) return false;
+    if (m_device != VK_NULL_HANDLE && m_textures2D[slot].isValid) vkDeviceWaitIdle(m_device);   // frames in flight may still use it
+    return LoadTexture(slot, assetName, true);                      // Vulkan prefixes AssetsDir itself
+}
+
 void VulkanRenderer::DrawTexture(int textureId, const Vector2& position, const Vector2& size,
                                  const MyColor& tintColor, bool is2D)
 {
@@ -438,6 +472,7 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
     m_drawToBackground = titleLoaded;                   // title-screen particles sit behind the 3D models
     try { fxManager.Render2D(); } catch (...) {}        // intentional silent swallow (per-frame path)
     m_drawToBackground = false;
+    LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight, true);   // loading.png + animation (only while loading)
     if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
     m_2dClipDepth = 0;                                  // the GUI starts unclipped
     try { guiManager.Render(); } catch (...) {}         // intentional silent swallow (per-frame path)

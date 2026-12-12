@@ -656,6 +656,14 @@ int MyHighScores::Insert(int game, int score, int wave, const char* name, bool d
     if (score <= 0) return -1;
     const int m = ModeOf(game, (mode < 0) ? 0 : mode);
     Entry* t = m_top[Clamp(game)][m];
+    if (TableScoped(game))                                 // one top 5 per table: `wave` is the table number
+    {
+        const int table = wave < 1 ? 1 : wave;
+        size_t i = 0;
+        while (i < m_scoped.size() && (m_scoped[i].table != table || m_scoped[i].mode != m)) ++i;
+        if (i == m_scoped.size()) { m_scoped.emplace_back(); m_scoped[i].table = table; m_scoped[i].mode = m; }
+        t = m_scoped[i].entries;
+    }
     int pos = kTopCount;
     const bool timed = TimeRanked(game, m);
     while (pos > 0 && Beats(score, seconds, t[pos - 1], timed)) --pos;     // ranked by score (or by time survived); equal results keep their seniority
@@ -679,6 +687,8 @@ bool MyHighScores::RecordingReferenced(uint64_t id) const
     if (!id) return false;
     if (m_pending && m_pendingReplay == id) return true;
     for (const auto& modes : m_top) for (const auto& table : modes) for (const Entry& entry : table)
+        if (entry.score > 0 && entry.replay == id) return true;
+    for (const ScopedTable& table : m_scoped) for (const Entry& entry : table.entries)
         if (entry.score > 0 && entry.replay == id) return true;
     for (const auto& game : m_times) for (const auto& table : game) for (const Entry& entry : table.entries)
         if (entry.raceSeconds > 0.0 && entry.replay == id) return true;
@@ -727,6 +737,12 @@ bool MyHighScores::RemoveInvalidRecording(uint64_t id)
         for (int r = 0; r < kTopCount; ++r) { if (table[r].score > 0 && table[r].replay == id) { removed = true; continue; } if (w != r) table[w] = table[r]; ++w; }
         for (; w < kTopCount; ++w) table[w] = Entry();
     }
+    for (ScopedTable& table : m_scoped)
+    {
+        int w = 0;
+        for (int r = 0; r < kTopCount; ++r) { if (table.entries[r].score > 0 && table.entries[r].replay == id) { removed = true; continue; } if (w != r) table.entries[w] = table.entries[r]; ++w; }
+        for (; w < kTopCount; ++w) table.entries[w] = Entry();
+    }
     for (auto& game : m_times) for (auto& table : game)
     {
         int w = 0;
@@ -747,6 +763,7 @@ void MyHighScores::ValidateRecordings()
     if (!std::filesystem::is_directory(directory, error) || error) return;
     std::unordered_set<uint64_t> ids;
     for (const auto& modes : m_top) for (const auto& table : modes) for (const Entry& entry : table) if (entry.score > 0 && entry.replay) ids.insert(entry.replay);
+    for (const ScopedTable& table : m_scoped) for (const Entry& entry : table.entries) if (entry.score > 0 && entry.replay) ids.insert(entry.replay);
     for (const auto& game : m_times) for (const auto& table : game) for (const Entry& entry : table.entries) if (entry.raceSeconds > 0.0 && entry.replay) ids.insert(entry.replay);
     for (const uint64_t id : ids)
     {
@@ -773,6 +790,7 @@ void MyHighScores::ClearRecording(uint64_t id)
 {
     if (!id) return;
     for (auto& modes : m_top) for (auto& table : modes) for (Entry& entry : table) if (entry.replay == id) entry.replay = 0;
+    for (ScopedTable& table : m_scoped) for (Entry& entry : table.entries) if (entry.replay == id) entry.replay = 0;
     for (auto& game : m_times) for (auto& table : game) for (Entry& entry : table.entries) if (entry.replay == id) entry.replay = 0;
     for (auto& modes : m_demoBest) for (Entry& entry : modes) if (entry.replay == id) entry.replay = 0;
     if (m_pendingReplay == id) m_pendingReplay = 0;
@@ -799,6 +817,7 @@ void MyHighScores::PruneRecordings() const
     // file. Startup cleanup remains linear in retained entries and files.
     std::unordered_set<uint64_t> retained;
     for (const auto& modes : m_top) for (const auto& table : modes) for (const Entry& entry : table) if (entry.replay) retained.insert(entry.replay);
+    for (const ScopedTable& table : m_scoped) for (const Entry& entry : table.entries) if (entry.replay) retained.insert(entry.replay);
     for (const auto& game : m_times) for (const auto& table : game) for (const Entry& entry : table.entries) if (entry.replay) retained.insert(entry.replay);
     if (m_runReplay) retained.insert(m_runReplay);
     if (m_pending && m_pendingReplay) retained.insert(m_pendingReplay);
@@ -976,6 +995,9 @@ void MyHighScores::Flush()
                 const Entry& e = m_top[g][m][r];
                 if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << e.name << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << '\n';
             }
+            if (TableScoped(g))                            // same record format, one top 5 per table (Load files each by its wave)
+                for (const ScopedTable& table : m_scoped) if (table.mode == m)
+                    for (const Entry& e : table.entries) if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << e.name << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << '\n';
             if (m_bestWave[g][m] > 1) out << "W " << g << ' ' << m_bestWave[g][m] << ' ' << m << '\n';
         }
         for (const auto& table : m_times[g]) for (const Entry& entry : table.entries) if (entry.raceSeconds > 0)
@@ -993,7 +1015,7 @@ void MyHighScores::SubmitName(const char* name)
     if (m_lastRank >= 0)
     {
         m_dirty = true;
-        const Entry& e = m_top[Clamp(m_active)][m_lastMode][m_lastRank];
+        const Entry& e = Slots(m_active, m_lastMode, m_pendingWave)[m_lastRank];
         for (int i = 0; i <= kNameLen; ++i) m_lastName[i] = e.name[i];     // remembered for abandoned runs
     }
     Flush();

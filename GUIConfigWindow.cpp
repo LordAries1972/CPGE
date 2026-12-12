@@ -314,6 +314,24 @@ void RenderAngleResetAndRestart()
 }
 
 // ---------------------------------------------------------------------------
+// FullResetAndRestart - Ctrl+Shift+Alt+R (main-gaming-funcs.cpp): a complete reset.  The current settings are saved, a delayed relaunch of the
+// configured renderer's executable is started (it waits until this process has finished, so the single-instance lock, window and config file are
+// free), and then the normal shutdown path runs - the same one the window's close button takes - which releases every resource (threads, audio,
+// renderer, GPU objects, files).  The new process starts again from the very entry point (main / WinMain) of the platform.
+// ---------------------------------------------------------------------------
+void FullResetAndRestart()
+{
+    config.saveConfig();
+    SpawnRelaunchForConfiguredRenderer();                                       // BEFORE closing: it must outlive this process
+    threadManager.threadVars.bIsShuttingDown.store(true);
+#if defined(PLATFORM_WINDOWS)
+    PostMessage(hwnd, WM_CLOSE, 0, 0);
+#else
+    g_cpgeQuitRequested.store(true);                                            // Linux / macOS: the main loop exits on the quit flag
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Render Angle CONFIRMATION (Video tab).  A new angle is applied at once; the user then has 5 s to look at it undisturbed, after which a
 // 30 s countdown asks "Keep this angle?" (Keep / Revert, in the row under the slider).  No answer = the last confirmed angle comes back,
 // like a desktop display-settings change, so a picture that cannot be read or used always recovers by itself.
@@ -433,11 +451,11 @@ void GUIManager::CreateConfigWindow()
     // RAISE kVideoRows WITH EVERY NEW VIDEO ROW: it sets how far the tab scrolls, so rows past it exist but can never be scrolled into view
     // (Horiz / Vert Interleave, rows 46 and 47, were unreachable until this was raised from 45).
     // +1 for "Render Angle" (desktop builds only; on mobile the extra row just leaves a little blank space at the end of the scroll).
-    constexpr int kVideoRows = 46, kVideoGroups = 10;      // (+1: the Render Angle confirm row; master has no Auto FOV / Interleave rows)
+    constexpr int kVideoRows = 46, kVideoGroups = 10;      // (+1: the Render Angle confirm row)
     // Starting estimates only: once every tab is built, MeasureTabContent (below, before the scrollbar callbacks) raises each one to the
     // real bottom of that tab's last control, so a row added without updating these counts can never be scrolled out of reach again.
     auto tabContentH = std::make_shared<std::array<float, 5>>(std::array<float, 5>{
-        10.0f + 6.0f  * 32.0f,   // Tab 0: Game Play - debug, 4 AI rows, Enable Recording (mobile / Apple only) (6)
+        10.0f + 6.0f  * 32.0f,   // Tab 0: Game Play - debug, 4 AI rows, Enable Recording (6)
         10.0f + 8.0f  * 32.0f,   // Tab 1: 4 vols + music + TTS + TTSvol + mic (8)
         10.0f + kVideoRows * 32.0f + kVideoGroups * 32.0f + (kVideoGroups - 1) * kSepGap + 4.0f,   // Tab 2: 46 option rows + 10 group title rows + the gaps between the groups
         10.0f + 6.0f  * 32.0f,   // Tab 3: zoom/move/maxP/minP/joystick/joystick-rot (6)
@@ -875,15 +893,12 @@ void GUIManager::CreateConfigWindow()
         addTogSlider("t0_airun", y, L"15 Second Restart Countdown:", config.myConfig.aiRestartCountdown, false, 0,
             [](bool on) { config.myConfig.aiRestartCountdown = on; });
         y += ROW;
-        // Video recording master enable (from the master CPGE Metal port): OFF hides the Game Menu recording entry and makes HOME a
-        // no-op; ON arms the menu / HOME toggle under the 60 fps gate.  Writes config.myConfig live, persisted by the existing Save path.
-        // Mobile / Apple only (RecordingGate::kMobileRecordingLimits): on Windows / Linux recording is always available, so the row is not shown there.
-        #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-            addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
-                [](bool on) { config.myConfig.enableRecording = on; });
-            y += ROW;
-        #endif
-
+        // Recording master enable, ALL platforms: OFF records no runs and the high-score tables offer no play-back.  On mobile / Apple
+        // (RecordingGate::kMobileRecordingLimits) it also hides the Game Menu recording entry and makes HOME a no-op; on Windows / Linux the manual
+        // HOME recording stays available.  Writes config.myConfig live, persisted by the existing Save path.
+        addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
+            [](bool on) { config.myConfig.enableRecording = on; });
+        y += ROW;
     }
 
     // ===================================================================
@@ -1870,7 +1885,7 @@ void GUIManager::CreateConfigWindow()
     // 0 (normal), saves and restarts, so the original display can always be restored in one click.  The same reset is on the keyboard
     // as Ctrl+Shift+Alt+0 (main.cpp) for when the pointer cannot reach this button.
 #if CPGE_RENDER_ANGLE_SUPPORTED
-    if (RenderAngle::Active() || config.myConfig.renderAngle != 0)
+    if (RenderAngle::Get() != 0 || config.myConfig.renderAngle != 0)
     {
         addButton("btn_angle0", WX + 500.0f, BTM_Y, 110.0f, 34.0f, L"Reset Angle", 13.0f, true,
             [this, WIN_NAME]() {

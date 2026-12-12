@@ -1092,11 +1092,15 @@ void SoundManager::RegisterBankSoundsAsync(std::vector<BankSoundDef> defs) {
     WaitForBankLoad();                                          // one batch at a time: a second call queues behind the first
     if (defs.empty() || m_cleanupDone) return;
     m_bankAbort = false;
+    m_bankDone = 0;
+    m_bankTotal = static_cast<int>(defs.size());                // set before the worker starts, so a poller never sees a stale total
     m_bankLoading = true;
     m_bankLoader = std::thread([this, list = std::move(defs)]() {
         for (const BankSoundDef& d : list) {
             if (m_bankAbort) break;                             // shutting down: abandon the rest
+            { std::lock_guard<std::mutex> lk(m_bankCurMx); m_bankCur = d.file; }   // publish the file name for the loading screen
             RegisterBankSound(d.slot, d.file, d.voices, d.minGapMs, d.maxPlayMs, d.gain);   // locks the bank only to publish each finished sound
+            m_bankDone.fetch_add(1, std::memory_order_release); // a missing file counts too: the bar must still reach the end
         }
         m_bankLoading.store(false, std::memory_order_release);
     });

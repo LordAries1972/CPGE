@@ -411,6 +411,7 @@ NOTE:   Becareful to not alter the order of the includes or directive conditiona
     #include <mmsystem.h>
 #endif // PLATFORM_WINDOWS
 #include <mutex>                                     // For std::mutex
+#include "LoadTrack.h"                                // Loading-screen registry of every file brought into memory
 #include <queue>                                        // For std::priority_queue
 #include <functional>                                   // For std::function and lambda support
 #include <array>                                        // For std::array<uint32_t, 256>
@@ -517,20 +518,23 @@ NOTE:   Becareful to not alter the order of the includes or directive conditiona
     }
     inline XMMATRIX XMMatrixRotationX(float a) {
         XMMATRIX m;
-        m.m[1][1] = cosf(a); m.m[1][2] = sinf(a);
-        m.m[2][1] = -sinf(a); m.m[2][2] = cosf(a);
+        const float c = cosf(a), s = sinf(a);                    // evaluate each trig function once, not twice
+        m.m[1][1] = c; m.m[1][2] = s;
+        m.m[2][1] = -s; m.m[2][2] = c;
         return m;
     }
     inline XMMATRIX XMMatrixRotationY(float a) {
         XMMATRIX m;
-        m.m[0][0] = cosf(a); m.m[0][2] = -sinf(a);
-        m.m[2][0] = sinf(a); m.m[2][2] = cosf(a);
+        const float c = cosf(a), s = sinf(a);
+        m.m[0][0] = c; m.m[0][2] = -s;
+        m.m[2][0] = s; m.m[2][2] = c;
         return m;
     }
     inline XMMATRIX XMMatrixRotationZ(float a) {
         XMMATRIX m;
-        m.m[0][0] = cosf(a); m.m[0][1] = sinf(a);
-        m.m[1][0] = -sinf(a); m.m[1][1] = cosf(a);
+        const float c = cosf(a), s = sinf(a);
+        m.m[0][0] = c; m.m[0][1] = s;
+        m.m[1][0] = -s; m.m[1][1] = c;
         return m;
     }
     inline XMMATRIX XMMatrixMultiply(const XMMATRIX& a, const XMMATRIX& b) {

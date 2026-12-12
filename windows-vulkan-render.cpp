@@ -9,6 +9,7 @@
 // -------------------------------------------------------------------------------------------------------------
 #define NOMINMAX
 #include "Includes.h"
+#include "LoadingScreen.h"
 #include "SystemInfo.h"
 #include "windows-vulkan-render.h"
 #include "VectorAA.h"                        // the Video settings' Anti-Aliasing helpers used by the 2D overlay fills
@@ -281,6 +282,38 @@ void VulkanRenderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
                                     static_cast<float>(iY) + sz.height);
     rt->DrawBitmap(bitmap.Get(), dest, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                    D2D1::RectF(0.0f, 0.0f, sz.width, sz.height));
+}
+
+// Perspective texture quad (Direct2D 1.1): the bitmap part is drawn into a square which a projective
+// transform maps onto the screen quad.
+bool VulkanRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_d2dTextures[textureId]) return false;
+    ComPtr<ID2D1DeviceContext> dc;
+    if (!m_d2dRenderTarget || FAILED(m_d2dRenderTarget.As(&dc))) return false;
+    float m[8];
+    QuadHomography(quad, m);
+    constexpr float kS = 256.0f;                                    // size of the intermediate square
+    D2D1_MATRIX_4X4_F p = {};
+    p._11 = m[0] / kS; p._12 = m[3] / kS; p._14 = m[6] / kS;
+    p._21 = m[1] / kS; p._22 = m[4] / kS; p._24 = m[7] / kS;
+    p._33 = 1.0f;
+    p._41 = m[2];      p._42 = m[5];      p._44 = 1.0f;
+    const D2D1_SIZE_F sz = m_d2dTextures[textureId]->GetSize();
+    const D2D1_RECT_F dst = D2D1::RectF(0.0f, 0.0f, kS, kS);
+    const D2D1_RECT_F src = D2D1::RectF(u0 * sz.width, v0 * sz.height, u1 * sz.width, v1 * sz.height);
+    const D2D1_ANTIALIAS_MODE aa = dc->GetAntialiasMode();
+    dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);              // no hairline seams between neighbouring tiles
+    dc->DrawBitmap(m_d2dTextures[textureId].Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, &p);
+    dc->SetAntialiasMode(aa);
+    return true;
+}
+
+bool VulkanRenderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    if (slot < 0 || slot >= MAX_TEXTURE_BUFFERS) return false;
+    if (m_device != VK_NULL_HANDLE && m_textures2D[slot].isValid) vkDeviceWaitIdle(m_device);   // frames in flight may still use it
+    return LoadTexture(slot, assetName, true);                      // Vulkan prefixes AssetsDir itself
 }
 
 void VulkanRenderer::DrawTexture(int textureId, const Vector2& position, const Vector2& size,
@@ -1568,6 +1601,7 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
 
         // Optional app-supplied 2D overlay (e.g. a game drawing its vector graphics with MyVectorRender, see VectorRender.h); no-op when unset.
         if (gameplayPlaybackActive) RenderIntroMovie();
+        LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight);      // animated loading scene (only while loading)
         if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
 
         // FPS / debug overlay
@@ -1849,14 +1883,6 @@ inline void VulkanRenderer::RenderIntroMovie()
         });
     }
 
-}
-
-// Queued 2D blits are a Linux feature; Windows draws them through the Direct2D overlay
-// (its GPU shape queue is replayed directly by the render frame).
-void VulkanRenderer::ReplayQueued2DBlits(VkCommandBuffer cmd, bool background)
-{
-    (void)cmd;
-    (void)background;
 }
 
 #endif // __USE_VULKAN__

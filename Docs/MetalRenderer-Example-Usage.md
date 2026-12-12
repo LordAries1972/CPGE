@@ -221,6 +221,6 @@ the three Metal TUs** (`clang++ -std=c++17 -fsyntax-only -fblocks
 check is never presented as a Mac build, and a VM pass is never presented
 as a Windows pass.
 
-## Render Angle (2026-12-03, uncompiled)
+## Render Angle (03-12-2026)
 
 With Settings > Video > Render Angle at 90 / 180 / 270 (desktop only), the Metal renderer draws the whole frame into an off-screen canvas and turns it into the window with one full-screen pass just before capture and present. At 90 / 270 `iOrigWidth` / `iOrigHeight` report the canvas size, which is portrait. At 0 nothing extra exists. See [RenderAngle-Example-Usage.md](RenderAngle-Example-Usage.md) for the design, the resize handling, pointer mapping and the interleave swap.

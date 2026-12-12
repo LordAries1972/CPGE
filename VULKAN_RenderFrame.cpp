@@ -930,7 +930,7 @@ void VulkanRenderer::RenderFrame()
                 fd.pendingFreeSets.clear();
             }
 
-            if (m_angle != RenderAngle::Get()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
+            if (m_angle != RenderAngle::Mode()) ApplyRenderAngleChange();   // Render Angle chosen live in the Video tab (preview / Close restores)
             RenderAngle::SetShown(m_angle);                                // the angle on screen now: the pointer mapping follows it
 
             uint32_t imageIndex = 0;

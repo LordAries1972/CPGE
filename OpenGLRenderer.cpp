@@ -1456,6 +1456,7 @@ void OpenGLRenderer::CleanupTextures()
 // ─────────────────────────────────────────────────────────────────────────────
 bool OpenGLRenderer::LoadTexture(int textureId, const std::wstring& filename, bool is2D)
 {
+    LoadTrack::Note(is2D ? LoadTrack::kImage2D : LoadTrack::kTexture3D, filename);   // loading-screen registry
     // Bounds check before any array access
     if (is2D  && (textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS))    return false;
     if (!is2D && (textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS_3D)) return false;
@@ -2142,6 +2143,37 @@ void OpenGLRenderer::DrawCornerCut(float startX, float startY, float endX, float
 // ─────────────────────────────────────────────────────────────────────────────
 // DrawTexture
 // ─────────────────────────────────────────────────────────────────────────────
+// Perspective texture quad: a 4 x 4 grid of cells whose corners follow the projective map.
+bool OpenGLRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
+{
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_2dTextures[textureId].isLoaded) return false;
+    constexpr int kN = 4;
+    Batch2DKey(m_2dTextures[textureId].textureID, false);
+    Batch2DReserve(kN * kN * 6);
+    float m[8];
+    QuadHomography(quad, m);
+    auto put = [&](float s, float t)
+    {
+        const float w = m[6] * s + m[7] * t + 1.0f;
+        m_b2dTris.push_back({ (m[0] * s + m[1] * t + m[2]) / w, (m[3] * s + m[4] * t + m[5]) / w,
+                              u0 + (u1 - u0) * s, v0 + (v1 - v0) * t, 0xFFFFFFFFu });
+    };
+    for (int j = 0; j < kN; ++j)
+        for (int i = 0; i < kN; ++i)
+        {
+            const float s0 = static_cast<float>(i) / kN, s1 = static_cast<float>(i + 1) / kN;
+            const float t0 = static_cast<float>(j) / kN, t1 = static_cast<float>(j + 1) / kN;
+            put(s0, t0); put(s1, t0); put(s1, t1); put(s0, t0); put(s1, t1); put(s0, t1);
+        }
+    return true;
+}
+
+bool OpenGLRenderer::LoadSlotImage(int slot, const std::wstring& assetName)
+{
+    const std::filesystem::path file = AssetsDir / assetName;
+    return LoadTexture(slot, file.wstring(), true);
+}
+
 void OpenGLRenderer::DrawTexture(int textureId, const Vector2& position, const Vector2& size,
                                   const MyColor& tintColor, bool is2D)
 {

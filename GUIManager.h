@@ -177,6 +177,7 @@ struct VectorWindowParams {
     VectorWindowType type = VectorWindowType::Standard;
     float intensity = -1.0f;                                               // background strength 0..1; negative = the type's default
     float cornerRadius = -1.0f;                                            // corner radius in pixels; negative = proportional to the window's size (small panels want a small one)
+    bool noLamps = false;                                                  // Hud type: leave out the three pulsing status lamps by the inner left corner (they overlap a game's own HUD text)
     bool lite = false;                                                     // PERFORMANCE: a cheap in-game variant (about 1/3 of the draw calls): no drop shadows, a sparse background, single-pass frame lines, no inner rim.  For panels redrawn every frame at small size (cockpit screens)
     float bodyAlpha = 1.0f;                                               // opacity of the glass body and its shadows, 0..1 (1 = the normal solid panel; lower lets the game show through, e.g. an in-game HUD panel)
     bool  showTab = true;                                                  // the tab with the chasing lights on top (never on a Dialog)
