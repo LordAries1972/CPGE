@@ -53,7 +53,8 @@ uniform samplerCube     sceneProbe;         // t10: renderer-owned scene reflect
 uniform sampler2DArray  planarMap;          // t11: planar mirror renders, one layer per reflection plane (see Lights.h)
 
 #define MAX_LIGHTS        8
-#define MAX_GLOBAL_LIGHTS 8
+#define MAX_GLOBAL_LIGHTS 409
+#define SHADOW_LIGHT_SLOTS 409                  // ShadowBuffer layout: fixed, never trimmed
 #define PI 3.14159265359
 
 // ── ConstantBuffer (binding 0) ───────────────────────────────────────────────
@@ -166,7 +167,7 @@ layout(std140, binding = 5) uniform EnvBuffer
 };
 
 // ── ShadowBuffer (binding 6) ─────────────────────────────────────────────────
-// MUST match ShadowBufferData in Lights.h (2368 bytes, std140).
+// MUST match ShadowBufferData in Lights.h (2240 + 16 * MAX_GLOBAL_LIGHTS bytes, std140).
 #define MAX_LOCAL_SHADOW_SLICES 32
 #define SHADOW_KIND_NONE        0
 #define SHADOW_KIND_DIRECTIONAL 1
@@ -181,7 +182,7 @@ layout(std140, binding = 6) uniform ShadowBuffer
     float useShadowMap;                             // 1.0 = directional map at t8 is active
     float shadowMapSize;                            // Directional map resolution for PCF texel offset
     mat4  localViewProj[MAX_LOCAL_SHADOW_SLICES];   // Spot slices + point cube faces (+X -X +Y -Y +Z -Z)
-    ivec4 lightShadowInfo[MAX_GLOBAL_LIGHTS];       // Per global light: x = SHADOW_KIND_*, y = first slice
+    ivec4 lightShadowInfo[SHADOW_LIGHT_SLOTS];       // Per global light: x = SHADOW_KIND_*, y = first slice
     float localBias;                                // Spot / point depth bias
     float useLocalShadows;                          // 1.0 = t9 array holds valid slices
     float localMapSize;                             // Slice resolution for PCF texel offset

@@ -41,7 +41,7 @@ namespace MyVR
 {
     // ---- fixed capacities: everything is preallocated so the render loop never allocates ----------------------------------------
     constexpr int   kMaxPolyVerts   = 32;            // widest face a mesh may have (a 32-gon disc)
-    constexpr int   kMaxPolys       = 32768;         // visible faces per frame; anything past this is silently DROPPED (the last submitted goes missing)
+    constexpr int   kMaxPolys       = 49152;         // visible faces per frame; anything past this is silently DROPPED (the last submitted goes missing)
     constexpr int   kMaxMeshVerts   = 10300;         // the densest planet mesh (subdiv 5 = 10242 vertices) fits
     constexpr float kLodCullPx      = 1.2f;          // objects that project smaller than this (radius, pixels) are skipped
     constexpr float kLodBillboardPx = 6.0f;          // ... smaller than this become a single hexagon
@@ -231,12 +231,20 @@ namespace MyVR
         int StatCulled() const  { return m_statCulled; }
         size_t QueuedPolys() const { return m_polys.size(); }
 
+        // ---- geometry capture ---------------------------------------------------------------------------------------------------
+        // While set, SubmitMesh / SubmitWorldPoly hand their WORLD-space polygons (base colour, no lighting, no culling) to fn
+        // instead of queuing them: a vector scene can then be rebuilt as true 3D models.  Pass nullptr to stop.
+        using CaptureFn = void (*)(void* user, const MyVector* pts, int n, const MyColor& color);
+        void SetCapture(CaptureFn fn, void* user) { m_capture = fn; m_captureUser = user; }
+
     private:
         MyVectorRender() = default;
         bool PolyVisible(const Vector2* p, int n) const;     // rejects offscreen and sub-pixel polygons
         void PushPoly(const Vector2* p, int n, const MyColor& c, float depth);
 
         FrameState            m_f;
+        CaptureFn             m_capture = nullptr;       // see SetCapture
+        void*                 m_captureUser = nullptr;
         Quality               m_vq;
         TerrainShadowCtx      m_tshadow;
         std::vector<Poly>     m_polys;
@@ -330,7 +338,7 @@ namespace MyVectorText
     // Animated banner: letters drop in one after another, then bob, swing about their vertical axis, pulse and flicker like a vector monitor.
     // Each stroke is drawn three times (wide dim glow, body colour, thin white-hot core).
     //   cx, cy = centre of the whole word, h = letter height, time = running clock, age = seconds since the banner first appeared.
-    void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h, const MyColor& col, float time, float age);
+    void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h, const MyColor& col, float time, float age, float maxWidth = 0.0f);   // maxWidth > 0 shrinks the line to fit
 
     // 7-segment number built from stroke quads, swaying in 3D.  `digits` columns (leading zeros are dimmed), pop 0..1 enlarges it when points score.
     void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h, const MyColor& col, float time, float pop);

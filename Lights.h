@@ -39,7 +39,13 @@ enum class LightAnimMode : int
 // LightBuffer - Matches layout in ModelPShader.hlsl (register b1)
 //=============================================================================================================
 constexpr int MAX_LIGHTS = 8;                                     // This must match the Pixel Shader
-constexpr int MAX_GLOBAL_LIGHTS = 8;                              // This must match the Pixel Shader
+// GLOBAL (scene) LIGHT CEILING: 409 on every platform.  The lights live in one constant/uniform buffer of 16 + 160 * N
+// bytes, and a DirectX constant buffer stops at 64 KB.  Shaders loop only over the live count, so unused room costs nothing.
+// OpenGL and Vulkan devices may allow smaller uniform blocks (16 KB, so 102 lights, is all they guarantee): those
+// renderers report the device limit to LightsManager, which shrinks the shader's array before it is compiled.
+// Each shader repeats the number as MAX_GLOBAL_LIGHTS: ModelPixel.hlsl, DX12NativeModelPixel.hlsl, ModelPixel.glsl,
+// ModelPixel.metal and the inline fragment shader in VULKAN_Renderer.cpp.  Change them together.
+constexpr int MAX_GLOBAL_LIGHTS = 409;
 
 //=============================================================================================================
 // Corrected LightStruct - 160 bytes total (Matches ModelPixel.hlsl LightStruct)
@@ -93,9 +99,16 @@ struct alignas(16) LightBuffer
 struct alignas(16) GlobalLightBuffer
 {
     int numLights;
-    float padding[3];                           // Padding to 16-byte alignment
+    // Always 0.  The HLSL shaders add it to the light index: an index the compiler cannot trace keeps fxc from walking
+    // all MAX_GLOBAL_LIGHTS array slots (over 3 minutes to compile without it, 8 seconds with it).
+    int indexBase;
+    float padding[2];                           // Padding to 16-byte alignment
     LightStruct lights[MAX_GLOBAL_LIGHTS];
 };
+static_assert(sizeof(LightStruct) == 160, "LightStruct must match the 160 byte shader layout");
+static_assert(sizeof(GlobalLightBuffer) <= 65536, "GlobalLightBuffer exceeds the 64 KB constant buffer limit");
+// Bytes a renderer has to upload for `count` live lights (the shaders never read past them).
+inline size_t GlobalLightBytes(int count) { return 16u + static_cast<size_t>(count) * sizeof(LightStruct); }
 
 //=============================================================================
 // Shadow Mapping - shared by all renderers (DX11 / DX12 / OpenGL / Vulkan)
@@ -136,7 +149,7 @@ enum class ShadowKind : int
 
 // GPU layout of cbuffer ShadowBuffer : register(b6) / layout(std140, binding=6).
 // MUST match ModelPixel.hlsl, DX12NativeModelPixel.hlsl, ModelPixel.glsl and the
-// Vulkan inline 3D fragment shader exactly.  2368 bytes.
+// Vulkan inline 3D fragment shader exactly.  2240 + 16 * MAX_GLOBAL_LIGHTS bytes.
 // displayBrightness / displayContrast ride along in b6 because every renderer uploads it
 // every frame (even with shadows off); the model pixel shaders apply them to the final colour.
 struct alignas(16) ShadowBufferData
@@ -159,7 +172,7 @@ struct alignas(16) ShadowBufferData
     float planarParams[4];                                  // x = planar reflection scale (0 = off), y = distortion, z/w = 1/screen width, 1/screen height
     float planarPlanes[4][4];                               // Per planar slice: xyz = plane normal (faces the viewer), w = plane constant d (dot(n,p)+d = 0)
 };
-static_assert(sizeof(ShadowBufferData) == 2368, "ShadowBufferData must be 2368 bytes to match the shader ShadowBuffer layout");
+static_assert(sizeof(ShadowBufferData) == 2240 + MAX_GLOBAL_LIGHTS * 16, "ShadowBufferData size must to match the shader ShadowBuffer layout");
 
 // One depth-only render target for the shadow pass.
 struct ShadowView
@@ -525,7 +538,23 @@ public:
     void RemoveLight(const std::wstring& name);
     void AnimateLights(float deltaTime);
     int  GetLightCount();
+    // ---- the device's global light limit (OpenGL / Vulkan; DirectX and Metal always take MAX_GLOBAL_LIGHTS) ----
+    static void SetUniformBlockLimit(uint64_t blockBytes);         // GL_MAX_UNIFORM_BLOCK_SIZE / maxUniformBufferRange
+    static int  DeviceLightLimit();                                // lights the shaders were built for
+    static void ApplyDeviceLightLimit(std::string& shaderSource);  // rewrites the MAX_GLOBAL_LIGHTS #define before compiling
+
     void ClearLights();                                            // Remove all lights — call at the start of each scene load
+
+    // ---- ready-made 3D-pipeline lights for any scene (they create or replace by name, so call them every frame to animate) ----
+    // A shadowed warm key light, a cool fill and an orange rim light, all directional: "<prefix>.key", ".fill" and ".rim".
+    // `scale` multiplies every light's intensity AND ambient together (1.0 = the original rig); a scene that also adds
+    // its own spot lights (e.g. Classic Pinball's head/panel spots) can pass a lower scale so the combined result does
+    // not overexpose and wash out the key light's shadow.
+    void SetStudioRig(const std::wstring& prefix, float scale = 1.0f);
+    // A coloured spot light at `pos` shining along `dir` (world space, any length).  inner/outer are cone angles in radians;
+    // the shader attenuates by 1/(1 + distance^falloff), so a falloff below 1 gives a pool that visibly reaches the surface.
+    void SetSpotLight(const std::wstring& name, const MyVector& pos, const MyVector& dir, const MyColor& color,
+                      float intensity, float range, float inner, float outer, float falloff);
 
     std::vector<LightStruct> GetAllLights();
 

@@ -719,3 +719,39 @@ struct BilliardTables
     float SpeedForDistance(float metres, int clothClass) const { return Lerp(speedForDist[(std::clamp)(clothClass, 0, kClothClasses - 1)], kDistSteps, metres * 8.0f); }
 };
 #define FAST_BILLIARD BilliardTables::Get()
+
+// Pre-calculated road-vehicle crash data (first user: Deadly Driving), built once on first use.  Restitution of crumpling bodywork falls quickly with closing
+// speed; the blast curve is a normalised overpressure impulse against distance / radius (Friedlander-like: full at the seat of the blast, nothing at the edge).
+struct VehicleCrashTables
+{
+    static constexpr int   kSpeeds = 129;                      // closing speeds 0 .. 64 m/s in steps of 0.5
+    static constexpr int   kRange = 65;                        // distance / radius 0 .. 1
+    static constexpr float kCarFriction = 0.35f;               // metal on metal
+    static constexpr float kRoadFriction = 0.58f;              // bodywork / tyres sliding on tarmac
+
+    float carRest[kSpeeds];                                    // e(v) vehicle against vehicle
+    float roadRest[kSpeeds];                                   // e(v) vehicle against the road
+    float blast[kRange];                                       // share of the charge's impulse received at this distance
+
+    VehicleCrashTables()
+    {
+        for (int i = 0; i < kSpeeds; ++i)
+        {
+            const float v = 0.5f * static_cast<float>(i);
+            carRest[i] = 0.05f + 0.40f * std::exp(-v / 6.0f);
+            roadRest[i] = 0.06f + 0.26f * std::exp(-v / 11.0f);
+        }
+        for (int i = 0; i < kRange; ++i)
+        {
+            const float z = static_cast<float>(i) / static_cast<float>(kRange - 1);
+            blast[i] = (1.0f - z) * std::exp(-1.1f * z);
+        }
+    }
+
+    static const VehicleCrashTables& Get() { static const VehicleCrashTables t; return t; }
+
+    float CarRestitution(float v) const { return BilliardTables::Lerp(carRest, kSpeeds, v * 2.0f); }
+    float RoadRestitution(float v) const { return BilliardTables::Lerp(roadRest, kSpeeds, v * 2.0f); }
+    float Blast(float z) const { return BilliardTables::Lerp(blast, kRange, z * static_cast<float>(kRange - 1)); }
+};
+#define FAST_CRASH VehicleCrashTables::Get()

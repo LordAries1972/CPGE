@@ -93,6 +93,8 @@ set(SOURCES
     ${SRC_DIR}/IOLoaderThread.cpp
     ${SRC_DIR}/Physics.cpp
     ${SRC_DIR}/PUNPack.cpp
+    ${SRC_DIR}/AntiDebug.cpp
+    ${SRC_DIR}/CriticalAlert.cpp
     ${SRC_DIR}/RendererFactory.cpp
     ${SRC_DIR}/SceneManager.cpp
     ${SRC_DIR}/ScriptManager.cpp
@@ -236,8 +238,19 @@ target_compile_options(CrossPlatformGameEngine PRIVATE
     -fno-strict-aliasing
     -fvisibility=hidden
     $<$<CONFIG:Debug>:-g -O0>
-    $<$<CONFIG:Release>:-O2 -ffunction-sections -fdata-sections>
+    $<$<CONFIG:Release>:-O3 -ffunction-sections -fdata-sections>
 )
+
+# Release: link-time optimisation, matching the Windows build. The engine's hot
+# paths cross translation units (game code -> renderers), which -O3 alone cannot
+# inline. Skipped, not fatal, when the toolchain cannot do it.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT CPGE_IPO_OK OUTPUT CPGE_IPO_MSG LANGUAGES CXX)
+if(CPGE_IPO_OK)
+    set_target_properties(CrossPlatformGameEngine PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+else()
+    message(STATUS "Link-time optimisation unavailable: ${CPGE_IPO_MSG}")
+endif()
 
 # Dead-code strip on Linux Release builds
 if(NOT ANDROID)

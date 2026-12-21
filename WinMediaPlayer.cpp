@@ -63,7 +63,12 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
                 TranslateMessage(&msg);
                 DispatchMessage(&msg);
             }
-            if (advanceRequested.exchange(false)) PlayNext();           // a track ended: start the next one here, outside the MFPlay callback
+            if (advanceRequested.exchange(false))                       // a track ended: handled here, outside the MFPlay callback
+            {
+                seekAfterLoad = -1.0;                                   // the next (or looped) song always starts at 0
+                if (loopTrack.load() && currentPlaylistIndex < playlist.size() && loadFile(playlist[currentPlaylistIndex])) play();     // looping: same song from the start
+                else PlayNext();
+            }
             { const int pm = playMusicRequest.exchange(-1); if (pm >= 0) applyPlayMusic(pm != 0); }     // "Play Music" toggled from another thread: applied here, on the player's own thread
             const ULONGLONG nowMs = GetTickCount64();
             if (nowMs - lastSampleMs >= (fastSample.load() ? 15u : 500u))   // sample the position HERE, on the player's own thread: nothing else may touch mediaPlayer (fast: a rhythm game is locked to it)
@@ -98,12 +103,16 @@ bool MediaPlayer::startPlaylistThread(HWND hWnd) {
                         if (threadQuit) continue;                       // shutting down: the loop condition ends the thread
                     }
                     for (size_t i = 0; i < playlist.size(); ++i) if (playlist[i] == target) currentPlaylistIndex = i;     // the playlist carries on after this entry
+                    // Set BEFORE loadFile: it pumps messages until MEDIAITEM_SET, which consumes this.  Set afterwards it stayed
+                    // pending and was applied to the NEXT song, which then started part-way through.
+                    seekAfterLoad = ms;
                     if (loadFile(target))
                     {
-                        seekAfterLoad = ms;
-                        if (fadeOutMs > 0) setVolume(0.0f);             // loadFile restored the full music volume: start silent so the fade-in is seamless
+                        // A song from the top plays at full volume at once (a fade-in swallowed its opening); only a mid-song start fades in.
+                        const bool fadeUp = fadeOutMs > 0 && ms > 0.0;
+                        if (fadeUp) setVolume(0.0f);
                         play();
-                        if (fadeOutMs > 0) fadeIn(fadeInMs > 0 ? fadeInMs : 1500);
+                        if (fadeUp) fadeIn(fadeInMs > 0 ? fadeInMs : 1500);
                     }
                     else PlayNext();                                    // loadFile released the old player: never leave the music dead
                 }
@@ -242,6 +251,7 @@ bool MediaPlayer::loadFile(const std::wstring& filePath) {
         std::lock_guard<std::mutex> lock(mtx);          // currentFile() may be reading it from another thread
         this->filePath = filePath;
     }
+    samplePosMs = 0.0;                                  // the previous song's position must not be read as this one's
     itemReady = false;
     pendingPlay = false;
     ComPtr<IMFPMediaPlayer> created;                    // created locally, then published under playerMtx (other threads read it via playerSnapshot())
@@ -522,9 +532,11 @@ void MediaPlayer::PlayNext() {
         return;
     }
 
+    seekAfterLoad = -1.0;                               // a new song starts at 0, never at an earlier request's position
     // Move to the next file in the playlist, skipping any that fail to load (a bad file used to end the music for good: the finished player was replayed)
     for (size_t tries = 0; tries < playlist.size(); ++tries) {
         currentPlaylistIndex = (currentPlaylistIndex + 1) % playlist.size();
+        if (!reservedTrack.empty() && std::filesystem::path(playlist[currentPlaylistIndex]).filename().wstring() == reservedTrack) continue;
         if (loadFile(playlist[currentPlaylistIndex])) {
             play();
             return;

@@ -6,7 +6,7 @@
 //
 // Binding model (matches METALRenderer::DrawModelsMetal):
 //   vertex   buffer(1) = TransformUBO (224 B) | buffer(2) = MaterialUBO (96 B)
-//   fragment buffer(0) = GlobalLightBuffer | buffer(1) = ShadowBufferData (2368 B)
+//   fragment buffer(0) = GlobalLightBuffer | buffer(1) = ShadowBufferData (2240 + 16 * MAX_GLOBAL_LIGHTS B)
 //            buffer(2) = TransformUBO (camPos.w = receiveShadows) | buffer(3) = MaterialUBO
 //            — vertex and fragment [[buffer]] indices are separate tables on
 //            Metal, so the TransformUBO / MaterialUBO are bound in BOTH.
@@ -32,7 +32,7 @@
 using namespace metal;
 
 constant float PI = 3.14159265359;
-constant int   MAX_GLOBAL_LIGHTS = 8;
+constant int   MAX_GLOBAL_LIGHTS = 409;
 constant int   MAX_LOCAL_SHADOW_SLICES = 32;
 constant int   LIGHT_TYPE_DIRECTIONAL = 0;
 constant int   LIGHT_TYPE_POINT = 1;
@@ -85,7 +85,7 @@ struct GlobalLightBuffer
     LightStruct globalLights[MAX_GLOBAL_LIGHTS];
 };
 
-// ── ShadowBuffer (2368 B) — must match ShadowBufferData in Lights.h ──
+// ── ShadowBuffer (2240 + 16 * MAX_GLOBAL_LIGHTS B) — must match ShadowBufferData in Lights.h ──
 struct ShadowBuffer
 {
     float4x4 lightViewProj;

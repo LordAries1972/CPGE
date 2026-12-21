@@ -164,7 +164,7 @@ static_assert(sizeof(GLEnvUBO) == 48, "GLEnvUBO must be 48 bytes to match GLSL s
 // Shared with every renderer: ShadowBufferData in Lights.h (2272 bytes, std140-compatible).
 // useShadowMap / useLocalShadows = 0.0 disable PCF shadow sampling in the shader.
 using GLShadowUBO = ShadowBufferData;
-static_assert(sizeof(GLShadowUBO) == 2368, "GLShadowUBO must be 2368 bytes to match GLSL std140 layout");
+static_assert(sizeof(GLShadowUBO) == 2240 + MAX_GLOBAL_LIGHTS * 16, "GLShadowUBO size must match the GLSL std140 layout");
 
 // Forward declarations
 class Debug;
@@ -359,6 +359,8 @@ public:
 
     bool DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1) override;
     bool LoadSlotImage(int slot, const std::wstring& assetName) override;
+    bool BeginInset(float x, float y, float scaleX, float scaleY) override;
+    void EndInset() override;
     void DrawTexture(int textureId, const Vector2& position, const Vector2& size, const MyColor& tintColor, bool is2D) override; // Render textured quad
     void RendererName(std::string sThisName) override;                          // Set renderer identification name
 

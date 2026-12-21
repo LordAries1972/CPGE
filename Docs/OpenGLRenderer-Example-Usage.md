@@ -267,3 +267,15 @@ Painter's order is exact: the stream is one ordered list and every break draws w
 ## Render Angle (2026-12-03, uncompiled)
 
 With Settings > Video > Render Angle at 90 / 180 / 270 (desktop only), the OpenGL renderer draws the whole frame into an off-screen canvas and turns it into the window with one full-screen pass just before capture and present. At 90 / 270 `iOrigWidth` / `iOrigHeight` report the canvas size, which is portrait. At 0 nothing extra exists. See [RenderAngle-Example-Usage.md](RenderAngle-Example-Usage.md) for the design, the resize handling, pointer mapping and the interleave swap.
+
+---
+
+## Picture-in-picture: BeginInset / EndInset (2026-12-21, merged from the Vectors project, not yet run in master)
+
+`Renderer` gains `virtual bool BeginInset(x, y, scaleX, scaleY)` and `virtual void EndInset()` (default: return false / do nothing). Draw a normal full frame between them and it ends up scaled by (scaleX, scaleY) with its top-left at (x, y); pixels outside that rectangle are undefined, so the caller paints over them. `false` means the back-end cannot, and the caller keeps its normal full-screen path.
+
+OpenGL: `Flush2D()` first (the queued 2D belongs to the full viewport), then `glViewport` is shrunk to the rectangle (GL's origin is bottom-left, so y is flipped); `EndInset()` flushes again and calls `SetupViewport()`. No extra render target, no per-frame allocation.
+
+```cpp
+if (renderer->BeginInset(40.0f, 40.0f, 0.4f, 0.4f)) { DrawWholeScene(); renderer->EndInset(); }
+```

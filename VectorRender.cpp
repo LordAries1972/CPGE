@@ -194,7 +194,7 @@ namespace MyVR
         s_dispB = b; s_dispC = c; s_dispNeutral = std::fabs(b - 1.0f) < 0.002f && std::fabs(c - 1.0f) < 0.002f;
         for (int i = 0; i < 256; ++i) { const float x = (static_cast<float>(i) / 255.0f - 0.5f) * c + 0.5f, y = x * b; s_dispLut[i] = static_cast<uint8_t>(std::clamp(y, 0.0f, 1.0f) * 255.0f + 0.5f); }
     }
-    // THE PAINTER'S SORT, far to near.  This runs every frame over up to kMaxPolys (32768) keys, so big frames use an LSD RADIX SORT: three 11 / 11 / 10-bit passes over a packed
+    // THE PAINTER'S SORT, far to near.  This runs every frame over up to kMaxPolys (49152) keys, so big frames use an LSD RADIX SORT: three 11 / 11 / 10-bit passes over a packed
     // 64-bit key (depth bits high, submission index low) through preallocated static buffers - about 3-5 times faster than std::sort with a two-field comparator.  The float depth is
     // turned into an unsigned integer that sorts in the same order (flip every bit of a negative, only the sign bit of a positive) and then inverted, so ASCENDING integer order is
     // DESCENDING depth (far first).  A radix sort is STABLE, so equal depths keep their submission order exactly like the comparator's index tie-break.  Small frames (under 512 keys)
@@ -281,6 +281,23 @@ namespace MyVR
     {
         const size_t nv = mesh.verts.size();
         if (nv == 0 || nv > static_cast<size_t>(kMaxMeshVerts)) return;
+
+        if (m_capture)                                                       // every face, in world space, with its own paint
+        {
+            MyVector out[kMaxPolyVerts];
+            for (const Face& face : mesh.faces)
+            {
+                const int cnt = static_cast<int>(face.idx.size());
+                if (cnt < 3 || cnt > kMaxPolyVerts) continue;
+                for (int k = 0; k < cnt; ++k)
+                {
+                    const MyVector& v = mesh.verts[face.idx[k]];
+                    out[k] = modelRot.Mul(MyVector(v.x * scale.x, v.y * scale.y, v.z * scale.z)) + pos;
+                }
+                m_capture(m_captureUser, out, cnt, face.fixedColor ? face.color : base);
+            }
+            return;
+        }
 
         const MyVector T = m_f.viewRot.Mul(pos - m_f.camPos);                // instance centre in view space
         if (!drawFirst)
@@ -475,7 +492,9 @@ namespace MyVR
     //==============================================================================================
     void MyVectorRender::SubmitWorldPoly(const MyVector* pts, int n, const MyColor& color, float depth, float bias)
     {
-        if (n < 3 || n > kMaxPolyVerts || m_polys.size() >= static_cast<size_t>(kMaxPolys)) return;
+        if (n < 3 || n > kMaxPolyVerts) return;
+        if (m_capture) { m_capture(m_captureUser, pts, n, color); return; }
+        if (m_polys.size() >= static_cast<size_t>(kMaxPolys)) return;
         // Transform to view space and CLIP against the near plane (dropping the whole polygon when one corner was behind the camera made big
         // floors, grids and lines vanish as the camera moved toward a map edge).
         const float kNear = 0.5f;
@@ -1247,9 +1266,11 @@ namespace MyVectorText
         }
     }
 
-    void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h, const MyColor& col, float time, float age)
+    void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h, const MyColor& col, float time, float age, float maxWidth)
     {
         const int n = static_cast<int>(std::wcslen(text));
+        // Letters advance 0.8 x height, plus one letter width: shrink when a width limit is given.
+        if (maxWidth > 0.0f && n > 0) h = (std::min)(h, maxWidth / (0.80f * static_cast<float>(n - 1) + 1.0f));
         const float adv = h * 0.80f, x0 = cx - static_cast<float>(n - 1) * adv * 0.5f;
         const MyColor hot(static_cast<uint8_t>((std::min)(255, col.r + 110)), static_cast<uint8_t>((std::min)(255, col.g + 110)), static_cast<uint8_t>((std::min)(255, col.b + 110)), 255);
         for (int i = 0; i < n; ++i)

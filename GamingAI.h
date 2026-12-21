@@ -2374,10 +2374,156 @@ struct AIHoldemAction {
     int amount = 0;                                     // for a raise: the total bet to raise TO this round
     float equity = 0.0f;                                // the estimated chance of winning (0 .. 1), for the game's thinking indicator
 };
+// ---- CONTRACT BRIDGE (Alt+Shift+F2) and UNI-BASH (Alt+Shift+F3).  All computer-player policy for both card games; the game files only report facts.  Pure functions of their facts: no
+// state, no allocation.  Bridge cards are Hearts ids (suit * 13 + rank; suits 0 clubs, 1 diamonds, 2 spades, 3 hearts; rank 0 = two .. 12 = ace).  A bridge CALL is 0 pass, 1 double,
+// 2 redouble, or 3 + (level - 1) * 5 + denomination (0 clubs, 1 diamonds, 2 hearts, 3 spades, 4 no trumps).  UNI-BASH cards are colour * 16 + kind (colour 0..3, 4 = wild; kind 0..9 digits,
+// 10 skip, 11 reverse, 12 draw two, 13 wild, 14 wild draw four). ----
+constexpr int kBridgeScene = 58;                        // the scene id of Contract Bridge
+constexpr int kUnoScene = 59;                           // the scene id of UNI-BASH
+constexpr int kBlackjackScene = 60;                     // the scene id of Black Jack
+constexpr int kSlotScene = 61;                          // the scene id of the CPGE Slot Machine
+constexpr int kSurroundScene = 62;                      // the scene id of SURROUNDED (Alt+Shift+F4)
+constexpr int kBossLeaderScene = 63;                    // the scene id of BOSS LEADER (the 5 key)
+constexpr int kDeadlyDiscScene = 64;                    // the scene id of DEADLY DISC (the 4 key)
+// ---- SUMMIT WATCH (key 3).  The game reports what its attract-mode climber can see; GamingAI chooses the move.  A pure function of the facts: no state, no allocation. ----
+constexpr int kSummitScene = 65;                        // the scene id of SUMMIT WATCH (the 3 key)
+// ---- DEADLY DRIVING (key 2).  The game reports the road ahead to its attract-mode driver; GamingAI steers.  A pure function of the facts: no state, no allocation. ----
+constexpr int kDeadlyDrivingScene = 66;                 // the scene id of DEADLY DRIVING (the 2 key)
+constexpr int kAiDrivingCars = 80;                      // the most vehicles the game reports (all of them)
+constexpr int kAiDrivingPlans = 3;                      // crash styles the planner can try: 0 biggest haul, 1 hunt the heavies, 2 fly in off the ramp
+struct AIDrivingCar
+{
+    float dx = 0.0f, dz = 0.0f, vx = 0.0f, vz = 0.0f;   // offset from the player (dz ahead) and its velocity (m/s)
+    int   value = 0, id = -1;
+    float blast = 9.0f;                                 // reach of its own explosion, metres
+    bool  heavy = false, burst = false;
+};
+struct AIDrivingFacts
+{
+    float x = 0.0f, z = 0.0f, yaw = 0.0f, speed = 0.0f, roadHalf = 8.0f, junctionZ = 0.0f, rampX = 0.0f, rampZ = 0.0f;
+    bool  crashed = false, shockReady = false, hasRamp = false;
+    int   plan = 0, lastTarget = -1;                    // the crash style in use, and last frame's choice (so it does not dither)
+    float stageT = 0.0f;
+    int   count = 0;
+    AIDrivingCar car[kAiDrivingCars];
+};
+struct AIDrivingMove { float steer = 0.0f, push = 0.0f; bool boost = false, brake = false, detonate = false; int target = -1, expected = 0; };
+constexpr int kAiSummitHusks = 6, kAiSummitOpen = 12, kAiSummitTake = 8;           // the shortlists the game may fill
+struct AISummitSpot {
+    int   tile = -1, rocks = 0, energy = 0;
+    float height = 0.0f, distance = 0.0f;                // height of the top of its boulders, and tiles from the climber
+    float safe = 99.0f;                                 // seconds before a watcher's gaze reaches it (0 = watched now)
+    bool  watcher = false, summit = false;              // it holds a watcher that may be taken / it is on the highest ground
+};
+struct AISummitFacts {
+    int   energy = 0, watchersLeft = 0;
+    bool  watched = false, warpReady = false, noAbsorb = false;
+    float standHeight = 0.0f, standSafe = 99.0f;        // the climber's own ground
+    float goalHeight = 0.0f, summitHeight = 0.0f;       // the ground to get above next, and the highest ground
+    int   huskCount = 0, openCount = 0, takeCount = 0;
+    AISummitSpot husk[kAiSummitHusks], open[kAiSummitOpen], take[kAiSummitTake];
+    int   stairTile = -1;                                // the highest step of the level's stair in sight above the climber (-1: none)
+    bool  stairHusk = false, stairOpen = false;          // a vessel stands on it / one may be built there
+    float stairSafe = 0.0f;                              // seconds before a gaze reaches it
+};
+enum class AISummitAct { Wait, Absorb, Boulder, Vessel, Transfer, Jump, Warp };
+struct AISummitMove { AISummitAct act = AISummitAct::Wait; int tile = -1; };
+// ---- DEADLY DISC (key 4).  The game owns the grid, physics and drawing; GamingAI owns the policy (the attract-mode pilot's move) and what the enemy LEARNS about
+// the player during the session: which way they tend to run, and which firing tactics actually land (fixed memory, no allocation).
+constexpr int kAiDiscTactics = 10;                      // marksman, hunter, fanner, corona, stutter, ricochet, hound, lobber, sower, lancer
+constexpr int kAiDiscMoves = 9;                         // (the player's habit histogram: stay, then eight headings)
+constexpr int kAiDiscMaxCells = 160 * 112;              // the largest grid the route planner takes
+enum : uint8_t { kAiDiscBlocked = 1, kAiDiscGoal = 2, kAiDiscCut = 4, kAiDiscDanger = 8 };  // flags of one cell handed to the planner
+struct AIDiscSteer {                                    // the facts for one steering decision.  Headings: 0 +x, 1 +z, 2 -x, 3 -z; option 4 = stand still
+    float risk[5] = {};                                 // how much each option runs into shots, marked spots or bodies
+    float space[4] = {};                                // room that way, 0 = cannot go
+    int   route = -1;                                   // the first step of the planned route (-1: none)
+    float x = 0.0f, z = 0.0f;                           // where the pilot is (to notice being stuck)
+};
+struct AILaneLink { int a, b; float x; };                // a switch of the skiff's beam network: the two beam runs it joins and where it stands
+struct AIDiscPilot {                                    // what the attract-mode pilot remembers between frames
+    int   heading = -1, route = -1, cell = -1;
+    int   quarry = -1;                                  // the prize the skiff pilot is after
+    float hold = 0.0f, think = 0.0f, stuck = 0.0f, lastX = 0.0f, lastZ = 0.0f;
+};
+struct AIDiscLearner {
+    float moveUse[kAiDiscMoves] = {};                   // seconds the player has spent on each heading, slowly forgetting
+    float fired[kAiDiscTactics] = {};                   // attacks made with each tactic
+    float hit[kAiDiscTactics] = {};                     // ...and how many struck the player
+    void NoteMove(int move, float dt) {
+        if (move < 0 || move >= kAiDiscMoves) return;
+        const float keep = 1.0f - (dt < 0.1f ? dt : 0.1f) * 0.15f;
+        for (float& m : moveUse) m *= keep;
+        moveUse[move] += dt;
+    }
+    void NoteShot(int tactic) { if (tactic >= 0 && tactic < kAiDiscTactics) fired[tactic] += 1.0f; }
+    void NoteHit(int tactic) { if (tactic >= 0 && tactic < kAiDiscTactics) hit[tactic] += 1.0f; }
+    int PredictMove() const { int best = 0; for (int i = 1; i < kAiDiscMoves; ++i) if (moveUse[i] > moveUse[best]) best = i; return best; }
+    // true once leading the player (hunter / lancer) has proved better than shooting straight at them: marksmen then lead as well
+    bool PreferLead() const { return (hit[1] + hit[9] + 1.0f) / (fired[1] + fired[9] + 8.0f) > (hit[0] + 1.0f) / (fired[0] + 8.0f); }
+};
+// ---- BOSS LEADER (key 5).  The game owns terrain, physics and drawing; GamingAI owns the policy (which job the attract-mode leader hands out, which weapon it
+// takes, whom the enemy gunners pick) and what the enemy LEARNS about the player during the session (fixed memory, no allocation).
+enum { kAiBossJobBlock = 0, kAiBossJobBuild, kAiBossJobBash, kAiBossJobMine, kAiBossJobDig, kAiBossJobClimb, kAiBossJobFloat, kAiBossJobBomb, kAiBossJobs };
+constexpr int kAiBossTactics = 10;                      // the ten ways a shot can be fired (shell, bolt, scatter, cluster, bouncer, drill, airstrike, seeker, fire, mine)
+struct AIBossCrewFacts {                                // what lies ahead of one walking crew member
+    int  wallHeight = 0;                                // 0 = no wall within reach, else its height in cells
+    bool wallRock = false;                              // rock cannot be tunnelled
+    int  dropDepth = 0;                                 // 0 = floor ahead, else how far down the next floor is (999 = none: death)
+    int  count[kAiBossJobs] = {};                       // uses left of each job
+    bool climber = false, floater = false;
+};
+struct AIBossTargetFacts { float dist = 0.0f; float hp = 60.0f; int job = -1; };      // one crew member as an enemy gunner sees it (job: what it is busy doing, -1 = walking)
+struct AIBossLearner {                                  // the enemy's session memory of how the player plays and which of its own shots work
+    float jobUse[kAiBossJobs] = {};                     // how often the player has handed out each job (the gunners go after the favourites)
+    float value[kAiBossTactics] = {};                   // running average damage of each tactic
+    float aimBias[kAiBossTactics] = {};                 // running average of the sideways miss (cells), taken off the next aim
+    void NoteJob(int job) { if (job >= 0 && job < kAiBossJobs) jobUse[job] += 1.0f; }
+    void NoteShot(int tactic, float damage, float missX) {
+        if (tactic < 0 || tactic >= kAiBossTactics) return;
+        value[tactic] += (damage - value[tactic]) * 0.25f;
+        if (missX > -30.0f && missX < 30.0f) aimBias[tactic] += (missX - aimBias[tactic]) * 0.30f;      // (a wild miss teaches nothing)
+    }
+};
+// ---- BLACK JACK facts: the computer seats' policy.  Card values: 1 = ace, 2..10. ----
+struct AIBlackjackFacts {
+    int  total = 0;                                     // the hand's best total
+    bool soft = false;                                  // an ace is counting 11
+    int  pairValue = 0;                                 // 0 = not a pair, else the value of the paired cards
+    int  dealerUp = 10;                                 // the dealer's face-up card
+    bool canDouble = false, canSplit = false, canSurrender = false, h17 = false;
+    int  difficulty = 2;                                // 0..3: how closely basic strategy is followed
+    float noise = 0.0f;                                 // 0..1 from the game's random stream
+};
+struct AIBlackjackBetFacts { int chips = 0, minBet = 50, maxBet = 500, difficulty = 2; float noise = 0.0f; };
+struct AIBridgeCallFacts {
+    int hand[13] = {};                                  // the thirteen cards of the seat to call
+    const int* calls = nullptr; int nCalls = 0;         // the auction so far; call i was made by seat (dealer + i) & 3
+    int dealer = 0, seat = 0, difficulty = 1; float noise[2] = {};
+};
+struct AIBridgePlayFacts {
+    int hand[13] = {}; int n = 0;                       // the hand being played from
+    bool legal[13] = {};                                // which of them follow the rules
+    int other[13] = {}; int otherN = 0;                 // the other hand this side may look at: the partner (declaring side) or the dummy (defenders)
+    bool otherIsPartner = false;
+    int trick[4] = {}, trickSeat[4] = {}, trickN = 0;
+    int seat = 0, trump = -1, declarer = 0;             // trump is a card suit (0..3) or -1 for no trumps
+    uint64_t played = 0;                                // bit per card already played (the cards on the table included)
+    int difficulty = 1; float noise[2] = {};
+};
+struct AIUnoFacts {
+    const int* hand = nullptr; int n = 0;
+    const bool* legal = nullptr;                        // which cards may be played now
+    int colour = 0;                                     // the colour in force
+    int nextCount = 7;                                  // cards held by the player who would be next
+    int difficulty = 1; float noise[2] = {};
+};
+
 // ---- SPACE INVADERS 2026 (Ctrl+Alt+F9).  The game owns the field, the formations and the collisions; GamingAI owns the POLICY: how fast and how fiercely a wave attacks
 // (PlanInvaderPace) and how the attract-mode pilot flies (PilotInvader).  Both are pure functions of their facts: no state, no allocation. ----
 constexpr int kInvadersScene = 42;                      // the scene id of Space Invaders 2026
-constexpr int kAiLastArcadeScene = 57;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (57 = Classic Pinball, 56 = Texas Hold'em, 55 = Pool, 54 = Cribbage, 53 = Five Hundred, 52 = Music Master 2027)
+constexpr int kVictoriaScene = 67;                     // the scene id of VICTORIA RACING (Shift+F1)
+constexpr int kAiLastArcadeScene = 67;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (65 = Summit Watch, 63 = Boss Leader, 62 = Surrounded, 61 = Slot Machine, 60 = Black Jack, 59 = UNI-BASH, 58 = Contract Bridge, 57 = Classic Pinball, 56 = Texas Hold'em, 55 = Pool, 54 = Cribbage, 53 = Five Hundred, 52 = Music Master 2027)
 struct AIInvaderPace {
     float speedMul = 1.0f;                              // formation and diver speed multiplier
     float fireInterval = 1.2f;                          // mean seconds between enemy shots
@@ -2516,6 +2662,42 @@ struct AICrestaFacts {
     float beamX = 0.0f, beamW = 0.0f;                   // a warning / live laser column to keep out of (beamW 0 = none)
 };
 struct AICrestaOrder { float mx = 0.0f, my = 0.0f; bool fire = true, formation = false; };
+
+// ---- SURROUNDED (Alt+Shift+F4): an open-space survival shooter.  The game owns the ship, the enemies, the collisions and the drawing; GamingAI owns the POLICY: how hard
+// the circle is at a given second (PlanSurroundPace), how the attract-mode ship flies out of it (PilotSurround) and which level-up card it takes (ChooseSurroundCard).
+// All three are pure functions of plain values: no state, no allocation. ----
+constexpr int kAiSurroundKinds = 14;                    // the game's SuKind count (enemy kinds the pace can unlock, simplest first)
+constexpr int kAiSurroundThreats = 32;                  // nearest dangers the adapter reports to the pilot
+struct AISurroundPace {
+    float spawnPerSec = 1.0f;                           // enemies queued per second
+    int   maxAlive = 60;                                // the most enemies alive at once (performance cap)
+    float hpScale = 1.0f, speedScale = 1.0f, damageScale = 1.0f;   // enemies grow tougher, quicker and harder-hitting as the run goes on ("progressive" enemies)
+    float eliteChance = 0.0f;                           // chance a spawn is an elite (double health, bigger cell drop)
+    float surgeEvery = 55.0f;                           // seconds between SURGES (a ring, pincer or column of enemies closing in together)
+    int   surgeSize = 12;                               // enemies in a surge
+    float beaconEvery = 28.0f;                          // seconds between relay beacons
+    int   variety = 1;                                  // enemy kinds in play (1 .. kAiSurroundKinds)
+};
+struct AISurroundFacts {
+    float px = 0.0f, pz = 0.0f, speed = 7.4f, hullRatio = 1.0f;
+    int   threats = 0;                                  // dangers listed below (enemies and their shots), nearest first
+    float tx[kAiSurroundThreats] = {}, tz[kAiSurroundThreats] = {}, tvx[kAiSurroundThreats] = {}, tvz[kAiSurroundThreats] = {}, tr[kAiSurroundThreats] = {};
+    bool  hasGlobe = false; float gx = 0.0f, gz = 0.0f; // the nearest energy cell
+    bool  hasPick = false;  float pkx = 0.0f, pkz = 0.0f;   // the nearest power-up
+    bool  hasBeacon = false; float bx = 0.0f, bz = 0.0f;    // the nearest relay beacon (shot open for a timed power-up)
+    bool  hasFoe = false;    float fx = 0.0f, fz = 0.0f;    // the nearest enemy or boss ANYWHERE on the field: the attract ship hunts it constantly so its weapons always have a target
+    bool  hopReady = false, burnReady = false;         // Phase Hop / Thruster Burn owned and charged
+    int   crowd = 0;                                    // enemies within 4 units
+};
+struct AISurroundOrder { float mx = 0.0f, mz = 0.0f; bool hop = false, burn = false; };
+struct AISurroundCardFacts {
+    int   n = 3;
+    int   cat[3] = {};                                  // 0 active, 1 passive, 2 enhancement, 3 one-off system
+    int   owned[3] = {};                                // the level already owned (0 = a new system)
+    bool  allowed[3] = { true, true, true };            // false = no free slot for it
+    bool  heal[3] = {}, offence[3] = {}, defence[3] = {};
+    float hullRatio = 1.0f; int rerolls = 0; unsigned seed = 1u;
+};
 
 // ---- TIME AGENT (Alt+F2): the all-directions dogfight through the eras.  The game owns the planes, collisions and drawing; GamingAI owns the
 // POLICY: how hard a level is (PlanTimePace) and how the attract-mode plane flies (PilotTimeAgent).  Both are pure functions of plain values. ----
@@ -2920,7 +3102,7 @@ struct AIWarpFacts
 // attract-mode player: which flipper to fire and when, and how long to hold the plunger.  Facts are what PinballPlay.inl's PnAiDrive reports
 // (up to four live balls, the flipper pivots, the hold timers it already keeps); the answer is the three buttons plus the updated timers, so the
 // policy stays pure and allocation-free and the game stays in charge of the physics.  Table space: x across (0 = left rail), y DOWN (0 = top).
-// The AI never nudges: an attract-mode tilt would end the demo for nothing. ----
+// The AI nudges only to free a ball that has been stuck in one spot, and never when the push could tilt the table. ----
 constexpr int kPinballScene = 57;                        // the scene id of Classic Pinball (Alt+Shift+F1)
 struct AIPinballFacts {
     float x[4] = {}, y[4] = {}, vx[4] = {}, vy[4] = {};     // live balls (ramp < 0, not held in the saucer), table space
@@ -2935,10 +3117,20 @@ struct AIPinballFacts {
     float reach = 0;                                       // centre-to-bat distance at which the ball touches (ball + bat radius)
     float holdLeft = 0, holdRight = 0, plungeTime = 0;      // the hold timers the game kept from the last answer (seconds)
     float dt = 0, noise = 0;                               // this frame's dt; a random number 0..1 from the caller (keeps the policy deterministic)
+    // ---- the stuck ball (nudge / tilt policy) ----
+    float stuckTime = 0;                                   // longest time a free ball has stayed in one spot (seconds)
+    float stuckX = 0, midX = 0;                            // where that ball is, and the playfield's middle
+    float openY = -1;                                      // shove direction along the table for that ball's level (+1 = down)
+    float tiltMeter = 0, nudgeCost = 0, tiltLevel = 1;     // the table's tilt meter, what one nudge adds, and where it tilts
+    float nudgeWait = 0;                                   // the timer the game kept from the last answer (seconds)
+    int   nudgeTries = 0;                                  // nudges already spent on this trap (alternates the side)
 };
 struct AIPinballAction {
     bool  left = false, right = false, plunge = false;     // the three buttons, this frame
     float holdLeft = 0, holdRight = 0, plungeTime = 0;      // the timers to keep for the next frame (seconds)
+    bool  nudge = false;                                    // shove the table this frame, in direction (nudgeX, nudgeY)
+    float nudgeX = 0, nudgeY = 0, nudgeWait = 0;
+    int   nudgeTries = 0;
 };
 
 class GamingAI {
@@ -2998,6 +3190,16 @@ public:
     static uint32_t HoldemHandRank(const int* cards, int n);                             // Texas Hold'em: the strength of the best five of n (5-7) cards: category << 20 | five kickers, higher wins
     static const wchar_t* HoldemHandName(uint32_t rank);                                 // Texas Hold'em: "FLUSH", "TWO PAIR" ... for a rank
     static AIHoldemAction ChooseHoldemAction(const AIHoldemFacts& facts);                // Texas Hold'em: fold, check / call or raise
+    static int  ChooseBridgeCall(const AIBridgeCallFacts& facts);                       // Bridge: the call to make in the auction (always legal)
+    static int  ChooseBridgeCard(const AIBridgePlayFacts& facts);                       // Bridge: the index (into facts.hand) of the legal card to play
+    static int  ChooseUnoPlay(const AIUnoFacts& facts);                                 // UNI-BASH: the index of the card to play, or -1 to draw
+    static int  ChooseUnoColour(const int* hand, int n, float noise);                   // UNI-BASH: the colour named after a wild card
+    static bool ChooseUnoChallenge(int accusedCards, int difficulty, float noise);      // UNI-BASH: challenge a Wild Draw Four?
+    static bool UnoRemembersCall(int difficulty, float noise);                          // UNI-BASH: does the computer player remember to shout UNI-BASH?
+    static bool UnoSpotsMissedCall(int difficulty, float noise);                        // UNI-BASH: does it notice somebody else forgot?
+    static int  ChooseBlackjackAction(const AIBlackjackFacts& facts);                   // Black Jack: 0 hit, 1 stand, 2 double, 3 split, 4 surrender
+    static int  ChooseBlackjackBet(const AIBlackjackBetFacts& facts);                   // Black Jack: the stake (a multiple of 50 inside the table limits)
+    static bool ChooseBlackjackInsurance(int difficulty, float noise);                  // Black Jack: take insurance / even money?
     static int  ChooseHeartsCard(const AIHeartsFacts& facts);                           // Hearts: the index (into facts.hand) of the legal card to play
     static void ChooseHeartsPass(const AIHeartsPassFacts& facts, int outIndex[3]);      // Hearts: the three hand indices to pass
     static AIRtsPlan PlanRtsStrategy(const AIRtsFacts& facts);                          // Dominion (RTS): what the enemy commander builds next (city / arsenal / defences) and when it attacks
@@ -3020,6 +3222,24 @@ public:
     static int  ChooseBossPattern(int seed, int turn, int slots);                     // Squadron Fighter / Time Agent: which of a boss's `slots` firing patterns turn `turn` uses (every pattern once per cycle; the order varies by seed)
     static AICrestaPace PlanCrestaPace(int level, int difficulty);                    // Squadron Fighter: how hard area 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
     static AICrestaOrder PilotCresta(const AICrestaFacts& facts);                     // Squadron Fighter: the attract-mode ship's stick, fire and formation choice
+    static AISurroundPace PlanSurroundPace(float seconds, int difficulty, int densityPct);   // Surrounded: how hard the circle is at this second (difficulty 0 EASY .. 3 INSANE)
+    static AISurroundOrder PilotSurround(const AISurroundFacts& facts);               // Surrounded: the attract-mode ship's stick, Phase Hop and Thruster Burn choice
+    static int ChooseSurroundCard(const AISurroundCardFacts& facts);                  // Surrounded: which level-up card to take (0..2), or -1 to spend a reroll
+    AIDiscLearner discLearner;                                                        // Deadly Disc: what the enemy has learnt this session
+    AIDiscPilot discPilot;                                                            // Deadly Disc: the attract-mode pilot's committed course
+    // Beam Skiff: the switch to ride next from beam run `from` toward run `to` (-1: already there or no way).  Of the useful ones, the handiest wins.
+    static int RouteLanes(const AILaneLink* links, int count, int from, int to, float x, float goalX);
+    static int RouteDisc(const uint8_t* flags, int w, int h, int sx, int sz);          // Deadly Disc: first heading of the shortest way to any goal cell, or -1
+    static int DiscSpace(const uint8_t* flags, int w, int h, int sx, int sz, int limit);      // Deadly Disc: open cells reachable from one cell (up to limit)
+    int SteerDisc(const AIDiscSteer& steer, float dt);                                 // Deadly Disc: the heading to travel now (4 = stand still)
+    static AIDrivingMove PlanDeadlyDriving(const AIDrivingFacts& facts);              // Deadly Driving: plans the deadliest crash it can
+    static int PickDrivingPlan(int scenario);                                          // the crash style to try on this scenario
+    static void LearnDrivingPlan(int scenario, int plan, int damage);                 // what that style earned (session memory)
+    static AISummitMove PlanSummitWatch(const AISummitFacts& facts);                  // Summit Watch: the attract-mode climber's next move
+    AIBossLearner bossLearner;                                                        // Boss Leader: what the enemy has learnt this session
+    static int PilotBossCrew(const AIBossCrewFacts& facts);                           // Boss Leader: the job the attract-mode leader gives a walker (kAiBossJob*), or -1
+    static int ChooseBossWeapon(const int* ammo, int count, int foesNear, float dist, bool buried);      // Boss Leader: the attract-mode gunner's weapon (ammo < 0 = unlimited)
+    int ChooseBossTarget(const AIBossTargetFacts* crew, int count, float noise) const;      // Boss Leader: which crew member an enemy gunner shoots at (uses bossLearner)
     static AITimePace  PlanTimePace(int level, int difficulty);                       // Time Agent: how hard level 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
     static AITimeOrder PilotTimeAgent(const AITimeFacts& facts);                      // Time Agent: the attract-mode plane's heading, fire and time-bomb choice
     static AIRisePace     PlanRisePace(int level, int difficulty);                    // High Rise Agent 2027: how hard building 1 .. 2000 is at difficulty 0 EASY .. 3 INSANE
@@ -3202,6 +3422,7 @@ public:
     static float BountyJobStanding(AIFactionStance stance, int hops);                        // the standing a completed bounty job earns (more in the troubled states)
     static AIMarketQuote QuoteMarket(const AIMarketFacts& facts);
     static float MarketTrade(float delta, int units, bool bought);
+    static int PlanShopPick(const int* price, const float* weight, int count, int credits);   // the docked Master AI's shopping: which affordable upgrade to buy next (-1 = stop)
     static float MarketRecover(float delta, float seconds);
     static AIAvoidOrders AvoidObstacles(const AIObstacle* obstacles, int count, float goalX, float goalY, float goalZ, float speed);
     // Steady aim and the warp rule (see AISteadyAim / AIWarpMemory).  SteadyAim writes the unit aim direction (world space); StepWarp returns true when the pilot should press the cruise key this frame.

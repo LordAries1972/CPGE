@@ -24,7 +24,7 @@ SamplerState             envSamplerState : register(s1);// s1: Environment map s
 SamplerComparisonState   shadowSampler : register(s2);  // s2: PCF comparison sampler (LESS_EQUAL)
 
 #define MAX_LIGHTS        8
-#define MAX_GLOBAL_LIGHTS 8
+#define MAX_GLOBAL_LIGHTS 409
 #define PI                3.14159265359f
 
 // ── Constant Buffers ─────────────────────────────────────────────────────────
@@ -83,9 +83,10 @@ struct LightStruct
     float lightFalloff;
     float Shiningness;
     float Reflection;
-    float _pad5[1];
-
-    float _pad6[4];                             // Final 16 bytes padding to 160 bytes total
+    // Scalar ARRAYS must not be used here: a cbuffer gives every array element its own 16 byte register, which made
+    // the shader's light 224 bytes against the CPU's 160 and misread every light after the first.
+    float  _pad5;
+    float4 _pad6;                               // Final 16 bytes: 160 bytes total, as LightStruct in Lights.h
 };
 
 cbuffer LightBuffer : register(b1)
@@ -98,7 +99,8 @@ cbuffer LightBuffer : register(b1)
 cbuffer GlobalLightBuffer : register(b3)
 {
     int        globalLightCount;
-    float3     _padG;
+    int        globalLightBase;     // always 0: hides the index range from the compiler (see GlobalLightBuffer, Lights.h)
+    float2     _padG;
     LightStruct globalLights[MAX_GLOBAL_LIGHTS];
 };
 
@@ -139,7 +141,7 @@ cbuffer EnvBuffer : register(b5)
 }
 
 // ── Shadow Buffer (b6) ────────────────────────────────────────────────────────
-// MUST match ShadowBufferData in Lights.h (2368 bytes).
+// MUST match ShadowBufferData in Lights.h (2240 + 16 * MAX_GLOBAL_LIGHTS bytes).
 #define MAX_LOCAL_SHADOW_SLICES 32
 #define SHADOW_KIND_NONE        0
 #define SHADOW_KIND_DIRECTIONAL 1
@@ -404,7 +406,7 @@ float ShadowForGlobalLight(int li, float3 lightPos, float3 worldPos)
     if (ReceiveShadows < 0.5f)
         return 1.0f;
 
-    int4  info = lightShadowInfo[li];
+    int4  info = lightShadowInfo[li + globalLightBase];
     float vis  = 1.0f;
 
     [branch]
@@ -556,10 +558,10 @@ float4 main(PS_INPUT input) : SV_TARGET
     for (int gi = 0; gi < globalLightCount; ++gi)
     {
         float3 ld, ls;
-        float3 contrib = ProcessLight(globalLights[gi], normalWS, V, input.worldPosition,
+        float3 contrib = ProcessLight(globalLights[gi + globalLightBase], normalWS, V, input.worldPosition,
                                       roughnessValue, metallicValue, albedoColor.rgb, F0,
                                       ld, ls);
-        float  sh      = ShadowForGlobalLight(gi, globalLights[gi].position, input.worldPosition);
+        float  sh      = ShadowForGlobalLight(gi, globalLights[gi + globalLightBase].position, input.worldPosition);
         shadowVisMin   = min(shadowVisMin, sh);
         directLighting += contrib * sh;
         diffuseAccum   += ld * sh;

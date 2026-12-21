@@ -13792,3 +13792,31 @@ every frame, including while the body is held (a ball caught mid-drop
 must not hang in the air); never write the height directly while a
 transition is running — the step owns it until it settles. `from ==
 target` settles at once, so a zero-height change costs nothing.
+
+---
+
+## Rigid-box vehicle dynamics (2026-12-21, merged from the Vectors project, not yet run in a master game)
+
+`Physics.h` / `Physics.cpp` gain a small SI-unit rigid-body kit (first user: the Deadly Driving game). A body is a solid box with its own inertia tensor, so where it is struck decides how it spins.
+
+```cpp
+GamePhysics::RigidBody car;                                 // p, v, w, body axes, half extents, invMass, invI
+GamePhysics::SetBoxBody(car, 1500.0f, 1.8f, 1.4f, 4.4f);    // mass kg, width, height, length: fills half extents + solid-box inertia
+car.v[2] = 20.0f;                                           // 20 m/s along the body's length
+
+float at[3] = { 0.9f, 0.2f, 2.2f }, j[3] = { 0.0f, 0.0f, -3000.0f };
+GamePhysics::ApplyImpulse(car, at, j);                      // an impulse (N s) at a world point changes v AND w
+
+// Two boxes in contact: Newton restitution + Coulomb friction, returns the normal impulse.
+float n[3] = { 1.0f, 0.0f, 0.0f };
+const float e = FAST_CRASH.CarRestitution(closingSpeed);    // MathPrecalculation.h (table lookup, no exp() per hit)
+GamePhysics::ContactImpulse(carA, carB, at, n, e, VehicleCrashTables::kCarFriction);
+
+float hardest = 0.0f;                                       // fastest corner's closing speed, for sound and damage
+GamePhysics::GroundContact(car, 0.0f, FAST_CRASH.RoadRestitution(3.0f), VehicleCrashTables::kRoadFriction, hardest);
+GamePhysics::AirDrag(car.v, car.invMass, 2.2f, dt);         // quadratic drag, sea-level air, Cd 0.9
+```
+
+* `CurvedFrameStep(kappa, x, vx, vz, dt)` writes motion in road coordinates (x right of the centreline, z along it) on a road of curvature `kappa` (+ = bends right): it adds the apparent accelerations so a body in free flight travels in a true straight line while the road turns away under it.
+* `CrestGravity(g, heightBend, speedAlong)` is the effective gravity in a frame that follows the road's height profile, `g + h'' v^2`; it is <= 0 over a crest taken fast enough to take off.
+* Nothing allocates: every function works on caller-owned arrays and structs. Restitution and the blast curve come from `VehicleCrashTables` (see `MathPrecalculation-Example-Usage.md`).

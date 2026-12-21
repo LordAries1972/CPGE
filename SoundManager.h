@@ -165,6 +165,9 @@ namespace SoundSystem {
 
         // Volume + Cooldown
         void SetGlobalVolume(float volume);
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+    void SetMasterGain(float gain);                 // the Master Volume (Windows uses the OS endpoint volume instead)
+#endif
         // AMBIENT volume (0..1): the level of the LOOPING bank sounds - the background sirens, buzzes and engines (PlayBankLoop).  It scales them on top of the global volume and,
         // like it, takes effect at once on loops that are already playing.  (The options window's Ambient Volume.)
         void SetAmbientVolume(float volume);

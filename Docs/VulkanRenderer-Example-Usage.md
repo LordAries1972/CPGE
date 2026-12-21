@@ -220,3 +220,10 @@ only.
 ## Render Angle (2026-12-03, uncompiled)
 
 With Settings > Video > Render Angle at 90 / 180 / 270 (desktop only), the Vulkan renderer draws the whole frame into an off-screen canvas and turns it into the window with one full-screen pass just before capture and present. At 90 / 270 `iOrigWidth` / `iOrigHeight` report the canvas size, which is portrait. At 0 nothing extra exists. See [RenderAngle-Example-Usage.md](RenderAngle-Example-Usage.md) for the design, the resize handling, pointer mapping and the interleave swap.
+
+---
+
+## Picture-in-picture and minimised windows (2026-12-21, merged from the Vectors project, not yet run in master)
+
+* **`BeginInset` / `EndInset`** (see `OpenGLRenderer-Example-Usage.md` for the contract): every 2D vertex queued between the calls is scaled into the inset rectangle when `EndInset` runs (vertices and scissor rectangles of `m_2dQueue[0..1]` from the recorded `m_insetFirst`), and on Windows the Direct2D overlay target gets the same transform. Nothing is allocated; it only rewrites vertices already queued. Code is in `Vulkan2DQueue.inl`.
+* **Minimised window:** the surface reports a 0 x 0 extent; `RecreateSwapChain` now returns at once and keeps the current swap chain instead of tearing it down (the old path threw "extent is zero" and the game stopped with a Software Failure). The next out-of-date result after the window is restored rebuilds it at the real size.

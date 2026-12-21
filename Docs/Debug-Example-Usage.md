@@ -162,3 +162,7 @@ available) — step 3 work.
 ## Version and debug information (SystemInfo.h)
 
 The F2 overlay (DirectX 11, DirectX 12, OpenGL on Windows, Vulkan on Windows) shows the build version, platform, render system and live values. Typing `/about` in the F8 console prints the same block once, in Debug and Release builds. All of it comes from `SystemInfo.h`: `SysDebugFrame(w, h)` (once per frame, returns the FPS), `SysDebugInfoTextW(...)`, `SysVersionW()` and `SysVersionTagW()`. Add new fields there only.
+
+## Error alerts (17 Dec 2026, not compiled yet)
+
+`LOG_ERROR`, `LOG_CRITICAL` and `LOG_TERMINATION` no longer open a message box: they call `CpgeShowCriticalAlert` (see `CriticalAlert-Example-Usage.md`), which halts rendering and waits for the user. `LOG_TERMINATION` still force-exits afterwards. `LOG_WARNING` is only logged; a warning that deserves the YELLOW alert calls `CpgeQueueWarningAlert()` itself. `CpgeAntiDebug::DebuggerAttached()` (`AntiDebug.h`) is a Release-only startup check.

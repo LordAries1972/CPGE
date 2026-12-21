@@ -1,6 +1,7 @@
 #include "Includes.h"
 #include "Debug.h"
 #include "ConsoleWindow.h"
+#include "CriticalAlert.h"
 #include <cstdio>      // std::fwprintf (POSIX EmitMessage path)
 #include <cstdlib>     // std::exit / EXIT_FAILURE (POSIX fatal path)
 #include <cstdarg>     // va_start / va_copy / va_end (came via windows.h on Windows)
@@ -382,41 +383,30 @@ void Debug::EmitMessage(LogLevel level, const std::wstring& message, bool bAllow
             Insert_Into_Log_File(LOG_FILE_NAME, taggedMessage);
         #endif
 
+        // LOG_WARNING is mild: logged only, never an alert.  A warning serious enough for the YELLOW alert calls
+        // CpgeQueueWarningAlert() itself; errors and criticals raise the RED one below.
         if (bAllowFatalUI &&
             (level == LogLevel::LOG_ERROR    ||
              level == LogLevel::LOG_CRITICAL ||
              level == LogLevel::LOG_TERMINATION))
         {
+            // The Amiga style alert (CriticalAlert.cpp) in place of a message box.  It halts rendering and waits for the user.
+            const wchar_t* kind = (level == LogLevel::LOG_TERMINATION) ? L"FATAL ERROR - TERMINATING"
+                                : (level == LogLevel::LOG_CRITICAL)    ? L"CRITICAL ERROR" : L"ERROR";
+            const unsigned severity = (level == LogLevel::LOG_TERMINATION) ? 3u : (level == LogLevel::LOG_CRITICAL) ? 2u : 1u;
 #if defined(PLATFORM_WINDOWS)
+            CpgeShowCriticalAlert(kind, message, severity);
+            // TERMINATION is unrecoverable: program state is corrupt, so force-exit once confirmed.
             if (level == LogLevel::LOG_TERMINATION)
-            {
-                // TERMINATION is unrecoverable — show a dialog then force-exit.
-                // ExitProcess is intentional: program state is corrupt.
-                MessageBoxW(nullptr,
-                    (std::wstring(L"A fatal error has occurred and the program must close.\n\n")
-                        + message).c_str(),
-                    L"Fatal Error — Terminating",
-                    MB_OK | MB_ICONERROR | MB_TOPMOST);
                 ExitProcess(EXIT_FAILURE);
-            }
-            else if (level == LogLevel::LOG_CRITICAL)
-            {
-                MessageBoxW(nullptr,
-                    (std::wstring(L"A critical error has occurred:\n\n") + message +
-                        L"\n\nThe application will now close.").c_str(),
-                    L"Critical Error",
-                    MB_OK | MB_ICONERROR | MB_TOPMOST);
-            }
-            else if (level == LogLevel::LOG_ERROR)
-            {
-                MessageBoxW(nullptr,
-                    (std::wstring(L"An error has occurred:\n\n") + message +
-                        L"\n\nThe application will now close.").c_str(),
-                    L"Error",
-                    MB_OK | MB_ICONERROR | MB_TOPMOST);
-            }
+#else
+            // Only when this really ends the program (see below): startup errors elsewhere than Windows are survived.
+    #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+            if (level == LogLevel::LOG_TERMINATION || g_cpgeMainLoopActive.load())
+    #endif
+                CpgeShowCriticalAlert(kind, message, severity);
 #endif
-            // Post quit AFTER the dialog is dismissed so the user has seen the message.
+            // Post quit AFTER the alert is confirmed so the user has seen the message.
             // Linux/Android have no Win32 message queue: TERMINATION exits immediately
             // (as ExitProcess does on Windows), while ERROR/CRITICAL set the shared
             // quit flag so the main loop shuts the engine down cleanly instead.

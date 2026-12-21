@@ -43,6 +43,7 @@
 // per-platform render files (macos-metal-render.cpp / ios-metal-render.cpp).
 // ---------------------------------------------------------------------------------------------------------------
 #include "Includes.h"
+#include "CriticalAlert.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
 #include "VectorAA.h"
@@ -231,7 +232,7 @@ void MetalRenderer::RenderGamePlay(float deltaTime)
         glb.numLights = std::min(static_cast<int>(lights.size()), MAX_GLOBAL_LIGHTS);
         for (int li = 0; li < glb.numLights; ++li)
             glb.lights[li] = lights[li];
-        std::memcpy(fd.lightBufferMapped, &glb, sizeof(GlobalLightBuffer));
+        std::memcpy(fd.lightBufferMapped, &glb, GlobalLightBytes(glb.numLights));
     }
 
     // ---- Render each scene-instanced model (mirrors DX11: scene.scene_models[]) ----
@@ -435,6 +436,7 @@ static void MetalDrawFullscreenQuad(MTL::RenderCommandEncoder* enc,
 // ---------------------------------------------------------------------------------------------------------------
 void MetalRenderer::RenderFrame()
 {
+    if (g_cpgeRenderHalt.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(4)); return; }   // the critical error alert owns the screen
     moviePlayer.ProcessMovieRequest();
     // ---- Safety guards ----
     if (m_bHasCleanedUp || !m_device || !m_metalLayer)

@@ -651,9 +651,9 @@ void MyHighScores::SetFile(const std::filesystem::path& file)
     PruneRecordings();                                     // ... then the files no entry refers to
 }
 
-int MyHighScores::Insert(int game, int score, int wave, const char* name, bool demo, double seconds, uint64_t replay, double raceSeconds, int raceContext, int mode, int startWave)
+int MyHighScores::Insert(int game, int score, int wave, const char* name, bool demo, double seconds, uint64_t replay, double raceSeconds, int raceContext, int mode, int startWave, int kills)
 {
-    if (score <= 0) return -1;
+    if (score <= 0 || NoScores(game)) return -1;                // (the card games keep no table)
     const int m = ModeOf(game, (mode < 0) ? 0 : mode);
     Entry* t = m_top[Clamp(game)][m];
     if (TableScoped(game))                                 // one top 5 per table: `wave` is the table number
@@ -665,17 +665,18 @@ int MyHighScores::Insert(int game, int score, int wave, const char* name, bool d
         t = m_scoped[i].entries;
     }
     int pos = kTopCount;
-    const bool timed = TimeRanked(game, m);
-    while (pos > 0 && Beats(score, seconds, t[pos - 1], timed)) --pos;     // ranked by score (or by time survived); equal results keep their seniority
+    const bool timed = TimeRanked(game, m), fastest = FastestWins(game);
+    while (pos > 0 && Beats(score, seconds, t[pos - 1], timed, fastest)) --pos;     // ranked by score, time survived or fastest win; equal results keep their seniority
     if (pos >= kTopCount) return -1;                       // not good enough for the table
     const uint64_t displaced = t[kTopCount - 1].replay;
     for (int i = kTopCount - 1; i > pos; --i) t[i] = t[i - 1];
     t[pos] = Entry(); t[pos].seconds = (std::max)(0.0, seconds); t[pos].replay = replay;
     t[pos].raceSeconds = raceSeconds; t[pos].raceContext = raceContext; t[pos].mode = m;
     t[pos].score = score; t[pos].wave = wave < 1 ? 1 : wave; t[pos].demo = demo;
-    t[pos].startWave = (std::max)(0, startWave);
+    t[pos].startWave = (std::max)(0, startWave); t[pos].kills = (std::max)(0, kills);
     int n = 0;
-    for (; name && name[n] && n < kNameLen; ++n) t[pos].name[n] = (name[n] == ' ') ? '_' : name[n];   // no spaces: the file is token based
+    for (; name && name[n] && n < kNameLen; ++n) t[pos].name[n] = (name[n] == '~') ? ' ' : name[n];   // the token-based file stores a space as '~'
+    while (n > 0 && t[pos].name[n - 1] == ' ') --n;                             // no trailing spaces (all spaces = no name)
     if (n == 0) { const char* d = "PLAYER"; for (; d[n]; ++n) t[pos].name[n] = d[n]; }
     t[pos].name[n] = 0;
     DiscardRecording(displaced);
@@ -920,7 +921,7 @@ void MyHighScores::CommitTimes(const char* name, bool autonomous, double seconds
         Entry entry; entry.score = m_lastScore; entry.wave = m_runWave;
         entry.seconds = seconds; entry.replay = replay; entry.raceSeconds = time.seconds;
         entry.demo = autonomous; entry.raceContext = time.context; entry.mode = ModeOf(m_active, -1);
-        int n = 0; for (; name && name[n] && n < kNameLen; ++n) entry.name[n] = name[n] == ' ' ? '_' : name[n];
+        int n = 0; for (; name && name[n] && n < kNameLen; ++n) entry.name[n] = name[n];
         entry.name[n] = 0;
         InsertTime(m_active, time.context, entry);
     }
@@ -929,7 +930,7 @@ void MyHighScores::CommitTimes(const char* name, bool autonomous, double seconds
 bool MyHighScores::RecordDemoScore(int game, int score, int wave, double seconds, uint64_t replay, int mode)
 {
     if (m_muted) return false;
-    if (game < 0 || game >= kMaxGames) return false;
+    if (game < 0 || game >= kMaxGames || NoScores(game)) return false;
     if (game == m_active) { m_lastScore = score; m_runWave = wave; CommitTimes("DEMO_MODE!", true, seconds, replay); }
     if (score <= 0) return false;
     const int m = ModeOf(game, mode);
@@ -937,7 +938,7 @@ bool MyHighScores::RecordDemoScore(int game, int score, int wave, double seconds
     wave = (std::max)(1, wave);
     // Autonomous and human results use the same sorted insertion. The source
     // flag is presentation metadata, never a reason to remove a previous rank.
-    const int rank = Insert(game, score, wave, "DEMO_MODE!", true, seconds, replay, 0.0, -1, m, (game == m_active) ? m_runStartWave : 0);
+    const int rank = Insert(game, score, wave, "DEMO_MODE!", true, seconds, replay, 0.0, -1, m, (game == m_active) ? m_runStartWave : 0, (game == m_active) ? m_runKills : 0);
     if (score > best.score || (score == best.score && wave > best.wave)) {
         best = Entry(); best.score = score; best.wave = wave; best.demo = true; best.mode = m;
         best.seconds = seconds; best.replay = rank >= 0 ? replay : 0;
@@ -969,14 +970,23 @@ void MyHighScores::Load()
             ls >> b >> name >> seconds >> replay >> race >> context; ls >> demo;
             if (!(ls >> mode)) mode = (game == 32) ? kUnknownMode : 0;                  // written before modes were kept apart (Racing is sorted out once every line is read)
             int startWave = 0; if (!(ls >> startWave)) startWave = 0;                   // older records did not keep it
-            Insert(game, a, b, name.c_str(), demo != 0, seconds, replay, race, context, mode, startWave);
+            int kills = 0; if (!(ls >> kills)) kills = 0;                               // older records did not keep it
+            Insert(game, a, b, name.c_str(), demo != 0, seconds, replay, race, context, mode, startWave, kills);
         }
         else if (tag == 'D') { double seconds = 0; uint64_t replay = 0; int mode = 0; ls >> b >> seconds >> replay; if (!(ls >> mode)) mode = 0; RecordDemoScore(game, a, b, seconds, replay, mode); }
         else if (tag == 'W') { int mode = 0; if (!(ls >> mode)) mode = 0; m_bestWave[game][ModeOf(game, (mode < 0) ? 0 : mode)] = a < 1 ? 1 : a; }
-        else if (tag == 'T') { Entry entry; int demo = 0; ls >> entry.raceSeconds >> entry.score >> entry.wave >> demo >> name >> entry.seconds >> entry.replay; entry.demo = demo != 0; int n = 0; for (; n < kNameLen && n < static_cast<int>(name.size()); ++n) entry.name[n] = name[n]; entry.name[n] = 0; InsertTime(game, a, entry); }
+        else if (tag == 'T') { Entry entry; int demo = 0; ls >> entry.raceSeconds >> entry.score >> entry.wave >> demo >> name >> entry.seconds >> entry.replay; entry.demo = demo != 0; int n = 0; for (; n < kNameLen && n < static_cast<int>(name.size()); ++n) entry.name[n] = (name[n] == '~') ? ' ' : name[n]; entry.name[n] = 0; InsertTime(game, a, entry); }
     }
     m_dirty = false;
     SortOutLegacyRacing();
+}
+
+// A name as one token for the score file: spaces become '~' (which cannot be typed).
+static std::string HsFileName(const char* name)
+{
+    std::string token(name);
+    for (char& c : token) if (c == ' ') c = '~';
+    return token.empty() ? std::string("PLAYER") : token;
 }
 
 void MyHighScores::Flush()
@@ -993,15 +1003,15 @@ void MyHighScores::Flush()
             for (int r = 0; r < kTopCount; ++r)
             {
                 const Entry& e = m_top[g][m][r];
-                if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << e.name << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << '\n';
+                if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << HsFileName(e.name) << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << ' ' << e.kills << '\n';
             }
             if (TableScoped(g))                            // same record format, one top 5 per table (Load files each by its wave)
                 for (const ScopedTable& table : m_scoped) if (table.mode == m)
-                    for (const Entry& e : table.entries) if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << e.name << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << '\n';
+                    for (const Entry& e : table.entries) if (e.score > 0) out << "S " << g << ' ' << e.score << ' ' << e.wave << ' ' << HsFileName(e.name) << ' ' << e.seconds << ' ' << e.replay << ' ' << e.raceSeconds << ' ' << e.raceContext << ' ' << e.demo << ' ' << m << ' ' << e.startWave << ' ' << e.kills << '\n';
             if (m_bestWave[g][m] > 1) out << "W " << g << ' ' << m_bestWave[g][m] << ' ' << m << '\n';
         }
         for (const auto& table : m_times[g]) for (const Entry& entry : table.entries) if (entry.raceSeconds > 0)
-            out << "T " << g << ' ' << table.context << ' ' << entry.raceSeconds << ' ' << entry.score << ' ' << entry.wave << ' ' << entry.demo << ' ' << entry.name << ' ' << entry.seconds << ' ' << entry.replay << '\n';
+            out << "T " << g << ' ' << table.context << ' ' << entry.raceSeconds << ' ' << entry.score << ' ' << entry.wave << ' ' << entry.demo << ' ' << HsFileName(entry.name) << ' ' << entry.seconds << ' ' << entry.replay << '\n';
     }
 }
 
@@ -1010,7 +1020,7 @@ void MyHighScores::SubmitName(const char* name)
     if (!m_pending) return;
     m_pending = false; m_committed = true;
     m_lastMode = m_pendingMode;
-    m_lastRank = Insert(m_active, m_pendingScore, m_pendingWave, name, false, m_pendingSeconds, m_pendingReplay, m_pendingRaceSeconds, m_pendingRaceContext, m_pendingMode, m_pendingStartWave);
+    m_lastRank = Insert(m_active, m_pendingScore, m_pendingWave, name, false, m_pendingSeconds, m_pendingReplay, m_pendingRaceSeconds, m_pendingRaceContext, m_pendingMode, m_pendingStartWave, m_pendingKills);
     CommitTimes(name && name[0] ? name : "PLAYER", false, m_pendingSeconds, m_pendingReplay);
     if (m_lastRank >= 0)
     {
@@ -1027,7 +1037,7 @@ void MyHighScores::CommitRun()
     if (m_committed || m_active < 0 || m_autonomous) return;
     m_committed = true;
     m_lastMode = ModeOf(m_active, -1);
-    m_lastRank = Insert(m_active, m_lastScore, m_runWave, m_lastName, false, m_runSeconds, m_runReplay, m_raceSeconds, m_raceContext, m_lastMode, m_runStartWave);
+    m_lastRank = Insert(m_active, m_lastScore, m_runWave, m_lastName, false, m_runSeconds, m_runReplay, m_raceSeconds, m_raceContext, m_lastMode, m_runStartWave, m_runKills);
     CommitTimes(m_lastName, false, m_runSeconds, m_runReplay);
     if (m_lastRank >= 0) m_dirty = true;
 }
@@ -1038,7 +1048,7 @@ void MyHighScores::SetActiveGame(int game, bool autonomous)
     Flush();                                               // switching game is a safe moment for file IO
     m_active = game; m_autonomous = autonomous; m_runTimes.clear();
     m_runSeconds = m_raceSeconds = 0.0; m_raceContext = -1; m_runReplay = 0;
-    m_runWave = 1; m_runStartWave = 0; m_lastScore = 0; m_lastRank = -1; m_wasOver = false; m_committed = false; m_pending = false;
+    m_runWave = 1; m_runStartWave = 0; m_runKills = 0; m_lastScore = 0; m_lastRank = -1; m_wasOver = false; m_committed = false; m_pending = false;
 }
 
 void MyHighScores::SetMode(int game, int mode)
@@ -1055,7 +1065,7 @@ void MyHighScores::SetMode(int game, int mode)
             m_runTimes.clear(); m_runReplay = 0; m_runSeconds = m_raceSeconds = 0.0; m_raceContext = -1;
             m_lastScore = 0; m_committed = false; m_lastRank = -1;
         }
-        m_runWave = 1; m_runStartWave = 0;
+        m_runWave = 1; m_runStartWave = 0; m_runKills = 0;
     }
     m_mode[game] = mode;
 }
@@ -1077,6 +1087,7 @@ void MyHighScores::Update(int score, bool gameOver, float dt)
 {
     if (m_muted) return;                                    // a state replay is showing an old run
     if (m_active < 0 || m_active >= kMaxGames) return;
+    if (NoScores(m_active)) { m_pending = false; m_committed = true; m_lastRank = -1; m_wasOver = gameOver; return; }      // card games: no run is ever ranked, named or stored
     if (!m_pending && !gameOver && !m_wasOver && std::isfinite(dt) && dt > 0.0f) m_runSeconds += dt;
     if (!m_pending)
     {
@@ -1084,7 +1095,7 @@ void MyHighScores::Update(int score, bool gameOver, float dt)
         {
             CommitRun();
             m_runTimes.clear(); m_runReplay = 0;
-            m_runWave = 1; m_runStartWave = 0; m_runSeconds = m_raceSeconds = 0.0; m_raceContext = -1; m_committed = false; m_lastRank = -1;
+            m_runWave = 1; m_runStartWave = 0; m_runKills = 0; m_runSeconds = m_raceSeconds = 0.0; m_raceContext = -1; m_committed = false; m_lastRank = -1;
         }
         else if (score > m_lastScore) m_committed = false; // a run in progress
         m_lastScore = score;
@@ -1094,7 +1105,7 @@ void MyHighScores::Update(int score, bool gameOver, float dt)
 
     if (gameOver && !m_wasOver && !m_committed)            // the run just ended
     {
-        if (Qualifies(m_lastScore, m_runSeconds) || RunQualifiesTime()) { m_pending = true; m_pendingStartWave = m_runStartWave; m_pendingScore = m_lastScore; m_pendingWave = m_runWave; m_pendingSeconds = m_runSeconds; m_pendingReplay = m_runReplay; m_pendingRaceSeconds = m_raceSeconds; m_pendingRaceContext = m_raceContext; m_pendingMode = ModeOf(m_active, -1); m_lastRank = -1; }
+        if (Qualifies(m_lastScore, m_runSeconds) || RunQualifiesTime()) { m_pending = true; m_pendingStartWave = m_runStartWave; m_pendingKills = m_runKills; m_pendingScore = m_lastScore; m_pendingWave = m_runWave; m_pendingSeconds = m_runSeconds; m_pendingReplay = m_runReplay; m_pendingRaceSeconds = m_raceSeconds; m_pendingRaceContext = m_raceContext; m_pendingMode = ModeOf(m_active, -1); m_lastRank = -1; }
         else { m_committed = true; m_lastRank = -1; }
         Flush();
     }

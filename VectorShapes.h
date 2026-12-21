@@ -263,7 +263,7 @@ namespace MyShapes
     // A classic round bomb for Jumpman: a ten-sided ball (about 1 unit across, centred on the origin) with a steel collar, a bent fuse and a glint of light.  The body takes the instance
     // colour; the game draws a flickering spark at the fuse tip (about (0.34, 0.9, 0)).
     Mesh BuildRoundBombMesh();
-    Mesh BuildRocketLauncherMesh();                  // ground heat-seeker launcher (Project X): tracked chassis + 3-tube rack
+    Mesh BuildRocketLauncherMesh();                  // ground heat-seeker launcher (Danger Zone): tracked chassis + 3-tube rack
 
     // Fuel tank: a vertical octagonal drum with a white band, domed top and steel base ring. y from -0.5 to +0.5.
     Mesh BuildFuelTankMesh();

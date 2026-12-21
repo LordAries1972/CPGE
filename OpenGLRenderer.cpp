@@ -881,6 +881,10 @@ void OpenGLRenderer::LoadShaders()
             debug.logLevelMessage(LogLevel::LOG_INFO,
                 L"[OpenGLRenderer] Loaded 3D shaders from Assets/Shaders/");
         }
+        GLint blockBytes = 16384;
+        glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &blockBytes);
+        LightsManager::SetUniformBlockLimit(static_cast<uint64_t>(blockBytes));
+        LightsManager::ApplyDeviceLightLimit(fragSrc);                     // no-op on the embedded fallback
         prog3D = CreateShaderProgram(vertSrc, fragSrc);
     }
     if (prog3D) {
@@ -2166,6 +2170,22 @@ bool OpenGLRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u
             put(s0, t0); put(s1, t0); put(s1, t1); put(s0, t0); put(s1, t1); put(s0, t1);
         }
     return true;
+}
+
+// Title-screen TV: the frame keeps its logical size; a smaller viewport shrinks it (GL's origin is bottom-left).
+bool OpenGLRenderer::BeginInset(float x, float y, float scaleX, float scaleY)
+{
+    Flush2D();                                                      // the queued 2D belongs to the full viewport
+    const float w = static_cast<float>(m_renderTargetWidth) * scaleX, h = static_cast<float>(m_renderTargetHeight) * scaleY;
+    glViewport(static_cast<GLint>(x), static_cast<GLint>(static_cast<float>(m_renderTargetHeight) - y - h),
+               static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+    return true;
+}
+
+void OpenGLRenderer::EndInset()
+{
+    Flush2D();
+    SetupViewport();
 }
 
 bool OpenGLRenderer::LoadSlotImage(int slot, const std::wstring& assetName)

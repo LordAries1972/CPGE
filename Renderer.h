@@ -629,6 +629,11 @@ public:
     // Back-ends whose 2D is already native (or has no such path) keep this default and return false.
     virtual bool BeginGpu2D() { return false; }
     virtual void EndGpu2D() {}
+    // Picture-in-picture (the title screen's TV): draw a normal full frame between BeginInset and EndInset and it ends
+    // up scaled by (scaleX, scaleY) with its top-left at (x, y).  Pixels outside that rectangle are undefined afterwards,
+    // so the caller paints over them.  false = this back-end cannot.
+    virtual bool BeginInset(float x, float y, float scaleX, float scaleY) { (void)x; (void)y; (void)scaleX; (void)scaleY; return false; }
+    virtual void EndInset() {}
     // Back-ends that QUEUE 2D drawing internally (OpenGL batches every 2D primitive into a few draw calls) draw the queue
     // now and restore their normal pipeline state.  Code that is about to issue raw graphics-API calls of its own in the
     // middle of a frame (FXManager's full-screen fade quad) calls this first, so painter's order and GL state stay correct.
@@ -776,6 +781,10 @@ protected:
 // ---------------------------------------------------------------------------------------------
 using Overlay2DCallback = void (*)(Renderer& r, int clientWidth, int clientHeight);
 inline Overlay2DCallback g_Overlay2DCallback = nullptr;
+
+// Set by a game that draws true 3D models while the scene type is SCENE_NONE (DirectX 11): the frame then runs the
+// normal model pass (lights, shadows, depth) under the 2D overlay.  Clear it when the models are released.
+inline std::atomic<bool> g_Scene3DActive{ false };
 // Optional second pass drawn AFTER the GUI windows, for controls that must stay above them (the Android HUD menu over the console).
 inline Overlay2DCallback g_Overlay2DTopCallback = nullptr;
 

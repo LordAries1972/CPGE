@@ -19,6 +19,7 @@
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
 #include "LoadingScreen.h"
+#include "CriticalAlert.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -108,7 +109,7 @@ static void UploadModelUniformsCached(
     if (u.uAlpha      >= 0) glUniform1f(u.uAlpha, 1.0f);
 
     // ── Lights (embedded fallback only) ─────────────────────────────────────────
-    if (u.uLightCount >= 0) glUniform1i(u.uLightCount, lightCount);
+    if (u.uLightCount >= 0) glUniform1i(u.uLightCount, lightCount < 8 ? lightCount : 8);   // fallback shader: uLights[8]
     for (int i = 0; i < lightCount && i < 8; ++i) {
         const auto& ll = u.lights[i];
         const auto& ls = allLights[i];
@@ -506,7 +507,7 @@ inline void OpenGLRenderer::RenderGamePlay(float deltaTime)
 
     auto allLights = lightsManager.GetAllLights();
     int  lightCount = static_cast<int>(allLights.size());
-    if (lightCount > MAX_GLOBAL_LIGHTS) lightCount = MAX_GLOBAL_LIGHTS;
+    if (lightCount > LightsManager::DeviceLightLimit()) lightCount = LightsManager::DeviceLightLimit();
 
     // Upload GlobalLightBuffer UBO BEFORE model draw calls — mirrors DXRenderFrame.cpp approach
     // so that models using ModelPixel.glsl (PBR, UBO-based, binding 3) see correct scene lights
@@ -527,7 +528,7 @@ inline void OpenGLRenderer::RenderGamePlay(float deltaTime)
         if (uboID != 0)
         {
             glBindBuffer(GL_UNIFORM_BUFFER, uboID);
-            glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(GlobalLightBuffer), &glbuf);
+            glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(GlobalLightBytes(glbuf.numLights)), &glbuf);
             glBindBuffer(GL_UNIFORM_BUFFER, 0);
             // Re-bind to the correct GLSL binding point so all subsequent draw calls
             // can read it from layout(binding=3) in ModelPixel.glsl.
@@ -986,6 +987,7 @@ inline void OpenGLRenderer::RenderIntroMovie()
 // ---------------------------------------------------------------------------------------------------------------
 void OpenGLRenderer::RenderFrame()
 {
+    if (g_cpgeRenderHalt.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(4)); return; }   // the critical error alert owns the screen
     moviePlayer.ProcessMovieRequest();
     // ---- Safety guards ----
     // The "context exists" check is per-platform: Windows keeps the HGLRC in

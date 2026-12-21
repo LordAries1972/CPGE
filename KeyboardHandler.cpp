@@ -1049,7 +1049,7 @@ KeyCode KeyboardHandler::PlatformKeyToKeyCode(uint32_t platformKey) const {
             // Default case for unmapped keys
             default: 
             {
-                debug.logDiagMessage(LogLevel::LOG_WARNING, L"[KeyboardHandler] Unknown Windows VK code: 0x%08X", platformKey);
+                // (no log line: unmapped codes are routine - polling a key the table has no name for is harmless - and logging each one only filled the debug log)
                 return KeyCode::KEY_UNKNOWN;                            // Unknown or unmapped key
             }
         }

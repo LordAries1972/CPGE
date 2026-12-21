@@ -12,7 +12,7 @@
 
 namespace LoadTrack
 {
-    enum Kind { kImage2D = 0, kTexture3D, kModel, kScene, kMusic, kKindCount };
+    enum Kind { kImage2D = 0, kTexture3D, kModel, kScene, kMusic, kCache, kDecrypt, kKindCount };
 
     struct State
     {
@@ -39,4 +39,15 @@ namespace LoadTrack
     inline std::wstring Current(int kind) { State& s = Of(kind); std::lock_guard<std::mutex> lk(s.mx); return s.name; }
     // True when a file of this kind started within the last `ms` milliseconds (the loader is still busy with it or just finished).
     inline bool Active(int kind, int ms = 400) { return NowMs() - Of(kind).lastTick.load(std::memory_order_relaxed) < ms && Count(kind) > 0; }
+
+    // The KIND of work in progress, for the line under a loading bar.  Never a file name or a count, so nothing about the program's
+    // contents is shown.  `idle` is returned when none of the registered loaders is busy.
+    inline const wchar_t* StageLabel(const wchar_t* idle)
+    {
+        static const struct { int kind; const wchar_t* text; } kStage[] = {
+            { kDecrypt, L"DECRYPTING DATA" }, { kCache, L"RETRIEVING CACHED DATA" }, { kModel, L"LOADING 3D MODELS" }, { kScene, L"LOADING SCENES" },
+            { kTexture3D, L"LOADING TEXTURES" }, { kImage2D, L"LOADING GRAPHICS" }, { kMusic, L"LOADING MUSIC" } };
+        for (const auto& s : kStage) if (Active(s.kind)) return s.text;
+        return idle;
+    }
 }

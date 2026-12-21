@@ -1283,3 +1283,17 @@ The vector stroke font always had both glyphs (main.cpp `VectorSymbolGlyph`, Vec
   * meshes of subdiv 2 and up add ridged crests, fine grain, two fracture grooves, boulders, and small pits between the large craters (up to 18 craters).
   * Cost: about 4x the asteroid faces. Watch the frame rate in dense fields.
 * **Fleet bosses:** the 14 boss craft meshes (Behemoth, Hydra, Juggernaut, Seraph, Kraken, Annihilator, Colossus, Overlord, Leviathan, Phoenix, Oracle, Warden, Marauder, Aegis) are chamfered with `BevelMesh` in `BuildFleet`, giving rounded edges. Ordinary ships are unchanged.
+
+## High-score tables: kills, fastest wins and names (17 Dec 2026, not compiled yet)
+
+- `MyHighScores::ReportKills(n)` records the run's kill count; the table shows it as the KILLS column (0 = not recorded). The file keeps it as a trailing number on each `S` line; older files load with 0.
+- `FastestWins(game)` lists the card games and the slot machine, which have no lives: only a win reports a score above 0 and the quickest win ranks highest (`TimeRanked` covers both directions).
+- A name typed with spaces is saved with `~` in place of each space (a name is one token in the file) and shown with spaces again. Names saved by older builds as `_` keep the underscore.
+
+---
+
+## No-score games and a larger table (2026-12-21, merged from the Vectors project)
+
+* `MyHighScores::kMaxGames` is now 68 (scene ids up to 67).
+* `MyHighScores::NoScores(game)` is true for the card games (Hearts, Five Hundred, Cribbage, Texas Hold'em, Bridge, UNI-BASH, Black Jack). For these `Update`, `Insert`, `RecordDemoScore` and `Qualifies*` do nothing: no run is ranked, no name is asked, nothing is saved and the Hall of Fame is skipped.
+* `AdaptiveQuality` (`AdaptiveQuality.h`) now has 128 per-scene profiles (it must cover every scene id), and `Hold(seconds)` / `Hold(game, seconds)` ignore the next seconds of frames so a scene load or a cache fill is not mistaken for the scene's steady cost; the first 2 s of a scene and 1.5 s after a hitch are skipped automatically.

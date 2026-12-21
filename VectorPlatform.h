@@ -8,6 +8,12 @@
 
 #include "Platform.h"
 
+// CPGE_TOUCH_UI: the phone / tablet touch interface (on-screen stick + buttons, HUD menu, finger gestures) exists on Android AND iOS.
+// Every touch-only code path in the games tests this one macro, never PLATFORM_ANDROID alone.
+#if defined(PLATFORM_ANDROID) || defined(PLATFORM_IOS)
+    #define CPGE_TOUCH_UI
+#endif
+
 #if !defined(PLATFORM_WINDOWS)
 namespace VectorPlatform
 {

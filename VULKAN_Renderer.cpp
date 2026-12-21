@@ -554,6 +554,7 @@ void VulkanRenderer::PickPhysicalDevice()
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(m_physicalDevice, &props);
+    LightsManager::SetUniformBlockLimit(props.limits.maxUniformBufferRange);   // before the 3D shader is compiled
     std::string gpuName = props.deviceName;
     debug.logLevelMessage(LogLevel::LOG_INFO,
         L"[VulkanRenderer] Selected GPU: " + std::wstring(gpuName.begin(), gpuName.end()));
@@ -1124,7 +1125,7 @@ void main() {
 // set=0 binding=0: transform UBO (model/view/proj/camPos/scale) - camPos.w = receiveShadows flag
 // set=0 binding=1: material UBO (Kd/Ka/metallic/roughness/emissive/flags)
 // set=1 binding=0..5: diffuse/normal/ORM/AO/gloss/emissive samplers
-// set=2 binding=0: GlobalLightBuffer (8 lights: directional / point / spot) - same layout as DX/GL b3
+// set=2 binding=0: GlobalLightBuffer (up to 409 lights: directional / point / spot) - same layout as DX/GL b3
 // set=2 binding=1: ShadowBuffer (ShadowBufferData in Lights.h)
 // set=2 binding=2: directional shadow map (sampler2DShadow)
 // set=2 binding=3: spot slices + point cube faces (sampler2DArrayShadow)
@@ -1165,7 +1166,8 @@ void main() {
 static const char* k_glsl3DFrag = R"(
 #version 450
 #define PI 3.14159265359
-#define MAX_GLOBAL_LIGHTS       8
+#define MAX_GLOBAL_LIGHTS       409
+#define SHADOW_LIGHT_SLOTS      409
 #define MAX_LOCAL_SHADOW_SLICES 32
 #define LIGHT_TYPE_DIRECTIONAL  0
 #define LIGHT_TYPE_POINT        1
@@ -1219,12 +1221,12 @@ layout(std140, set = 2, binding = 0) uniform GlobalLightBuffer {
     float _padGL0; float _padGL1; float _padGL2;
     LightStruct globalLights[MAX_GLOBAL_LIGHTS];
 };
-// MUST match ShadowBufferData in Lights.h (2368 bytes).
+// MUST match ShadowBufferData in Lights.h (2240 + 16 * MAX_GLOBAL_LIGHTS bytes).
 layout(std140, set = 2, binding = 1) uniform ShadowBuffer {
     mat4  lightViewProj;
     float shadowBias; float shadowStrength; float useShadowMap; float shadowMapSize;
     mat4  localViewProj[MAX_LOCAL_SHADOW_SLICES];
-    ivec4 lightShadowInfo[MAX_GLOBAL_LIGHTS];
+    ivec4 lightShadowInfo[SHADOW_LIGHT_SLOTS];
     float localBias; float useLocalShadows; float localMapSize; float displayBrightness;
     float displayContrast; float reflectionScale; float reflectionMaxMip; float reflectionBlur;
     vec4  planarParams;     // x = planar scale (0 = off), y = distortion, zw = 1/screen size
@@ -1630,7 +1632,9 @@ void VulkanRenderer::CreateGraphicsPipelines()
 
     // ---- 3D pipeline ----
     VkShaderModule vert3D = CreateShaderModuleFromGLSL(k_glsl3DVert, VK_SHADER_STAGE_VERTEX_BIT);
-    VkShaderModule frag3D = CreateShaderModuleFromGLSL(k_glsl3DFrag, VK_SHADER_STAGE_FRAGMENT_BIT);
+    std::string frag3DSource = k_glsl3DFrag;
+    LightsManager::ApplyDeviceLightLimit(frag3DSource);
+    VkShaderModule frag3D = CreateShaderModuleFromGLSL(frag3DSource, VK_SHADER_STAGE_FRAGMENT_BIT);
 
     if (vert3D != VK_NULL_HANDLE && frag3D != VK_NULL_HANDLE) {
         // Vertex input for VkVertex3D: pos(3), normal(3), uv(2), tangent(3)
@@ -1954,6 +1958,13 @@ void VulkanRenderer::RecreateSwapChain(uint32_t width, uint32_t height)
     // While quitting, the window (and so the surface) is being destroyed under the render thread: rebuilding would only fail.
     // Leaving the current swap chain alone lets Cleanup() release it in the normal order.
     if (threadManager.threadVars.bIsShuttingDown.load()) return;
+    // MINIMISED window: the surface reports a 0x0 extent, and tearing the swap chain down first would leave nothing to render with (CreateSwapChain throws "extent is zero" and the whole
+    // game stopped with a Software Failure).  Keep the current swap chain; the next out-of-date result after the window is restored rebuilds it at the real size.
+    {
+        VkSurfaceCapabilitiesKHR capsNow{};
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface, &capsNow) == VK_SUCCESS &&
+            (capsNow.currentExtent.width == 0 || capsNow.currentExtent.height == 0 || capsNow.maxImageExtent.width == 0 || capsNow.maxImageExtent.height == 0)) return;
+    }
     WaitForGPUToFinish();
     CleanupSwapChain();
 
@@ -2742,7 +2753,7 @@ bool VulkanRenderer::CreateShadowResourcesVK()
             if (vkAllocateDescriptorSets(m_device, &dsai, &m_3dFrameSets[f]) != VK_SUCCESS)
                 throw std::runtime_error("[VulkanRenderer] set=2 descriptor allocation failed.");
 
-            VkDescriptorBufferInfo lightInfo { m_lightUBO[f],  0, sizeof(GlobalLightBuffer) };
+            VkDescriptorBufferInfo lightInfo { m_lightUBO[f],  0, GlobalLightBytes(LightsManager::DeviceLightLimit()) };
             VkDescriptorBufferInfo shadowInfo{ m_shadowUBO[f], 0, sizeof(ShadowBufferData) };
             VkDescriptorImageInfo  dirInfo   { m_shadowSampler, m_shadowDirView,        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             VkDescriptorImageInfo  localInfo { m_shadowSampler, m_shadowLocalArrayView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };

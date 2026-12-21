@@ -993,3 +993,18 @@ compiling it — the signature above is copied from the file
 on Daniel's Windows machine is the proof that it builds; the host
 stub harnesses that exercise it go through the `TablePhysics`
 transition, which they pass.
+
+---
+
+## VehicleCrashTables / FAST_CRASH (2026-12-21, merged from the Vectors project)
+
+`MathPrecalculation.h` gains `VehicleCrashTables`, built once on first use (`FAST_CRASH`). Restitution of crumpling bodywork falls quickly with closing speed, so each curve is a table sampled every 0.5 m/s up to 64 m/s and read with `BilliardTables::Lerp`:
+
+```cpp
+const float eCar  = FAST_CRASH.CarRestitution(closingSpeed);    // vehicle against vehicle: 0.05 + 0.40 e^(-v/6)
+const float eRoad = FAST_CRASH.RoadRestitution(closingSpeed);   // vehicle against the road: 0.06 + 0.26 e^(-v/11)
+const float share = FAST_CRASH.Blast(distance / radius);        // Friedlander-like: full at the seat of the blast, nothing at the edge
+// friction: VehicleCrashTables::kCarFriction (0.35, metal on metal), kRoadFriction (0.58, tyres on tarmac)
+```
+
+Use with `GamePhysics::ContactImpulse` / `GroundContact` (see `Physics-Example-Usage.md`). No `exp()` is called per collision.

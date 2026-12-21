@@ -77,7 +77,7 @@ void DrawVectorText(Renderer& r, const std::wstring& text, float x, float y,
 void DrawUiText(Renderer& r, const std::wstring& text, float x, float y, float h,
                 const MyColor& col, bool centered = false, float maxWidth = 0.0f);
 void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h,
-                const MyColor& col, float time, float age);
+                const MyColor& col, float time, float age, float maxWidth = 0.0f);
 void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h,
                 const MyColor& col, float time, float pop);
 ```
@@ -95,6 +95,14 @@ void DrawNumber(Renderer& r, int value, int digits, float x, float y, float h,
   colour, thin white-hot core). `cx, cy` = centre of the whole word,
   `h` = letter height, `time` = running clock, `age` = seconds since
   the banner first appeared.
+  `maxWidth` > 0 shrinks the whole banner so it fits that many pixels
+  (there is no minimum size). The default 0 leaves `h` unchanged. To keep
+  a banner centred and on screen:
+
+```cpp
+MyVectorText::DrawBanner(renderer, msg, screenW * 0.5f, screenH * 0.3f, 40.0f,
+                         colour, time, age, screenW * 0.92f);
+```
 - `DrawNumber` is a 7-segment number built from stroke quads,
   swaying in 3D: `digits` columns (leading zeros are dimmed), `pop`
   0..1 enlarges it when points score.
@@ -247,3 +255,14 @@ void DrawDmdScorePanel(Renderer& r, float w, int score, float pop,
   stub harnesses only (g++ 13.3.0, C++17); the look on real hardware
   — dot size, amber colour, dim-dot visibility — is still to prove
   on Daniel's Windows machine (Classic Pinball finish, 8 Dec 2026).
+
+## Capturing vector drawing as 3D geometry
+
+`SetCapture(fn, user)` hands every mesh face and world polygon (world space, with its colour) to `fn` instead of culling and queueing it. A game can use it to turn a vector scene into lit 3D models (see `g_Scene3DActive`, DirectX 11).
+
+```cpp
+static void Take(void* user, const MyVector* pts, int n, const MyColor& colour) { /* collect the polygon */ }
+vr.SetCapture(Take, &myData);
+DrawScene(vr);
+vr.SetCapture(nullptr, nullptr);
+```

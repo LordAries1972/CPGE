@@ -738,6 +738,7 @@ void DX11Renderer::Cleanup() {
         InvalidateTextFormatCache();
         m_d2dDevice.Reset();
         m_d2dContext.Reset();
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();
         m_dwriteFactory.Reset();
         m_d2dFactory.Reset();
@@ -1545,6 +1546,34 @@ bool DX11Renderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0,
     return true;
 }
 
+// Snapshot the frame drawn so far and draw it again, scaled into the inset rectangle.
+bool DX11Renderer::BeginInset(float x, float y, float scaleX, float scaleY)
+{
+    m_insetX = x; m_insetY = y; m_insetSX = scaleX; m_insetSY = scaleY;
+    return m_d2dRenderTarget != nullptr;
+}
+
+void DX11Renderer::EndInset()
+{
+    Gpu2DFlush();                                                   // everything queued must be on the target first
+    if (!m_d2dRenderTarget) return;
+    ID2D1RenderTarget* rt = m_d2dRenderTarget.Get();
+    const D2D1_SIZE_U px = rt->GetPixelSize();
+    // Re-made only when the target or its size changes (never per frame).
+    if (!m_insetCopy || m_insetOwner != rt || m_insetCopy->GetPixelSize().width != px.width || m_insetCopy->GetPixelSize().height != px.height)
+    {
+        float dpiX = 96.0f, dpiY = 96.0f;
+        rt->GetDpi(&dpiX, &dpiY);
+        m_insetCopy.Reset();
+        if (FAILED(rt->CreateBitmap(px, nullptr, 0, D2D1::BitmapProperties(rt->GetPixelFormat(), dpiX, dpiY), &m_insetCopy))) return;
+        m_insetOwner = rt;
+    }
+    if (FAILED(m_insetCopy->CopyFromRenderTarget(nullptr, rt, nullptr))) return;
+    const D2D1_SIZE_F size = rt->GetSize();
+    rt->DrawBitmap(m_insetCopy.Get(), D2D1::RectF(m_insetX, m_insetY, m_insetX + size.width * m_insetSX, m_insetY + size.height * m_insetSY),
+                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
+
 bool DX11Renderer::LoadSlotImage(int slot, const std::wstring& assetName)
 {
     const std::filesystem::path file = AssetsDir / assetName;
@@ -1771,6 +1800,7 @@ bool DX11Renderer::Resize(uint32_t width, uint32_t height)
 
         // Now release the render target (no derived resources alive → ref count reaches 0
         // immediately, releasing the internal IDXGISurface ref on the swap chain back buffer).
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();
 
         // Release the device context and D2D device last; the device may hold internal
@@ -2764,6 +2794,7 @@ void DX11Renderer::ApplyRenderAngleChange()
         m_d3dContext->PSSetShaderResources(0, 1, &nullSRV);
         m_pixelBrush.Reset();                                                   // re-created on first use (as after a resize)
         m_videoBitmap.Reset();                                                  // tied to the D2D target (the movie player re-creates it)
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();
         dxgiSurface.Reset();
         m_renderTargetView.Reset();
@@ -3628,6 +3659,7 @@ bool DX11Renderer::SetFullScreen(void)
         }
 
         // Release render target views and other resources
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();                                              // Release D2D render target
         m_d2dContext.Reset();                                                   // Release D2D context
         dxgiSurface.Reset();                                                    // Release DXGI surface
@@ -3940,6 +3972,7 @@ bool DX11Renderer::SetFullExclusive(uint32_t width, uint32_t height)
         }
 
         // Release render target views and other resources before resize
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();      // Release Direct2D render target
         m_d2dContext.Reset();           // Release Direct2D context
         dxgiSurface.Reset();            // Release DXGI surface
@@ -4210,6 +4243,7 @@ bool DX11Renderer::SetWindowedScreen(void)
         }
 
         // Release render target views and other resources
+        m_insetCopy.Reset();
         m_d2dRenderTarget.Reset();                                              // Release D2D render target
         m_d2dContext.Reset();                                                   // Release D2D context
         dxgiSurface.Reset();                                                    // Release DXGI surface
@@ -4482,6 +4516,7 @@ bool DX11Renderer::SetDisplayMode(DisplayMode mode, int width, int height, int r
 
                 // Release all swap-chain-dependent resources before any mode change.
                 if (m_d2dContext) { m_d2dContext->SetTarget(nullptr); m_d2dContext->Flush(); D2DBusy.store(false); }
+                m_insetCopy.Reset();
                 m_d2dRenderTarget.Reset();
                 m_d2dContext.Reset();
                 dxgiSurface.Reset();

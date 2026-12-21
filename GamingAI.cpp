@@ -117,7 +117,7 @@ public:
     std::unordered_map<uint64_t, AIGameStrategy> strategies, demoStrategies;
     // Low-cost live profiles are updated from value-only frames and consumed
     // by strategy lookup without file IO or model traversal on the game path.
-    std::array<AIGameStrategy, 64> liveHumanStrategies{}, liveDemoStrategies{};
+    std::array<AIGameStrategy, kAiLastArcadeScene + 1> liveHumanStrategies{}, liveDemoStrategies{};
     // One outstanding recovery job bounds both work and memory. The render
     // thread uses try-locks; it keeps its safe local planner while waiting.
     std::mutex recoveryMutex;
@@ -186,20 +186,20 @@ public:
 
     static int64_t Now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
     static uint64_t Key(int s, int p) { return (static_cast<uint64_t>(static_cast<uint32_t>(p)) << 32) | static_cast<uint32_t>(s); }
-    static bool Valid(int s, int p) { return s >= 0 && s < 64 && p >= 0 && p < 256; }
+    static bool Valid(int s, int p) { return s >= 0 && s <= kAiLastArcadeScene && p >= 0 && p < 256; }
     static std::string Name(const Session& s) { return "game-" + std::to_string(s.scene) + "-player-" + std::to_string(s.player) + "-" + std::to_string(s.id); }
 
     static const char* GameId(int scene) {
         static constexpr const char* ids[] = {"asteroids","guardian","scoptiliptic","scramble","chomper","planet-assault",
             "neon-arena","trench-run","voxel-guard","chomper-3d","marble-madness","jumpman","gyrospace","dungeon",
-            "spiral-tunnel","morpheous","dominion","project-x","space-spartans","incoming","stix","tempest","battle-zone",
+            "spiral-tunnel","morpheous","dominion","danger-zone","space-spartans","incoming","stix","tempest","battle-zone",
             "tutankham","decention","burger-master","dungeon-crawl","racing","chess","chess-3d","xiangqi","soldier-on","street-thug","system-explorer",
-            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027","vault-runner-2026","terror-light","speed-raider-2026","music-master-2027","five-hundred","cribbage","pool","texas-holdem","classic-pinball"};
+            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027","vault-runner-2026","terror-light","speed-raider-2026","music-master-2027","five-hundred","cribbage","pool","texas-holdem","classic-pinball","bridge","uni-bash","blackjack","slot-machine","surrounded","boss-leader","deadly-disc","summit-watch","deadly-driving","victoria-racing"};
         static_assert(sizeof(ids)/sizeof(ids[0]) == kAiLastArcadeScene-4, "every arcade scene needs a history id");
         return scene >= 5 && scene <= kAiLastArcadeScene ? ids[scene-5] : "engine";
     }
     // Scenes added after System Explorer (39 onward) were once recorded under the placeholder id "engine": those files must stay readable.
-    static bool KnownGameId(const nlohmann::json& id, int scene) { return id == GameId(scene) || (scene > 38 && scene <= kAiLastArcadeScene && id == "engine"); }
+    static bool KnownGameId(const nlohmann::json& id, int scene) { return id == GameId(scene) || (scene == 22 && id == "project-x") /* its id before the rename */ || (scene > 38 && scene <= kAiLastArcadeScene && id == "engine"); }
     static nlohmann::json FrameLayout() {
         return {"dt","score","lives","wave","mode","x","y","moveX","moveY","aimX","aimY","buttons","playing",
             "hasPosition","over","complete","floor","area","height","health","armour","weapon","ammo","hostiles","cursorX","cursorY","actions","playback",
@@ -284,7 +284,7 @@ public:
         const auto& table = demo ? demoStrategies : strategies;
         const auto it = table.find(Key(s,p));
         if (it != table.end()) result = it->second;
-        if (s >= 0 && s < 64) {
+        if (s >= 0 && s <= kAiLastArcadeScene) {
             const AIGameStrategy& live = (demo ? liveDemoStrategies : liveHumanStrategies)[s];
             if (live.ready) {
                 result.aggression = (std::clamp)(result.aggression * 0.65f + live.aggression * 0.35f, 0.0f, 1.0f);
@@ -325,7 +325,7 @@ public:
     }
     // Newest presentation context per scene (index 0 human, 1 demo). `live` is touched on the game thread under lifecycleMutex; `persisted` is filled by the worker from the
     // replay-context.json file (cacheMutex) so a context survives a restart.
-    std::array<std::array<AIReplayContext,2>,64> live{}, persisted{};
+    std::array<std::array<AIReplayContext,2>,kAiLastArcadeScene + 1> live{}, persisted{};
     nlohmann::json replayFile = nlohmann::json::object();
     static bool SameReplay(const AIReplayContext& a, const AIReplayContext& b) {
         return a.valid==b.valid && a.mode==b.mode && a.view==b.view && a.weather==b.weather && a.seed==b.seed && std::strncmp(a.track,b.track,sizeof(a.track))==0
@@ -345,7 +345,7 @@ public:
     }
     void Observe(AIGameFrame frame) {
         last = frame;
-        if (frame.scene >= 0 && frame.scene < 64) {
+        if (frame.scene >= 0 && frame.scene <= kAiLastArcadeScene) {
             std::lock_guard<std::mutex> lock(cacheMutex);
             AIGameStrategy& live = (frame.demo ? liveDemoStrategies : liveHumanStrategies)[frame.scene];
             const float dt = (std::clamp)(frame.dt, 0.0f, 0.25f);
@@ -359,7 +359,7 @@ public:
             live.predictionSeconds += ((std::clamp)(0.08f + movement * 0.18f, 0.0f, 0.30f) - live.predictionSeconds) * weight;
             if (frame.hostiles > 0) live.preferredRange += (14.0f + danger * 8.0f - live.preferredRange) * weight;
         }
-        if (frame.replay.valid && frame.scene>=0 && frame.scene<64) live[frame.scene][frame.demo?1:0]=frame.replay;
+        if (frame.replay.valid && frame.scene>=0 && frame.scene<=kAiLastArcadeScene) live[frame.scene][frame.demo?1:0]=frame.replay;
         if (record && session && active) { Event e = Make(Update); Push(e); }
         if (frame.complete) Finish(AIGameEnd::Complete);
         if (frame.over && !wasOver) {
@@ -533,7 +533,7 @@ public:
             std::ifstream in(directory/"replay-context.json"); nlohmann::json j; if (in) in>>j;
             if (Compatible(j) && j.contains("contexts") && j["contexts"].is_object()) {
                 replayFile=j["contexts"]; std::lock_guard<std::mutex> lock(cacheMutex);
-                for (int sc=0; sc<64; ++sc) for (int src=0; src<2; ++src) {
+                for (int sc=0; sc<=kAiLastArcadeScene; ++sc) for (int src=0; src<2; ++src) {
                     const std::string key=std::to_string(sc)+(src?"-demo":"-human");
                     if (replayFile.contains(key)) persisted[sc][src]=ReplayFromJson(replayFile[key]);
                 }
@@ -866,7 +866,7 @@ AIGameFlow GamingAI::AdvanceGameLifecycle(int scene,bool demo,bool reset,float d
     return m_gameHistory->Advance(scene,demo,reset,dt,confirm,cancel,allow,player);
 }
 bool GamingAI::GetReplayContext(int scene, bool demo, AIReplayContext& out) const {
-    if (scene<0 || scene>=64 || !m_gameHistory) return false;
+    if (scene<0 || scene>kAiLastArcadeScene || !m_gameHistory) return false;
     auto& h=*m_gameHistory; const int src=demo?1:0;
     { std::lock_guard<std::mutex> lock(h.lifecycleMutex); if (h.live[scene][src].valid) { out=h.live[scene][src]; return true; } }
     std::lock_guard<std::mutex> lock(h.cacheMutex);
@@ -6774,6 +6774,19 @@ AIMarketQuote GamingAI::QuoteMarket(const AIMarketFacts& f)
     q.mult = (std::clamp)(std::exp(-0.85f * q.supply), 0.42f, 2.35f);                 // plenty -> cheap, scarce -> dear
     q.price = (std::max)(5, static_cast<int>(static_cast<float>(f.basePrice) * q.mult + 0.5f)); return q;
 }
+// SHOPPING POLICY for a pilot docked at a port.  Each candidate row carries its price and a priority weight (set by the game adapter from what the ship lacks: guns and shields highest, scanners lowest;
+// weight <= 0 = not wanted).  A reserve of 20% of the credits (at least 300) is kept for repairs and fuel, then the highest weight wins; equal weights prefer the dearer (better) part.
+// Called repeatedly until it returns -1, so one visit can buy several things.  No allocation, O(count).
+int GamingAI::PlanShopPick(const int* price, const float* weight, int count, int credits)
+{
+    const int reserve = (std::max)(300, credits / 5), spend = credits - reserve; int best = -1; float bw = 0.0f;
+    for (int i = 0; i < count; ++i)
+    {
+        if (weight[i] <= 0.0f || price[i] <= 0 || price[i] > spend) continue;
+        if (best < 0 || weight[i] > bw || (weight[i] == bw && price[i] > price[best])) { best = i; bw = weight[i]; }
+    }
+    return best;
+}
 float GamingAI::MarketTrade(float delta, int units, bool bought) { return (std::clamp)(delta + (bought ? -0.035f : 0.035f) * static_cast<float>(units), -1.0f, 1.0f); }
 float GamingAI::MarketRecover(float delta, float seconds) { return delta * std::exp(-(std::max)(0.0f, seconds) * 0.004f); }      // a half-life of about three minutes
 AIAvoidOrders GamingAI::AvoidObstacles(const AIObstacle* obs, int n, float gx, float gy, float gz, float speed)
@@ -12110,10 +12123,11 @@ AIToadPace GamingAI::PlanToadPace(int level, int difficulty)
     out.speedMul = kSpeed[d] * (1.0f + 0.75f * p);
     out.crowding = (std::min)(1.0f, 0.12f * static_cast<float>(d) + 0.75f * p);
     out.timeLimit = (std::max)(22.0f, kTime[d] - 10.0f * p);
-    out.diveShare = (lv < 3) ? 0.0f : (std::min)(0.66f, 0.18f + 0.08f * static_cast<float>(d) + 0.35f * p);
-    out.crocodiles = (lv < 4) ? 0 : ((lv < 30) ? 1 : ((lv < 250) ? 1 + (d >= 2 ? 1 : 0) : 2));
-    out.snake = lv >= ((d >= 2) ? 2 : 3);
-    out.homeCroc = lv >= ((d >= 2) ? 4 : 6);
+    // Level 1 is the gentle introduction; every kind of enemy is out from level 2.
+    out.diveShare = (lv < 2) ? 0.0f : (std::min)(0.66f, 0.18f + 0.08f * static_cast<float>(d) + 0.35f * p);
+    out.crocodiles = (lv < 2) ? 0 : ((lv < 10) ? 1 : ((lv < 60) ? 1 + (d >= 2 ? 1 : 0) : 2));
+    out.snake = lv >= 2;
+    out.homeCroc = lv >= 2;
     return out;
 }
 
@@ -12122,9 +12136,9 @@ AIToadPace GamingAI::PlanToadPace(int level, int difficulty)
 // or the friend when they are on the way.  Only the first move is played; the game asks again at the next decision.  No heap use.
 namespace
 {
-    constexpr int   kToadBeam = 96, kToadDepth = 28;    // 28 periods = 5.6 s, enough to see across the whole board
+    constexpr int   kToadBeam = 96, kToadDepth = 28;    // 28 periods = 5.3 s, enough to see across the whole board and back down a few rows
     constexpr int   kToadXBuckets = 64;
-    constexpr float kToadSettle = 0.06f;                // seconds sat after a landing before the next hop starts
+    constexpr float kToadSettle = 0.05f;                // seconds sat after a landing before the next hop starts
     struct ToadNode { float x, cost, score; uint8_t row, first, mate; };
 
     // Plays one move from `n` starting at time t; false if the toad would die on the way.
@@ -12161,8 +12175,9 @@ namespace
     }
 
     // One search at a given caution.  Returns the first move of the best route, or -1 when every move dies.
-    int ToadSearch(const AIToadWorld& w, float margin)
+    int ToadSearch(const AIToadWorld& w, float margin, int& lived)
     {
+        lived = 0;                                      // periods survived; kToadDepth = a way home or alive to the horizon
         ToadNode beam[kToadBeam], next[kToadBeam * kAiToadMoves];
         int16_t seen[kAiToadRows][2][kToadXBuckets];    // (row, carrying, x) -> index in `next`
         int count = 1, bestMove = -1, foundAt = -1;
@@ -12179,7 +12194,10 @@ namespace
                     ToadNode n = beam[i];
                     if (!ToadSimulate(w, n, m, period * static_cast<float>(depth), margin)) continue;
                     if (depth == 0) n.first = static_cast<uint8_t>(m);
-                    n.cost += (m == 0) ? 0.2f : ((m == 2) ? 1.0f : ((m >= 3) ? 0.5f : 0.0f));
+                    n.cost += (m == 0) ? 0.4f : ((m == 2) ? 0.6f : ((m >= 3) ? 0.5f : 0.0f));
+                    // Time spent short of home costs, so of two routes to the same place the one that hops NOW wins.  Without this a
+                    // wait was nearly free and, with no route home in sight yet, the toad put off the same hop again and again.
+                    n.cost += 0.05f * static_cast<float>(w.goalRow - n.row);
                     // nearest open bay to this column; the fly's bay while it lasts
                     int bay = -1;
                     for (int b = 0; b < kAiToadBays; ++b)
@@ -12194,12 +12212,27 @@ namespace
                     }
                     const float off = (bay < 0) ? 0.0f : std::fabs(n.x - w.bayX[bay]);
                     n.score = 10.0f * static_cast<float>(n.row) - off * ((n.row >= w.goalRow - 3) ? 1.5f : 0.3f) + (n.mate ? 25.0f : 0.0f) - n.cost;
+                    // TOP ROW DEAD END: the row under the bays carries the toad one way.  With no open bay it can still get under
+                    // before being swept off, this spot is worth less than a row lower, so it hops back down and lines up again.
+                    if (n.row == w.goalRow - 1 && w.drift[n.row] != 0.0f)
+                    {
+                        const float way = (w.drift[n.row] > 0.0f) ? 1.0f : -1.0f;
+                        const float room = w.half - way * n.x;                      // distance left to the edge it is heading for
+                        bool reachable = false;
+                        for (int b = 0; b < kAiToadBays && !reachable; ++b)
+                        {
+                            const float ahead = (w.bayX[b] - n.x) * way;            // how far downstream that bay is
+                            reachable = w.bayOpen[b] && ahead > -0.9f && ahead < room;
+                        }
+                        if (!reachable) n.score -= 18.0f;
+                    }
                     if (w.drift[n.row] != 0.0f) n.score -= 3.0f * (std::max)(0.0f, std::fabs(n.x) - (w.half - 2.0f));   // keep off the screen edges
                     const int bucket = (std::clamp)(static_cast<int>((n.x + 10.5f) * 3.0f), 0, kToadXBuckets - 1);
                     int16_t& slot = seen[n.row][n.mate][bucket];
                     if (slot < 0) { slot = static_cast<int16_t>(made); next[made++] = n; }
                     else if (n.score > next[slot].score) next[slot] = n;
                 }
+            if (made > 0) lived = depth + 1;
             if (foundAt >= 0 && depth >= foundAt + 3) break;    // a few extra periods may find a better bay
             count = (std::min)(made, kToadBeam);
             if (made > kToadBeam) std::nth_element(next, next + kToadBeam, next + made, [](const ToadNode& a, const ToadNode& b) { return a.score > b.score; });
@@ -12212,17 +12245,25 @@ namespace
                 bestMove = beam[top].first;
             }
         }
+        if (foundAt >= 0) lived = kToadDepth;
         return bestMove;
     }
 }
 
-// A cautious search first; when that leaves no move at all, an exact one; when even that fails, sit still.
+// Cautious first.  A search whose routes all die before the horizon is not trusted: the next, less cautious one is tried and
+// the move that stays alive longest is played (a tight gap now beats a comfortable trap).  When every move dies, sit still.
 int GamingAI::PilotToad(const AIToadWorld& world)
 {
     if (!world.deadly || world.row < 0 || world.row >= world.goalRow || world.goalRow >= kAiToadRows) return 0;
-    int move = ToadSearch(world, 0.12f);
-    if (move < 0) move = ToadSearch(world, 0.0f);
-    return (move < 0) ? 0 : move;
+    int best = 0, longest = -1;
+    for (const float margin : { 0.18f, 0.09f, 0.0f })
+    {
+        int lived = 0;
+        const int move = ToadSearch(world, margin, lived);
+        if (move >= 0 && lived > longest) { best = move; longest = lived; }
+        if (longest >= kToadDepth) break;
+    }
+    return best;
 }
 
 // Squadron Fighter: an area's pressure.  Like Toadster it climbs without pause over all 2000 areas, quickly at first and ever more gently (p = climb / (climb + 180)),
@@ -12338,6 +12379,478 @@ AICrestaOrder GamingAI::PilotCresta(const AICrestaFacts& f)
     out.fire = true;
     out.formation = f.formationReady && f.parts >= 1 && !f.phoenix && (nearest < 1.6f || f.bossActive);
     return out;
+}
+
+// ---- SURROUNDED ----------------------------------------------------------------------------------------------------------------------------------------------------
+// The pace is a pure function of the survival second, the difficulty and the scenario's density.  Enemies are unlocked in the game's kind order; `kFirst` is the second the
+// first of each kind may appear on NORMAL (the game's own table repeats these for the Bestiary and must stay in step).
+AISurroundPace GamingAI::PlanSurroundPace(float t, int difficulty, int densityPct)
+{
+    static const float kFirst[kAiSurroundKinds] = { 0.0f, 30.0f, 60.0f, 90.0f, 120.0f, 150.0f, 180.0f, 210.0f, 240.0f, 270.0f, 300.0f, 330.0f, 360.0f, 420.0f };
+    static const float kRate[4] = { 0.70f, 1.00f, 1.30f, 1.70f }, kHp[4] = { 0.80f, 1.00f, 1.25f, 1.60f }, kHit[4] = { 0.80f, 1.00f, 1.30f, 1.70f }, kUnlock[4] = { 1.30f, 1.00f, 0.85f, 0.70f };
+    const int d = difficulty < 0 ? 0 : (difficulty > 3 ? 3 : difficulty);
+    if (t < 0.0f) t = 0.0f;
+    const float dens = (densityPct < 20 ? 20 : (densityPct > 300 ? 300 : densityPct)) * 0.01f;
+    AISurroundPace p;
+    p.spawnPerSec = (0.9f + t / 45.0f) * kRate[d] * dens;                                  // the circle thickens every 45 seconds
+    if (p.spawnPerSec > 14.0f) p.spawnPerSec = 14.0f;
+    p.maxAlive = 60 + static_cast<int>(t / 3.0f);
+    if (p.maxAlive > 230) p.maxAlive = 230;
+    p.hpScale = (1.0f + t / 150.0f) * kHp[d];                                              // progressive enemies: +1x health every 150 seconds
+    p.speedScale = 1.0f + (t / 600.0f > 0.5f ? 0.5f : t / 600.0f);
+    p.damageScale = kHit[d] * (1.0f + (t / 900.0f > 0.6f ? 0.6f : t / 900.0f));
+    p.eliteChance = (t / 1500.0f > 0.2f ? 0.2f : t / 1500.0f) * (d >= 2 ? 1.5f : 1.0f);
+    p.surgeEvery = (55.0f - (t / 20.0f > 25.0f ? 25.0f : t / 20.0f)) / (d >= 2 ? 1.25f : 1.0f);
+    p.surgeSize = 10 + static_cast<int>(t / 25.0f);
+    if (p.surgeSize > 70) p.surgeSize = 70;
+    p.beaconEvery = 28.0f;
+    p.variety = 1;
+    for (int k = 1; k < kAiSurroundKinds; ++k) if (kFirst[k] * kUnlock[d] <= t) p.variety = k + 1;
+    return p;
+}
+
+// The pilot flies the ship out of the circle: 16 headings, each tried for three-quarters of a second against where every danger will be; open space and the nearest cell
+// pull it on.  When the ring closes (a crowd with no clear heading) it hops, and burns the thrusters while a gap is open.
+// ---- DEADLY DISC policy ------------------------------------------------------------------------------------------------------------------------------------------------
+// Breadth-first over the grid: the first goal reached is the nearest, and each cell carries the heading it was first left by.  Static storage: nothing allocates.
+int GamingAI::RouteDisc(const uint8_t* flags, int w, int h, int sx, int sz)
+{
+    // cheapest way to any goal: an ordinary cell costs 1, one crowding an enemy 4 more, one holding a tree to be felled 6 more (fixed storage, no allocation)
+    if (!flags || w <= 0 || h <= 0 || w * h > kAiDiscMaxCells || sx < 0 || sz < 0 || sx >= w || sz >= h) return -1;
+    static uint64_t heap[kAiDiscMaxCells * 4];                                          // cost in the high half, cell in the low: a min-heap
+    static int cost[kAiDiscMaxCells];
+    static uint8_t from[kAiDiscMaxCells];                                              // 0 = unreached, 1..4 = first heading + 1, 5 = the start
+    memset(from, 0, static_cast<size_t>(w) * static_cast<size_t>(h));
+    static const int dx[4] = { 1, 0, -1, 0 }, dz[4] = { 0, 1, 0, -1 };
+    const std::greater<uint64_t> later;
+    const int start = sz * w + sx;
+    size_t size = 0;
+    heap[size++] = static_cast<uint64_t>(start); from[start] = 5; cost[start] = 0;
+    while (size > 0)
+    {
+        std::pop_heap(heap, heap + size, later);
+        const uint64_t top = heap[--size];
+        const int c = static_cast<int>(top & 0xFFFFFFFFu), x = c % w, z = c / w;
+        if (static_cast<int>(top >> 32) > cost[c]) continue;                            // (an older, dearer entry for this cell)
+        if (c != start && (flags[c] & kAiDiscGoal)) return from[c] - 1;
+        for (int d = 0; d < 4; ++d)
+        {
+            const int nx = x + dx[d], nz = z + dz[d];
+            if (nx < 0 || nz < 0 || nx >= w || nz >= h) continue;
+            const int n = nz * w + nx;
+            if (flags[n] & kAiDiscBlocked) continue;
+            const int total = cost[c] + 1 + ((flags[n] & kAiDiscDanger) ? 4 : 0) + ((flags[n] & kAiDiscCut) ? 6 : 0);
+            if ((from[n] != 0 && total >= cost[n]) || size >= static_cast<size_t>(kAiDiscMaxCells) * 4) continue;
+            from[n] = (c == start) ? static_cast<uint8_t>(d + 1) : from[c]; cost[n] = total;
+            heap[size++] = (static_cast<uint64_t>(total) << 32) | static_cast<uint64_t>(n);
+            std::push_heap(heap, heap + size, later);
+        }
+    }
+    return -1;
+}
+int GamingAI::DiscSpace(const uint8_t* flags, int w, int h, int sx, int sz, int limit)
+{
+    if (!flags || w <= 0 || h <= 0 || w * h > kAiDiscMaxCells || sx < 0 || sz < 0 || sx >= w || sz >= h || (flags[sz * w + sx] & kAiDiscBlocked)) return 0;
+    static int queue[kAiDiscMaxCells];
+    static uint8_t seen[kAiDiscMaxCells];
+    memset(seen, 0, static_cast<size_t>(w) * static_cast<size_t>(h));
+    int head = 0, tail = 0;
+    queue[tail++] = sz * w + sx; seen[sz * w + sx] = 1;
+    while (head < tail && tail < limit)
+    {
+        const int c = queue[head++], x = c % w, z = c / w;
+        const int n[4] = { (x + 1 < w) ? c + 1 : -1, (z + 1 < h) ? c + w : -1, (x > 0) ? c - 1 : -1, (z > 0) ? c - w : -1 };
+        for (int k = 0; k < 4; ++k) if (n[k] >= 0 && !seen[n[k]] && !(flags[n[k]] & kAiDiscBlocked)) { seen[n[k]] = 1; queue[tail++] = n[k]; }
+    }
+    return tail;
+}
+// Commit to a heading.  It is kept while it stays safe and open; it changes only for danger, a wall, or an option that is clearly better once the hold has run out.
+int GamingAI::RouteLanes(const AILaneLink* links, int count, int from, int to, float x, float goalX)
+{
+    constexpr int kNodes = 256;
+    if (from == to || from < 0 || to < 0 || from >= kNodes || to >= kNodes) return -1;
+    int hops[kNodes], queue[kNodes];
+    for (int& h : hops) h = -1;
+    int head = 0, tail = 0;
+    hops[to] = 0; queue[tail++] = to;                                                   // counted outward from the goal
+    while (head < tail)
+    {
+        const int n = queue[head++];
+        for (int i = 0; i < count; ++i)
+        {
+            const int other = (links[i].a == n) ? links[i].b : ((links[i].b == n) ? links[i].a : -1);
+            if (other >= 0 && other < kNodes && hops[other] < 0) { hops[other] = hops[n] + 1; queue[tail++] = other; }
+        }
+    }
+    if (hops[from] < 0) return -1;
+    int best = -1; float bestCost = 1.0e9f;
+    for (int i = 0; i < count; ++i)                                                     // among switches one hop nearer the goal, take the handiest
+    {
+        const int other = (links[i].a == from) ? links[i].b : ((links[i].b == from) ? links[i].a : -1);
+        if (other < 0 || other >= kNodes || hops[other] != hops[from] - 1) continue;
+        const float a = links[i].x - x, b = links[i].x - goalX, cost = (a < 0.0f ? -a : a) + 0.3f * (b < 0.0f ? -b : b);
+        if (cost < bestCost) { bestCost = cost; best = i; }
+    }
+    return best;
+}
+
+// Summit Watch.  In order of priority: warp; strike a watcher in sight; escape a gaze (to a safe vessel, a newly built one, or by jumping);
+// move up into a safe higher vessel; win back the energy left lying below; then climb - boulders first on the best safe tile, then a vessel.
+// DEADLY DRIVING - the deadliest crash.  Every frame each vehicle is projected forward to the moment the player could reach it, at three approach
+// speeds; the choice is the hit whose explosion (and the chain it starts) catches the most money, discounted when something else would be struck on the
+// way there.  Once wrecked: aftertouch toward the best cluster still whole, and the shockwave when it pays.  Cost: at most 56 x 3 x 56 cheap tests.
+namespace
+{
+    struct DrivingMemory { int scenario = 0; int best[kAiDrivingPlans] = {}; int tried = 0; };
+    constexpr int kDrivingMemory = 64;
+    DrivingMemory g_drivingMemory[kDrivingMemory];
+}
+int GamingAI::PickDrivingPlan(int scenario)
+{
+    const DrivingMemory& d = g_drivingMemory[static_cast<unsigned>(scenario) % kDrivingMemory];
+    if (d.scenario != scenario) return 0;
+    for (int p = 0; p < kAiDrivingPlans; ++p) if (!(d.tried & (1 << p))) return p;        // try every style once
+    int best = 0;
+    for (int p = 1; p < kAiDrivingPlans; ++p) if (d.best[p] > d.best[best]) best = p;     // then keep the deadliest
+    return best;
+}
+void GamingAI::LearnDrivingPlan(int scenario, int plan, int damage)
+{
+    if (plan < 0 || plan >= kAiDrivingPlans) return;
+    DrivingMemory& d = g_drivingMemory[static_cast<unsigned>(scenario) % kDrivingMemory];
+    if (d.scenario != scenario) { d = DrivingMemory(); d.scenario = scenario; }
+    d.tried |= 1 << plan;
+    if (damage > d.best[plan]) d.best[plan] = damage;
+}
+AIDrivingMove GamingAI::PlanDeadlyDriving(const AIDrivingFacts& f)
+{
+    AIDrivingMove m;
+    if (f.crashed)
+    {
+        // the richest cluster still whole, and what a shockwave would catch right now
+        float bestScore = 0.0f, bx = 0.0f, bz = 0.0f; int caught = 0, caughtValue = 0;
+        for (int i = 0; i < f.count; ++i)
+        {
+            const AIDrivingCar& c = f.car[i];
+            if (c.burst) continue;
+            const float d = std::sqrt(c.dx * c.dx + c.dz * c.dz);
+            if (d < 19.0f) { ++caught; caughtValue += c.value; }
+            float cluster = 0.0f;
+            for (int j = 0; j < f.count; ++j)
+            {
+                const AIDrivingCar& o = f.car[j];
+                const float ex = o.dx - c.dx, ez = o.dz - c.dz;
+                if (!o.burst && ex * ex + ez * ez < 144.0f) cluster += static_cast<float>(o.value);
+            }
+            const float score = cluster / (10.0f + d);
+            if (score > bestScore) { bestScore = score; bx = c.dx; bz = c.dz; }
+        }
+        m.steer = (std::max)(-1.0f, (std::min)(1.0f, bx * 0.25f));
+        m.push  = (std::max)(-1.0f, (std::min)(1.0f, bz * 0.20f));
+        m.detonate = f.shockReady && (caughtValue >= 150000 || caught >= 4 || (f.stageT > 3.5f && caught >= 1));
+        return m;
+    }
+    static const float kPace[3] = { 36.0f, 52.0f, 68.0f };
+    float bestScore = 0.0f, bestX = f.x, bestPace = 68.0f; int bestValue = 0;
+    for (int i = 0; i < f.count; ++i)
+    {
+        const AIDrivingCar& c = f.car[i];
+        for (int p = 0; p < 3; ++p)
+        {
+            const float closing = kPace[p] - c.vz;
+            if (closing < 8.0f) continue;
+            const float t = c.dz / closing;
+            if (t < 0.15f || t > 9.0f) continue;
+            const float hx = f.x + c.dx + c.vx * t, hz = f.z + c.dz + c.vz * t;
+            if (std::fabs(hx) > f.roadHalf + 5.0f || std::fabs(hx - f.x) > t * kPace[p] * 0.16f + 1.0f) continue;       // cannot get there
+            float haul = 0.0f;
+            for (int j = 0; j < f.count; ++j)
+            {
+                const AIDrivingCar& o = f.car[j];
+                const float ex = f.x + o.dx + o.vx * t - hx, ez = f.z + o.dz + o.vz * t - hz, d2 = ex * ex + ez * ez;
+                const float reach = c.blast + 6.0f;                                        // the blast, and the slide of what it throws
+                if (d2 >= reach * reach) continue;
+                const float near01 = 1.0f - std::sqrt(d2) / reach;
+                haul += static_cast<float>(o.value) * (0.35f + near01) * (o.heavy ? (f.plan == 1 ? 2.4f : 1.5f) : 1.0f);      // a heavy sets off its own big blast
+            }
+            float score = haul * ((c.heavy && f.plan == 1) ? 1.8f : 1.0f);
+            for (int j = 0; j < f.count; ++j)                                              // something else in the way ends the run early
+            {
+                if (j == i) continue;
+                const AIDrivingCar& o = f.car[j];
+                const float oc = kPace[p] - o.vz;
+                if (oc < 8.0f) continue;
+                const float tj = o.dz / oc;
+                if (tj < 0.0f || tj > t - 0.15f) continue;
+                const float path = (hx - f.x) * (tj / t);
+                if (std::fabs(o.dx + o.vx * tj - path) < 2.4f) { score *= 0.2f; break; }
+            }
+            if (hz < f.junctionZ - 60.0f) score *= 0.45f;                                  // the junction is where the chains are
+            if (c.id == f.lastTarget) score *= 1.2f;
+            if (score > bestScore) { bestScore = score; bestX = hx; bestPace = kPace[p]; m.target = c.id; bestValue = static_cast<int>(haul); }
+        }
+    }
+    m.expected = bestValue;
+    float wantX = bestX;
+    if (f.hasRamp && f.z < f.rampZ + 4.0f && (f.plan == 2 || m.target < 0)) wantX = f.rampX;
+    for (int i = 0; i < f.count; ++i)                                                      // steer round anything that is not the target
+    {
+        const AIDrivingCar& c = f.car[i];
+        const float closing = f.speed - c.vz;
+        if (c.id == m.target || c.dz < 0.0f || closing < 8.0f || c.dz > closing * 0.8f) continue;
+        const float ox = f.x + c.dx + c.vx * (c.dz / closing);
+        if (std::fabs(ox - wantX) < 2.6f) wantX = ox + (ox > f.x ? -3.3f : 3.3f);
+    }
+    wantX = (std::max)(-f.roadHalf - 4.0f, (std::min)(f.roadHalf + 5.0f, wantX));
+    const float wantYaw = (std::max)(-0.34f, (std::min)(0.34f, (wantX - f.x) * 0.08f));
+    m.steer = (std::max)(-1.0f, (std::min)(1.0f, (wantYaw - f.yaw) * 7.0f));
+    m.boost = bestPace > 60.0f && std::fabs(m.steer) < 0.5f;
+    m.brake = bestPace < 40.0f && f.speed > bestPace + 2.0f;                               // hold back so the traffic arrives first
+    return m;
+}
+
+AISummitMove GamingAI::PlanSummitWatch(const AISummitFacts& f)
+{
+    const auto move = [](AISummitAct a, int tile) { AISummitMove m; m.act = a; m.tile = tile; return m; };
+    constexpr float kHigher = 0.2f;                     // a climb must gain at least this much
+    constexpr float kCalm = 6.0f;                       // seconds of safety worth building on
+    constexpr int   kReserve = 14;                      // energy to hold before spending freely
+    if (f.warpReady) return move(AISummitAct::Warp, -1);
+    for (int i = 0; i < f.takeCount; ++i) if (f.take[i].watcher && !f.noAbsorb) return move(AISummitAct::Absorb, f.take[i].tile);
+
+    // the best vessel already standing, and the best ground to build on
+    const AISummitSpot* husk = nullptr; float huskScore = -1.0e9f;
+    for (int i = 0; i < f.huskCount; ++i)
+    {
+        const AISummitSpot& s = f.husk[i];
+        const float score = s.height * 10.0f + (s.safe < 20.0f ? s.safe : 20.0f) * 2.0f + (s.summit && f.watchersLeft == 0 ? 500.0f : 0.0f);
+        if (score > huskScore) { huskScore = score; husk = &s; }
+    }
+    const AISummitSpot* site = nullptr; float siteScore = -1.0e9f;
+    for (int i = 0; i < f.openCount; ++i)
+    {
+        const AISummitSpot& s = f.open[i];
+        const float score = s.height * 10.0f + static_cast<float>(s.rocks) * 4.0f + (s.safe < 20.0f ? s.safe : 20.0f) * 2.0f
+                            - s.distance * 0.2f - (s.safe < kCalm ? 60.0f : 0.0f) + (s.summit ? 80.0f : 0.0f);
+        if (score > siteScore) { siteScore = score; site = &s; }
+    }
+    // the last step: every watcher gone, take the summit
+    if (f.watchersLeft == 0)
+    {
+        if (husk && husk->summit) return move(AISummitAct::Transfer, husk->tile);
+        if (site && site->summit && f.energy > 3) return move(AISummitAct::Vessel, site->tile);
+    }
+    // danger: the ground under the climber is seen, or soon will be
+    if (f.watched || f.standSafe < 1.0f)
+    {
+        if (husk && husk->safe > 2.0f) return move(AISummitAct::Transfer, husk->tile);
+        if (site && site->safe > 2.0f && f.energy > 3) return move(AISummitAct::Vessel, site->tile);
+        if (f.energy > 3) return move(AISummitAct::Jump, -1);
+    }
+    if (husk && husk->height > f.standHeight + kHigher && husk->safe > 2.0f) return move(AISummitAct::Transfer, husk->tile);
+    // the sure way up: the next step of the stair comes before any reclaiming or boulder building (that pair could circle for ever)
+    if (f.stairTile >= 0 && f.stairSafe > 1.0f)
+    {
+        if (f.stairHusk) return move(AISummitAct::Transfer, f.stairTile);
+        if (f.stairOpen && f.energy > 3) return move(AISummitAct::Vessel, f.stairTile);
+        if (!f.stairOpen && !f.noAbsorb) return move(AISummitAct::Absorb, f.stairTile);      // something grew on the step
+    }
+    // reclaim what lies at or below this level (old vessels and boulders first: they are the richest), and graze while short of energy
+    if (!f.noAbsorb && f.energy < kReserve)
+    {
+        const AISummitSpot* food = nullptr; float foodScore = -1.0e9f;
+        for (int i = 0; i < f.takeCount; ++i)
+        {
+            const AISummitSpot& s = f.take[i];
+            if (s.watcher || (site && s.tile == site->tile && s.rocks > 0)) continue;      // never eat the stair being built
+            const float score = static_cast<float>(s.energy) * 4.0f - s.distance * 0.3f - (s.height > f.standHeight + kHigher ? 20.0f : 0.0f);
+            if (score > foodScore) { foodScore = score; food = &s; }
+        }
+        if (food) return move(AISummitAct::Absorb, food->tile);
+    }
+    // climb
+    if (site)
+    {
+        const bool gains = site->height > f.standHeight + kHigher;
+        const bool wantHigher = f.standHeight < f.goalHeight + kHigher;
+        if (gains && f.energy >= 4) return move(AISummitAct::Vessel, site->tile);
+        if (wantHigher && site->rocks < 6 && f.energy >= 6) return move(AISummitAct::Boulder, site->tile);      // 2 for the stone, 3 kept back for the vessel
+    }
+    if (!f.noAbsorb) for (int i = 0; i < f.takeCount; ++i) if (!f.take[i].watcher && !(site && f.take[i].tile == site->tile)) return move(AISummitAct::Absorb, f.take[i].tile);
+    return move(AISummitAct::Wait, -1);
+}
+
+int GamingAI::SteerDisc(const AIDiscSteer& s, float dt)
+{
+    AIDiscPilot& p = discPilot;
+    p.hold -= dt; p.stuck += dt;
+    if (p.stuck > 1.0f)                                                                // barely moved for a second: give up this course and take another
+    {
+        const float mx = s.x - p.lastX, mz = s.z - p.lastZ;
+        p.lastX = s.x; p.lastZ = s.z; p.stuck = 0.0f;
+        if (mx * mx + mz * mz < 0.36f)
+        {
+            for (int k = 1; k <= 4; ++k)
+            {
+                const int d = ((p.heading < 0 ? 0 : p.heading) + k) % 4;
+                if (s.space[d] > 0.0f && s.risk[d] < 1.0f) { p.heading = d; p.hold = 0.5f; return d; }
+            }
+        }
+    }
+    auto score = [&](int d)
+    {
+        float v = -s.risk[d] * 8.0f;
+        if (d == 4) return v - 1.5f;                                                    // standing still is the last resort
+        if (s.space[d] <= 0.0f) return -1.0e9f;
+        v += (std::min)(s.space[d], 12.0f) * 0.12f;
+        if (d == s.route) v += 3.0f;
+        if (p.heading >= 0 && d == (p.heading + 2) % 4) v -= 0.8f;                     // no dithering back and forth
+        return v;
+    };
+    int best = 4; float bestScore = score(4);
+    for (int d = 0; d < 4; ++d) { const float v = score(d); if (v > bestScore) { bestScore = v; best = d; } }
+    const int cur = p.heading;
+    if (cur >= 0 && cur < 4 && s.space[cur] > 0.0f && s.risk[cur] < 0.6f && (p.hold > 0.0f || bestScore < score(cur) + 1.2f)) return cur;
+    if (best != cur) p.hold = 0.28f;
+    p.heading = best;
+    return best;
+}
+
+// ---- BOSS LEADER policy ------------------------------------------------------------------------------------------------------------------------------------------------
+int GamingAI::PilotBossCrew(const AIBossCrewFacts& f)
+{
+    // A drop that would kill comes first: bridge it, else parachute (only useful when there IS a floor), else hold the crowd back.
+    if (f.dropDepth > 13)
+    {
+        if (f.count[kAiBossJobBuild] > 0) return kAiBossJobBuild;
+        if (f.dropDepth < 999 && !f.floater && f.count[kAiBossJobFloat] > 0) return kAiBossJobFloat;
+        if (f.count[kAiBossJobBlock] > 0) return kAiBossJobBlock;
+        return -1;
+    }
+    if (f.wallHeight > 2)
+    {
+        if (!f.wallRock && f.count[kAiBossJobBash] > 0) return kAiBossJobBash;       // a tunnel lets the whole squad through
+        if (f.count[kAiBossJobBuild] > 0 && f.wallHeight <= 10) return kAiBossJobBuild;
+        if (!f.climber && f.count[kAiBossJobClimb] > 0) return kAiBossJobClimb;
+    }
+    return -1;
+}
+
+int GamingAI::ChooseBossWeapon(const int* ammo, int count, int foesNear, float dist, bool buried)
+{
+    auto has = [&](int w) { return w < count && ammo[w] != 0; };
+    if (buried && has(5)) return 5;                                                  // drill through the cover
+    if (foesNear >= 3) { if (has(6)) return 6; if (has(3)) return 3; if (has(2)) return 2; }
+    if (buried && has(6)) return 6;
+    if (dist < 22.0f && has(1)) return 1;                                            // a flat bolt at short range
+    if (dist > 70.0f && has(7)) return 7;
+    if (has(4) && foesNear >= 2) return 4;
+    return 0;                                                                        // the shell never runs out
+}
+
+int GamingAI::ChooseBossTarget(const AIBossTargetFacts* crew, int count, float noise) const
+{
+    float total = 1.0f;
+    for (int j = 0; j < kAiBossJobs; ++j) total += bossLearner.jobUse[j];
+    int best = -1; float bestScore = -1.0e9f;
+    for (int i = 0; i < count; ++i)
+    {
+        float score = 60.0f - crew[i].dist * 0.45f + (60.0f - crew[i].hp) * 0.5f;      // close and wounded first
+        const int job = crew[i].job;
+        if (job >= 0 && job < kAiBossJobs) score += 18.0f + 40.0f * bossLearner.jobUse[job] / total;      // workers matter; the player's favourite jobs matter most
+        score += 12.0f * (noise * static_cast<float>(i + 1) - static_cast<float>(static_cast<int>(noise * static_cast<float>(i + 1))));
+        if (score > bestScore) { bestScore = score; best = i; }
+    }
+    return best;
+}
+
+AISurroundOrder GamingAI::PilotSurround(const AISurroundFacts& f)
+{
+    AISurroundOrder out;
+    constexpr int kDirs = 16;
+    float best = -1.0e9f; int pick = 0; float bestWorst = 0.0f;
+    float openest = -1.0e9f; int openDir = 0;
+    for (int m = 0; m < kDirs; ++m)
+    {
+        const float a = 6.2831853f * static_cast<float>(m) / static_cast<float>(kDirs), dx = std::cos(a), dz = std::sin(a);
+        float worst = 1.0e9f;
+        for (int s = 1; s <= 5; ++s)
+        {
+            const float t = 0.15f * static_cast<float>(s), x = f.px + dx * f.speed * t, z = f.pz + dz * f.speed * t;
+            for (int i = 0; i < f.threats && i < kAiSurroundThreats; ++i)
+            {
+                const float ex = f.tx[i] + f.tvx[i] * t - x, ez = f.tz[i] + f.tvz[i] * t - z;
+                const float clear = std::sqrt(ex * ex + ez * ez) - f.tr[i] - 0.55f;
+                if (clear < worst) worst = clear;
+            }
+        }
+        const float ex = f.px + dx * f.speed * 0.6f, ez = f.pz + dz * f.speed * 0.6f;
+        float repel = 0.0f;                                                                // being farther from every nearby danger than now is good
+        for (int i = 0; i < f.threats && i < kAiSurroundThreats; ++i)
+        {
+            const float nx = f.tx[i] - f.px, nz = f.tz[i] - f.pz, now = std::sqrt(nx * nx + nz * nz);
+            if (now > 8.0f) continue;
+            const float fx = f.tx[i] - ex, fz = f.tz[i] - ez;
+            repel += (std::sqrt(fx * fx + fz * fz) - now) / (1.0f + now);
+        }
+        float score = (worst < 3.0f ? worst : 3.0f) * 6.0f + repel * 3.0f;
+        // STRAFE: while safe, circle the nearest craft (a tangential move) so it stays in front of the cannon and the ship keeps its distance at about 5-7 units instead of fleeing blindly
+        if (f.threats > 0 && worst > 1.0f)
+        {
+            const float nx = f.tx[0] - f.px, nz = f.tz[0] - f.pz, nd = std::sqrt(nx * nx + nz * nz);
+            if (nd > 0.01f)
+            {
+                const float tang = std::fabs(dx * (-nz / nd) + dz * (nx / nd)), radial = dx * (nx / nd) + dz * (nz / nd);          // sideways share of this heading, and the share toward the craft
+                score += 2.2f * tang;
+                score += (nd > 7.0f) ? 1.6f * radial : ((nd < 4.5f) ? -2.0f * radial : 0.0f);                                          // too far: close in; too near: back off
+            }
+        }
+        if (worst < 0.25f) score -= 40.0f;                                                 // a predicted hit
+        if (worst > 1.4f)                                                                  // safe enough to collect
+        {
+            if (f.hasFoe) score -= 0.9f * (std::max)(0.0f, std::sqrt((ex - f.fx) * (ex - f.fx) + (ez - f.fz) * (ez - f.fz)) - 6.0f);   // HUNT: always close to ~6 units of the nearest foe so the cannon, mortar and drones keep firing
+            if (f.hasPick) score -= 0.8f * (std::fabs(ex - f.pkx) + std::fabs(ez - f.pkz));
+            else if (f.hasBeacon && f.hullRatio > 0.35f) score -= 0.7f * (std::max)(0.0f, std::sqrt((ex - f.bx) * (ex - f.bx) + (ez - f.bz) * (ez - f.bz)) - 4.5f);   // close in on a beacon to ~4.5 units (inside the cannon's reach) and hold there
+            else if (f.hasGlobe) score -= 0.45f * (std::fabs(ex - f.gx) + std::fabs(ez - f.gz));
+        }
+        if (score > best) { best = score; pick = m; bestWorst = worst; }
+        const float open = worst * 2.0f + repel;
+        if (open > openest) { openest = open; openDir = m; }
+    }
+    const float a = 6.2831853f * static_cast<float>(pick) / static_cast<float>(kDirs);
+    out.mx = std::cos(a); out.mz = std::sin(a);
+    if (f.threats == 0) { out.mx = 0.0f; out.mz = 0.0f; if (f.hasFoe) { out.mx = f.fx - f.px; out.mz = f.fz - f.pz; } else if (f.hasPick) { out.mx = f.pkx - f.px; out.mz = f.pkz - f.pz; } else if (f.hasBeacon && f.hullRatio > 0.35f) { const float bdx = f.bx - f.px, bdz = f.bz - f.pz, bd = std::sqrt(bdx * bdx + bdz * bdz); if (bd > 4.5f) { out.mx = bdx; out.mz = bdz; } } else if (f.hasGlobe) { out.mx = f.gx - f.px; out.mz = f.gz - f.pz; } const float l = std::sqrt(out.mx * out.mx + out.mz * out.mz); if (l > 1.0e-4f) { out.mx /= l; out.mz /= l; } }
+    out.burn = f.burnReady && f.crowd >= 4 && bestWorst > 0.3f;
+    if (f.hopReady && (bestWorst < 0.1f || f.crowd >= 9))                                  // boxed in: blink toward the most open heading
+    {
+        const float oa = 6.2831853f * static_cast<float>(openDir) / static_cast<float>(kDirs);
+        out.mx = std::cos(oa); out.mz = std::sin(oa); out.hop = true;
+    }
+    return out;
+}
+
+// The level-up card policy: new systems first (while a slot is free), then upgrades of what is owned, repair when the hull is low, never a card that cannot be taken.
+int GamingAI::ChooseSurroundCard(const AISurroundCardFacts& f)
+{
+    float best = -1.0e9f; int pick = 0;
+    for (int i = 0; i < f.n && i < 3; ++i)
+    {
+        float s = 0.0f;
+        switch (f.cat[i])
+        {
+        case 0:  s = (f.owned[i] == 0) ? 9.0f : 7.5f + 0.5f * static_cast<float>(f.owned[i]); break;     // an active system: new, or one level up
+        case 1:  s = (f.owned[i] == 0) ? 6.0f : 5.0f; break;
+        case 2:  s = 5.0f + (f.offence[i] ? 1.5f : 0.0f); break;
+        default: s = 3.0f; break;
+        }
+        if (f.heal[i]) s += (f.hullRatio < 0.45f) ? 9.0f : ((f.hullRatio < 0.75f) ? 2.0f : -3.0f);
+        if (f.defence[i] && f.hullRatio < 0.6f) s += 2.5f;
+        if (!f.allowed[i]) s = -100.0f;
+        s += static_cast<float>((f.seed >> (i * 5)) & 7u) * 0.05f;                         // a little variety between runs
+        if (s > best) { best = s; pick = i; }
+    }
+    if (best < 3.5f && f.rerolls > 0) return -1;                                          // nothing worth taking: spend a reroll
+    return pick;
 }
 
 // ================================================================================================
@@ -14555,6 +15068,21 @@ AIPinballAction GamingAI::ChoosePinballAction(const AIPinballFacts& f)
     out.holdRight = (std::max)(-kRest, f.holdRight - f.dt);
     out.plungeTime = 0.0f;
 
+    // Stuck ball: after a second in one spot, shove the table - toward the middle first, then the other way, with a pause
+    // between shoves.  Kept under 90 % of the tilt level: if the meter is too high the AI waits for it to fade.
+    constexpr float kStuckSecs = 1.0f, kNudgeGap = 0.7f;
+    out.nudgeWait = (std::max)(0.0f, f.nudgeWait - f.dt);
+    out.nudgeTries = (f.stuckTime > 0.0f) ? f.nudgeTries : 0;
+    if (f.stuckTime >= kStuckSecs && out.nudgeWait <= 0.0f && f.tiltMeter + f.nudgeCost < f.tiltLevel * 0.9f)
+    {
+        const float toMiddle = (f.stuckX < f.midX) ? 1.0f : -1.0f;
+        out.nudge = true;
+        out.nudgeX = (out.nudgeTries & 1) ? -toMiddle : toMiddle;
+        out.nudgeY = f.openY;
+        out.nudgeWait = kNudgeGap;
+        ++out.nudgeTries;
+    }
+
     // Plunger: a ball in the lane is charged (~0.72, enough to clear the top arch) and released.  Flippers keep working for other balls.
     for (int i = 0; i < f.ballN; ++i)
         if (f.inLane[i])
@@ -14613,4 +15141,296 @@ AIPinballAction GamingAI::ChoosePinballAction(const AIPinballFacts& f)
     out.right = out.holdRight > 0.0f;
     (void)f.noise;                                                 // the policy is deterministic; the noise slot is kept for a future skill level
     return out;
+}
+
+// ================================================================================================
+//  CONTRACT BRIDGE (scene 58): the computer players.  A simplified Standard American system (strong 2C, 15-17 1NT, five-card majors, weak twos, take-out doubles) and a
+//  rule-of-thumb card player (second hand low, third hand high, cash winners, draw trumps, ruff when void).  Stack arrays only.
+// ================================================================================================
+namespace
+{
+    constexpr int kAbSuit[4] = { 0, 1, 3, 2 };                      // bidding denomination (C, D, H, S) -> card suit id
+    struct AbHand { int hcp = 0; int len[4] = { 0, 0, 0, 0 }; int high[4] = { 0, 0, 0, 0 }; bool balanced = false; };      // len / high are indexed by DENOMINATION
+    AbHand AbRead(const int* cards)
+    {
+        AbHand h;
+        for (int i = 0; i < 13; ++i)
+        {
+            const int s = cards[i] / 13, r = cards[i] % 13, d = (s == 2) ? 3 : (s == 3 ? 2 : s);
+            ++h.len[d]; if (r >= 9) { h.hcp += r - 8; h.high[d] += r - 8; }
+        }
+        int dbl = 0; bool shortSuit = false;
+        for (int d = 0; d < 4; ++d) { if (h.len[d] < 2) shortSuit = true; if (h.len[d] == 2) ++dbl; }
+        h.balanced = !shortSuit && dbl <= 1;
+        return h;
+    }
+    struct AbRead_ { int points = 0; int len[4] = { 0, 0, 0, 0 }; bool bid = false; };          // what a seat's calls have shown
+    AbRead_ AbInfer(const AIBridgeCallFacts& f, int who)
+    {
+        AbRead_ in; int highSoFar = -1; int bidMask[4] = { 0, 0, 0, 0 };            // denominations each seat has bid (bit per denomination)
+        for (int i = 0; i < f.nCalls; ++i)
+        {
+            const int s = (f.dealer + i) & 3, c = f.calls[i];
+            if (c >= 3)
+            {
+                const int level = (c - 3) / 5 + 1, d = (c - 3) % 5;
+                if (s == who)
+                {
+                    int pts = 0, len = 0;
+                    const int mate = (who + 2) & 3;
+                    const bool opening = (highSoFar < 0), respond = bidMask[mate] != 0;
+                    if (opening) { if (d == 4) { pts = (level == 1) ? 16 : 20; } else if (level == 1) { pts = 12; len = (d >= 2) ? 5 : 3; } else if (level == 2 && d == 0) { pts = 22; } else { pts = 7; len = (level == 2) ? 6 : 7; } }
+                    else if (respond) { pts = (d == 4) ? 8 : (level == 1 ? 7 : 10); len = (d == 4) ? 0 : 4; if (d < 4 && (bidMask[mate] & (1 << d))) { len = 3; pts = (level == 2) ? 7 : (level == 3 ? 11 : 13); } }
+                    else { pts = (d == 4) ? 16 : 10; len = (d == 4) ? 0 : 5; }
+                    in.points = (std::max)(in.points, pts); if (d < 4) in.len[d] = in.bid && in.len[d] > 0 ? in.len[d] + 1 : (std::max)(in.len[d], len);
+                    in.bid = true;
+                }
+                highSoFar = c; bidMask[s] |= 1 << d;
+            }
+            else if (c == 1 && s == who) { in.points = (std::max)(in.points, 12); in.bid = true; }
+        }
+        return in;
+    }
+}
+
+int GamingAI::ChooseBridgeCall(const AIBridgeCallFacts& f)
+{
+    const AbHand h = AbRead(f.hand);
+    int high = -1, highAt = -1, doubled = 0;
+    for (int i = 0; i < f.nCalls; ++i)
+    {
+        const int c = f.calls[i];
+        if (c >= 3) { high = c; highAt = i; doubled = 0; } else if (c == 1) doubled = 1; else if (c == 2) doubled = 2;
+    }
+    const int highSeat = (highAt >= 0) ? ((f.dealer + highAt) & 3) : -1;
+    const bool theirs = highSeat >= 0 && ((highSeat ^ f.seat) & 1) != 0;
+    const int highLevel = (high >= 3) ? (high - 3) / 5 + 1 : 0, highDenom = (high >= 3) ? (high - 3) % 5 : -1;
+    auto bid = [&](int level, int d) { return 3 + (level - 1) * 5 + d; };
+    auto cheapest = [&](int d) { for (int l = 1; l <= 7; ++l) if (bid(l, d) > high) return l; return 8; };
+    int longest = 0; for (int d = 1; d < 4; ++d) if (h.len[d] > h.len[longest] || (h.len[d] == h.len[longest] && d >= 2)) longest = d;
+    const AbRead_ mate = AbInfer(f, (f.seat + 2) & 3), me = AbInfer(f, f.seat);
+    const int mistake = (f.difficulty == 0 && f.noise[0] < 0.15f) ? ((f.noise[1] < 0.5f) ? -2 : 2) : 0;       // an easy player now and then misjudges the strength
+    const int hcp = h.hcp + mistake;
+    int dist = hcp; for (int d = 0; d < 4; ++d) if (h.len[d] > 4) dist += h.len[d] - 4;
+
+    // ---- nobody has bid: open the bidding ----
+    if (high < 0)
+    {
+        if (hcp >= 22) return bid(2, 0);
+        if (h.balanced && hcp >= 20) return bid(2, 4);
+        if (h.balanced && hcp >= 15 && hcp <= 17) return bid(1, 4);
+        if (dist >= 13) { if (h.len[3] >= 5 && h.len[3] >= h.len[2]) return bid(1, 3); if (h.len[2] >= 5) return bid(1, 2); return bid(1, h.len[1] >= h.len[0] ? 1 : 0); }
+        if (hcp >= 5 && hcp <= 10) { if (h.len[longest] >= 7) return bid(3, longest); if (h.len[longest] == 6 && longest != 0) return bid(2, longest); }
+        return 0;
+    }
+    // ---- the other side has bid and we have not: overcall or take-out double ----
+    if (!mate.bid && !me.bid)
+    {
+        if (theirs && doubled == 0 && highDenom < 4 && highLevel <= 3 && hcp >= 12 + 2 * (highLevel - 1) && h.len[highDenom] <= 2) return 1;
+        if (theirs && highDenom < 4 && highLevel == 1 && h.balanced && hcp >= 15 && hcp <= 18 && h.high[highDenom] >= 3) { if (bid(1, 4) > high) return bid(1, 4); }
+        if (hcp >= 8 && h.len[longest] >= 5 && longest != highDenom)
+        {
+            const int l = cheapest(longest);
+            if (l == 1 || (l == 2 && hcp >= 11) || (l == 3 && hcp >= 14 && h.len[longest] >= 6)) return bid(l, longest);
+        }
+        return 0;
+    }
+    // ---- partner opened 2C: the waiting answer ----
+    if (mate.points >= 22 && !me.bid && high == bid(2, 0)) return bid(2, 1);
+    // ---- the partnership auction: find the best fit and the level the combined strength can bear, and never go beyond it ----
+    const int mine = (std::max)(hcp, 0), combined = (mine + (mate.points > 0 ? mate.points : 6));
+    int fit = 4, fitLen = 0;
+    for (int d = 3; d >= 0; --d)
+    {
+        const int total = h.len[d] + mate.len[d];
+        if (total >= 8 && total > fitLen) { fit = d; fitLen = total; }
+    }
+    if (fit == 4 && !h.balanced && h.len[longest] >= 6) fit = longest;
+    const int trumpPts = combined + ((fit < 4 && fitLen >= 8) ? (fitLen - 7) : 0);
+    int target;
+    if (trumpPts >= 37) target = 7;
+    else if (trumpPts >= 33) target = 6;
+    else if (trumpPts >= (fit < 2 ? 29 : (fit == 4 ? 26 : 25))) target = (fit == 4) ? 3 : (fit >= 2 ? 4 : 5);
+    else if (trumpPts >= 23) target = (fit == 4) ? 2 : 3;
+    else if (trumpPts >= 18) target = 2;
+    else target = 1;
+    const int l = cheapest(fit);
+    if (!theirs && highSeat >= 0 && highDenom == fit && highLevel >= target) return 0;          // our side already holds the right contract
+    if (!me.bid && mate.bid && mine < 6) return 0;                                              // too weak to answer
+    if (!me.bid && mate.bid && fit == 4 && !h.balanced && l <= 2 && h.len[longest] >= 4 && bid(cheapest(longest), longest) > high && cheapest(longest) <= (mine >= 10 ? 2 : 1))
+        return bid(cheapest(longest), longest);                                                 // show a new suit
+    if (l <= target && l <= 7) return bid((target >= 3 && !theirs) ? ((target >= 4 || fit == 4) ? target : l) : l, fit);
+    if (theirs && doubled == 0 && highLevel >= 3 && hcp >= 13 && combined >= 22) return 1;       // they have bid too high
+    return 0;
+}
+
+int GamingAI::ChooseBridgeCard(const AIBridgePlayFacts& f)
+{
+    int pick[13], np = 0; for (int i = 0; i < f.n; ++i) if (f.legal[i]) pick[np++] = i;
+    if (np <= 1) return np ? pick[0] : 0;
+    if (f.difficulty == 0 && f.noise[0] < 0.30f) return pick[static_cast<int>(f.noise[1] * static_cast<float>(np)) % np];
+    uint64_t seen = f.played;
+    for (int i = 0; i < f.n; ++i) seen |= 1ull << f.hand[i];
+    for (int i = 0; i < f.otherN; ++i) seen |= 1ull << f.other[i];
+    auto suit = [](int c) { return c / 13; };
+    auto rank = [](int c) { return c % 13; };
+    auto power = [&](int c, int led) { return rank(c) + (suit(c) == f.trump ? 200 : (suit(c) == led ? 100 : 0)); };
+    auto master = [&](int c) { for (int r = rank(c) + 1; r < 13; ++r) if (!(seen & (1ull << (suit(c) * 13 + r)))) return false; return true; };     // nothing higher is still out
+    int len[4] = { 0, 0, 0, 0 }; for (int i = 0; i < f.n; ++i) ++len[suit(f.hand[i])];
+    auto lowest = [&](bool avoidTrump)
+    {
+        int best = -1, score = 1 << 30;
+        for (int k = 0; k < np; ++k)
+        {
+            const int c = f.hand[pick[k]];
+            const int v = rank(c) * 4 - len[suit(c)] + ((avoidTrump && suit(c) == f.trump) ? 1000 : 0) + (master(c) ? 60 : 0);
+            if (v < score) { score = v; best = pick[k]; }
+        }
+        return best;
+    };
+    if (f.trickN == 0)                                                                          // ---- leading ----
+    {
+        const bool declaring = ((f.seat ^ f.declarer) & 1) == 0;
+        if (declaring && f.trump >= 0)                                                          // draw the opponents' trumps first
+        {
+            bool out = false; for (int r = 0; r < 13; ++r) if (!(seen & (1ull << (f.trump * 13 + r)))) out = true;
+            if (out && len[f.trump] > 0)
+            {
+                int hi = -1, lo = -1;
+                for (int k = 0; k < np; ++k) { const int c = f.hand[pick[k]]; if (suit(c) != f.trump) continue; if (hi < 0 || rank(c) > rank(f.hand[hi])) hi = pick[k]; if (lo < 0 || rank(c) < rank(f.hand[lo])) lo = pick[k]; }
+                if (hi >= 0) return master(f.hand[hi]) ? hi : lo;
+            }
+        }
+        for (int k = 0; k < np; ++k) { const int c = f.hand[pick[k]]; if (suit(c) != f.trump && master(c)) return pick[k]; }       // cash a winner
+        for (int k = 0; k < np; ++k)                                                             // top of a sequence (K from K Q, Q from Q J)
+        {
+            const int c = f.hand[pick[k]]; if (suit(c) == f.trump || rank(c) < 9) continue;
+            bool below = false; for (int j = 0; j < f.n; ++j) if (f.hand[j] == c - 1) below = true;
+            if (below) return pick[k];
+        }
+        int best = -1, score = -1000;
+        for (int k = 0; k < np; ++k)                                                             // else a low card of the longest side suit
+        {
+            const int c = f.hand[pick[k]];
+            const int v = len[suit(c)] * 20 - rank(c) - ((suit(c) == f.trump) ? 100 : 0);
+            if (v > score) { score = v; best = pick[k]; }
+        }
+        return best;
+    }
+    const int led = suit(f.trick[0]);                                                           // ---- following ----
+    int topK = 0; for (int k = 1; k < f.trickN; ++k) if (power(f.trick[k], led) > power(f.trick[topK], led)) topK = k;
+    const int topPow = power(f.trick[topK], led);
+    const bool mateWinning = ((f.trickSeat[topK] ^ f.seat) & 1) == 0;
+    int cheapWin = -1, highWin = -1;
+    for (int k = 0; k < np; ++k)
+    {
+        const int c = f.hand[pick[k]], p = power(c, led);
+        if (p <= topPow) continue;
+        if (cheapWin < 0 || p < power(f.hand[cheapWin], led)) cheapWin = pick[k];
+        if (highWin < 0 || p > power(f.hand[highWin], led)) highWin = pick[k];
+    }
+    if (mateWinning && (f.trickN == 3 || master(f.trick[topK]))) return lowest(true);
+    if (cheapWin < 0) return lowest(true);
+    if (f.trickN == 3) return cheapWin;                                                          // fourth hand: win as cheaply as possible
+    if (f.trickN == 1)                                                                           // second hand low, but cover an honour
+    {
+        if (rank(f.trick[0]) >= 9 || master(f.hand[cheapWin])) return cheapWin;
+        return suit(f.hand[cheapWin]) == led ? lowest(true) : cheapWin;
+    }
+    if (suit(f.hand[highWin]) != led) return cheapWin;                                           // third hand: a cheap ruff, otherwise play high
+    int use = highWin;                                                                           // (the cheapest of a run of touching cards does the same job)
+    for (bool again = true; again; )
+    {
+        again = false;
+        for (int k = 0; k < np; ++k) if (f.hand[pick[k]] == f.hand[use] - 1 && power(f.hand[pick[k]], led) > topPow) { use = pick[k]; again = true; break; }
+    }
+    return use;
+}
+
+// ================================================================================================
+//  UNI-BASH (scene 59): the computer players.  Keep the wild cards for emergencies, hit the next player hard when they are nearly out, and name the colour held most.
+// ================================================================================================
+int GamingAI::ChooseUnoPlay(const AIUnoFacts& f)
+{
+    int colourN[5] = { 0, 0, 0, 0, 0 }; for (int i = 0; i < f.n; ++i) ++colourN[(std::min)(f.hand[i] / 16, 4)];
+    int best = -1, score = -100000, count = 0;
+    for (int i = 0; i < f.n; ++i) if (f.legal[i]) ++count;
+    if (count == 0) return -1;
+    if (f.difficulty == 0 && f.noise[0] < 0.35f) { int k = static_cast<int>(f.noise[1] * static_cast<float>(count)) % count; for (int i = 0; i < f.n; ++i) if (f.legal[i] && k-- == 0) return i; }
+    for (int i = 0; i < f.n; ++i)
+    {
+        if (!f.legal[i]) continue;
+        const int c = f.hand[i], col = c / 16, kind = c % 16;
+        int v = 0;
+        if (col < 4) v = 100 + colourN[col] * 6 + (kind < 10 ? kind : 14);                       // shed high numbers and long colours
+        else v = (kind == 14) ? (colourN[f.colour & 3] > 0 ? 5 : 60) : 30;                       // a Wild Draw Four is only honest without the colour
+        if (f.difficulty >= 2 && f.nextCount <= 2 && (kind == 10 || kind == 12 || kind == 14 || (kind == 11))) v += 120;     // stop the next player going out
+        if (f.n <= 2 && col == 4) v += 80;                                                       // nearly out: spend the wild
+        if (v > score) { score = v; best = i; }
+    }
+    return best;
+}
+int GamingAI::ChooseUnoColour(const int* hand, int n, float noise)
+{
+    int count[4] = { 0, 0, 0, 0 }; for (int i = 0; i < n; ++i) { const int c = hand[i] / 16; if (c < 4) ++count[c]; }
+    int best = static_cast<int>(noise * 4.0f) & 3;                                               // with no colour held the choice is free
+    for (int c = 0; c < 4; ++c) if (count[c] > count[best]) best = c;
+    return best;
+}
+bool GamingAI::ChooseUnoChallenge(int accusedCards, int difficulty, float noise)
+{
+    const float bold[4] = { 0.10f, 0.18f, 0.25f, 0.30f };
+    float p = bold[difficulty & 3];
+    if (accusedCards >= 7) p += 0.25f; else if (accusedCards <= 2) p -= 0.08f;                   // a big hand very probably held the colour
+    return noise < p;
+}
+bool GamingAI::UnoRemembersCall(int difficulty, float noise) { const float p[4] = { 0.65f, 0.80f, 0.92f, 0.98f }; return noise < p[difficulty & 3]; }
+bool GamingAI::UnoSpotsMissedCall(int difficulty, float noise) { const float p[4] = { 0.30f, 0.50f, 0.75f, 0.92f }; return noise < p[difficulty & 3]; }
+
+// ================================================================================================
+//  BLACK JACK: multi-deck basic strategy; weaker seats stray from it.
+// ================================================================================================
+int GamingAI::ChooseBlackjackAction(const AIBlackjackFacts& f)
+{
+    enum { kHit = 0, kStand, kDouble, kSplit, kSurrender };
+    const int up = f.dealerUp == 1 ? 11 : f.dealerUp;
+    const float slip[4] = { 0.30f, 0.15f, 0.05f, 0.0f };
+    if (f.noise < slip[f.difficulty & 3]) return f.total < 15 ? kHit : kStand;                        // a tourist plays on feel
+    if (f.canSurrender && !f.soft && f.pairValue != 8 && ((f.total == 16 && up >= 9) || (f.total == 15 && up == 10))) return kSurrender;
+    if (f.canSplit && f.pairValue)
+    {
+        const int p = f.pairValue;
+        if (p == 1 || p == 8) return kSplit;
+        if (p == 9 && up != 7 && up < 10) return kSplit;
+        if ((p == 7 && up <= 7) || (p == 6 && up <= 6) || ((p == 2 || p == 3) && up <= 7)) return kSplit;
+        if (p == 4 && (up == 5 || up == 6)) return kSplit;
+    }
+    if (f.soft)
+    {
+        if (f.total >= 19) return kStand;
+        if (f.total == 18)
+        {
+            if (f.canDouble && up >= 3 && up <= 6) return kDouble;
+            return up >= 9 ? kHit : kStand;
+        }
+        const int from = f.total >= 17 ? 3 : (f.total >= 15 ? 4 : 5);                                 // soft 13..17 double against a weak card
+        return (f.canDouble && up >= from && up <= 6) ? kDouble : kHit;
+    }
+    if (f.total >= 17) return kStand;
+    if (f.total >= 13) return up <= 6 ? kStand : kHit;
+    if (f.total == 12) return (up >= 4 && up <= 6) ? kStand : kHit;
+    if (f.canDouble && (f.total == 11 || (f.total == 10 && up <= 9) || (f.total == 9 && up >= 3 && up <= 6))) return kDouble;
+    return kHit;
+}
+int GamingAI::ChooseBlackjackBet(const AIBlackjackBetFacts& f)
+{
+    int bet = f.minBet * (1 + static_cast<int>(f.noise * f.noise * 4.0f));                           // mostly small bets, now and then a big one
+    bet = (std::min)(bet, (std::min)(f.maxBet, f.chips));
+    bet -= bet % 50;
+    return bet >= f.minBet ? bet : 0;
+}
+bool GamingAI::ChooseBlackjackInsurance(int difficulty, float noise)
+{
+    const float p[4] = { 0.45f, 0.25f, 0.08f, 0.0f };                                                // insurance is a poor bet: the pros never take it
+    return noise < p[difficulty & 3];
 }

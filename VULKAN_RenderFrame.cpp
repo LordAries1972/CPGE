@@ -21,6 +21,7 @@
 //   #if defined(PLATFORM_WINDOWS)  /  #elif defined(PLATFORM_LINUX)  /  #elif defined(PLATFORM_ANDROID)
 // ---------------------------------------------------------------------------------------------------------------
 #include "Includes.h"
+#include "CriticalAlert.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
 #include "VectorAA.h"
@@ -753,10 +754,10 @@ inline void VulkanRenderer::RenderGamePlay(float deltaTime)
     {
         const std::vector<LightStruct> lights = lightsManager.GetAllLights();
         GlobalLightBuffer glb{};
-        glb.numLights = std::min(static_cast<int>(lights.size()), MAX_GLOBAL_LIGHTS);
+        glb.numLights = std::min(static_cast<int>(lights.size()), LightsManager::DeviceLightLimit());
         for (int li = 0; li < glb.numLights; ++li)
             glb.lights[li] = lights[li];
-        std::memcpy(m_lightUBOMapped[m_currentFrame], &glb, sizeof(GlobalLightBuffer));
+        std::memcpy(m_lightUBOMapped[m_currentFrame], &glb, GlobalLightBytes(glb.numLights));
     }
     const bool liveReady = g_reflectionCapture.ready && config.myConfig.reflectionLive && m_3dFrameSetsLive[m_currentFrame] != VK_NULL_HANDLE;
     const VkDescriptorSet frameSet = liveReady ? m_3dFrameSetsLive[m_currentFrame] : m_3dFrameSets[m_currentFrame];
@@ -777,6 +778,7 @@ inline void VulkanRenderer::RenderGamePlay(float deltaTime)
 // ---------------------------------------------------------------------------------------------------------------
 void VulkanRenderer::RenderFrame()
 {
+    if (g_cpgeRenderHalt.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(4)); return; }   // the critical error alert owns the screen
     moviePlayer.ProcessMovieRequest();
     // ---- Safety guards ----
     if (m_bHasCleanedUp || m_device == VK_NULL_HANDLE || m_swapchain == VK_NULL_HANDLE)

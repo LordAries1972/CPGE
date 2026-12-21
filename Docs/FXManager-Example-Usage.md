@@ -2172,3 +2172,13 @@ On DX12 the `SCENE_GAMETITLE` backdrop (zooming background, company logo, 3D sta
 | [`OpenGLFXManager.h`](../OpenGLFXManager.h) | OpenGL GLFXManager — types, structs, class declaration |
 | [`OpenGLFXManager.cpp`](../OpenGLFXManager.cpp) | OpenGL GLFXManager — full implementation |
 | [`MathPrecalculation.h`](../MathPrecalculation.h) | `FAST_MATH` lookup tables used by tunnel and starfield |
+
+## Glow halo (14 Dec 2026)
+
+`FXManager::DrawGlowHalo(renderer, x, y, radiusPx, colour, power)` draws a soft glow with a whitened core in screen space. It is static and immediate: call it after the 3D pass for every lit lamp.
+
+```cpp
+const bool gpu = r.BeginGpu2D();
+FXManager::DrawGlowHalo(r, sx, sy, 12.0f, MyColor(255, 200, 80, 255), 1.0f);
+if (gpu) r.EndGpu2D();
+```

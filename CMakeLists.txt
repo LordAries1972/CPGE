@@ -103,6 +103,8 @@ set(SOURCES
     MODPlayer.cpp
     MPTMPlayer.cpp
     PUNPack.cpp
+    AntiDebug.cpp      # Release-only debugger-attach check
+    CriticalAlert.cpp  # Amiga style fatal / warning alert (all platforms)
     RendererFactory.cpp
     S3MPlayer.cpp
     SceneManager.cpp

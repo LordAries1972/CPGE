@@ -4103,7 +4103,7 @@ namespace MyShapes
             for (int k = 0; k < 4; ++k) engine(m, -0.58f, 0.0f, -0.18f + 0.12f * static_cast<float>(k), 0.05f, 0.24f, flameR);
         }
         // BOSS CRAFT get rounded edges (2026-12-04): every boss row of the shooters (Scoptiliptic, Neon Arena, Morpheous, Asteroids, Space Spartans,
-        // Project X ... - the last kSsBossCount rows of kSsTypes) uses one of these meshes, and each is chamfered by BevelMesh exactly like the
+        // Danger Zone ... - the last kSsBossCount rows of kSsTypes) uses one of these meshes, and each is chamfered by BevelMesh exactly like the
         // dungeon monsters, so their edges read as curved instead of sharp box corners.  Only these fourteen: the hundreds of ordinary ships in a
         // busy arena keep their lighter meshes.  The Bestiary and the Vector Gallery draw the same meshes, so they show the rounded bosses too.
         for (int id : { kFlBehemoth, kFlHydra, kFlJuggernaut, kFlSeraph, kFlKraken, kFlAnnihilator, kFlColossus, kFlOverlord,
@@ -4142,7 +4142,7 @@ namespace MyShapes
         return m;
     }
 
-    // A ground-based HEAT-SEEKER LAUNCHER (Project X): a tracked armoured chassis with road wheels, a rotating drum, and a rack of three tilted launch tubes each loaded with a
+    // A ground-based HEAT-SEEKER LAUNCHER (Danger Zone): a tracked armoured chassis with road wheels, a rotating drum, and a rack of three tilted launch tubes each loaded with a
     // red-tipped missile.  Local +Y is up, the model fits roughly a 1.6 x 1.5 box standing on y = 0 and faces the player (left, -X) - the tubes lean that way.  Built from FleetBar
     // pieces only (cheap, flat-shaded) so it adds a few dozen polygons per launcher.
     Mesh BuildRocketLauncherMesh()

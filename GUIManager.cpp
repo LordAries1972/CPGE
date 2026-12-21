@@ -297,6 +297,19 @@ void GUIManager::Render() {
             if (window && !window->bWindowDestroy && window->isVisible)
                 snapshot.push_back(window);
         }
+        #if defined(PLATFORM_ANDROID) || defined(PLATFORM_IOS)
+        {   // The largest zoom that still keeps every visible panel on screen (zoomed about the screen centre).
+            const float cx = static_cast<float>(myRenderer->iOrigWidth) * 0.5f, cy = static_cast<float>(myRenderer->iOrigHeight) * 0.5f;
+            float s = 2.6f;
+            for (const auto& w : snapshot)
+            {
+                const float hx = (std::max)(std::fabs(w->position.x - cx), std::fabs(w->position.x + w->size.x - cx));
+                const float hy = (std::max)(std::fabs(w->position.y - cy), std::fabs(w->position.y + w->size.y - cy));
+                if (hx > 1.0f && hy > 1.0f) s = (std::min)(s, (std::min)(cx * 0.98f / hx, cy * 0.94f / hy));
+            }
+            m_uiScale.store((kGuiMobileZoom && !snapshot.empty()) ? (std::max)(1.0f, s) : 1.0f, std::memory_order_relaxed);
+        }
+        #endif
         // Render lowest zOrder first so the highest (topmost) window appears on top.
         std::sort(snapshot.begin(), snapshot.end(),
             [](const auto& a, const auto& b) { return a->zOrder < b->zOrder; });
@@ -313,7 +326,16 @@ void GUIManager::Render() {
     }
 }
 
-void GUIManager::HandleAllInput(const Vector2& mousePosition, bool& isLeftClick) {
+void GUIManager::HandleAllInput(const Vector2& screenPosition, bool& isLeftClick) {
+    // A zoomed panel (see Render) takes the touch mapped back to its own unzoomed coordinates.
+    Vector2 mousePosition = screenPosition;
+    const float uiScale = UiScale();
+    if (uiScale > 1.0f && myRenderer)
+    {
+        const float cx = static_cast<float>(myRenderer->iOrigWidth) * 0.5f, cy = static_cast<float>(myRenderer->iOrigHeight) * 0.5f;
+        mousePosition.x = cx + (screenPosition.x - cx) / uiScale;
+        mousePosition.y = cy + (screenPosition.y - cy) / uiScale;
+    }
     // Use a timed lock: wait up to 8 ms for the mutex.  A plain try_to_lock
     // loses to the renderer thread (which holds this mutex briefly every frame)
     // causing permanent input starvation.  8 ms is short enough to keep

@@ -2006,6 +2006,20 @@ void FXManager::CreateParticleExplosion(int startX, int startY, int maxParticles
     AddEffect(newFX);
 }
 
+void FXManager::DrawGlowHalo(Renderer& target, float cx, float cy, float radiusPx, const MyColor& color, float power)
+{
+    if (power <= 0.02f || radiusPx <= 0.0f) return;
+    const float a = power < 1.0f ? power : 1.0f;
+    const auto disc = [&](float scale, const MyColor& c)
+    {
+        target.DrawFilledEllipse(cx, cy, radiusPx * scale, radiusPx * scale, 0.0f, c, 16);
+    };
+    disc(2.6f, MyColor(color.r, color.g, color.b, static_cast<uint8_t>(30.0f * a)));
+    disc(1.6f, MyColor(color.r, color.g, color.b, static_cast<uint8_t>(65.0f * a)));
+    disc(0.7f, MyColor(static_cast<uint8_t>((color.r + 510) / 3), static_cast<uint8_t>((color.g + 510) / 3),
+                       static_cast<uint8_t>((color.b + 510) / 3), static_cast<uint8_t>(170.0f * a)));
+}
+
 void FXManager::RenderParticles(FXItem& fxItem)
 {
     FX_LOCK();

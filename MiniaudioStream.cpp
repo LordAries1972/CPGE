@@ -12,6 +12,7 @@
 
 #define MINIAUDIO_IMPLEMENTATION
 #include "MiniaudioStream.h"
+#include "MasterGain.h"
 
 #include <algorithm>
 #include <cstring>
@@ -176,6 +177,7 @@ void Stream::DataCallback(ma_device* device, void* output, const void* input, ma
     (void)input;
     Stream* self = static_cast<Stream*>(device->pUserData);
     if (self == nullptr) return;
+    ma_device_set_master_volume(device, g_cpgeMasterGain.load(std::memory_order_relaxed));      // takes effect from the next buffer (atomic store only)
     self->Drain(static_cast<int16_t*>(output), frameCount);
 }
 

@@ -34,6 +34,7 @@
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
 #include "LoadingScreen.h"
+#include "CriticalAlert.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -92,6 +93,7 @@ extern ScriptManager scriptManager;
 // ===========================================================================================
 void DX12Renderer::RenderFrame()
 {
+    if (g_cpgeRenderHalt.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(4)); return; }   // the critical error alert owns the screen
     moviePlayer.ProcessMovieRequest();
     // ENHANCED SAFE-GUARDS — Check all critical conditions before proceeding
     if (bHasCleanedUp || !m_d3d12Device || !m_commandQueue || !m_constantBuffer)

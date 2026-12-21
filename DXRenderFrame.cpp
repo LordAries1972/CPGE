@@ -20,6 +20,7 @@
 /* ---------------------------------------------------------------- */
 #include "Includes.h"
 #include "LoadingScreen.h"
+#include "CriticalAlert.h"
 #include "SystemInfo.h"
 #include "KeyboardHandler.h"
 #include "FramePacer.h"
@@ -74,6 +75,7 @@ extern ScriptManager scriptManager;
 
 void DX11Renderer::RenderFrame()
 {
+    if (g_cpgeRenderHalt.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(4)); return; }   // the critical error alert owns the screen
     moviePlayer.ProcessMovieRequest();
     // ENHANCED SAFE-GUARDS - Check all critical conditions before proceeding
     if (bHasCleanedUp || !m_d3dDevice || !m_d3dContext || !m_cameraConstantBuffer) {
@@ -366,7 +368,8 @@ void DX11Renderer::RenderFrame()
             // above is blitted into it first) and are resolved into the back buffer before the D2D overlay.
             // Scenes without 3D content keep drawing straight to the single-sample back buffer.
             const bool msaaPass = UsingMsaa() &&
-                (scene.stSceneType == SceneType::SCENE_GAMETITLE || scene.stSceneType == SceneType::SCENE_GAMEPLAY);
+                (scene.stSceneType == SceneType::SCENE_GAMETITLE || scene.stSceneType == SceneType::SCENE_GAMEPLAY ||
+                 (scene.stSceneType == SceneType::SCENE_NONE && g_Scene3DActive.load()));
             if (msaaPass)
             {
                 BeginMsaaScenePass();
@@ -422,6 +425,18 @@ void DX11Renderer::RenderFrame()
 
                     RenderGamePlay(deltaTime);
 
+                    break;
+                }
+
+                case SceneType::SCENE_NONE:
+                {
+                    // A 2D game asking for true 3D models (see g_Scene3DActive).  Opaque, depth-tested defaults.
+                    if (g_Scene3DActive.load())
+                    {
+                        m_d3dContext->OMSetDepthStencilState(nullptr, 0);
+                        m_d3dContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+                        RenderGamePlay(deltaTime);
+                    }
                     break;
                 }
 
@@ -1270,7 +1285,7 @@ inline void DX11Renderer::RenderGamePlay(float deltaTime)
                 static const UINT kGlobalLightCBMinBytes = 1728;
                 MemoryZero(mapped.pData, kGlobalLightCBMinBytes);
                 // asm MemoryCopy: REP MOVSQ — uploads struct at hardware bandwidth
-                MemoryCopy(&glb, mapped.pData, sizeof(GlobalLightBuffer));
+                MemoryCopy(&glb, mapped.pData, GlobalLightBytes(glb.numLights));   // live lights only
                 m_d3dContext->Unmap(m_globalLightBuffer.Get(), 0);
                 m_d3dContext->PSSetConstantBuffers(SLOT_GLOBAL_LIGHT_BUFFER, 1, m_globalLightBuffer.GetAddressOf());
             }

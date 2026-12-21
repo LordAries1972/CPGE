@@ -14,6 +14,7 @@
 //  whose match search is slow, so Store runs on ONE background worker (never the loading screen's thread) and is skipped while that worker is busy;
 //  the entry is simply written on a later run.  Flush() joins the worker (call at shut-down).
 // ================================================================================================
+#include "LoadTrack.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -69,6 +70,7 @@ namespace AssetCache
         if (len < 64 || static_cast<size_t>(len) > kMaxBytes + 4096) return false;
         std::vector<uint8_t> file(static_cast<size_t>(len));
         f.seekg(0); if (!f.read(reinterpret_cast<char*>(file.data()), len)) return false;
+        LoadTrack::Note(LoadTrack::kCache, std::wstring());   // loading-screen stage (no name is kept)
         // (2) whole-file CRC: the last 4 bytes hold the CRC32 of everything before them.
         uint32_t stored = 0; std::memcpy(&stored, file.data() + file.size() - 4, 4);
         if (punPack.CalculateChecksum(file.data(), file.size() - 4) != stored) return false;
@@ -87,6 +89,7 @@ namespace AssetCache
         pr.timestamp = stamp;
         pr.decipherKey.assign(file.begin() + at, file.begin() + at + keyLen); at += keyLen;
         pr.compressedData.assign(file.begin() + at, file.begin() + at + static_cast<size_t>(packed));
+        if (enc != 0) LoadTrack::Note(LoadTrack::kDecrypt, std::wstring());
         if (enc != 0) punPack.StreamCipher(pr.compressedData, pr.decipherKey);               // decrypt (ChaCha20-style stream cipher, per-entry random key)
         pr.decipherKey.clear();
         pr.totalPacketSize = pr.compressedSize + keyLen;

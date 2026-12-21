@@ -1800,3 +1800,7 @@ The miniaudio backend in `SoundManager::Initialize()` / `RegisterBankSound()` wa
 
 ## One voice at a time (2026-12-03, uncompiled)
 main.cpp's bank wrappers enforce a rule for EVERY game: only one VOCAL (a spoken line) may sound at once. `SfxInit` marks a bank entry as a vocal when its file name contains `_vo_`, starts with `vo-` / `vo_`, or contains `voice`. `PlaySfx` asks `SfxVocalGate(id, rate)`: while another vocal is still speaking the new line is DISCARDED (never queued, because the moment would have passed); otherwise it plays and the gate stays shut for its length. The length is read once from the WAV header (`SfxWavSeconds`: the `fmt ` byte rate and the `data` size), capped by the entry's `maxMs`, divided by the playback rate, plus 60 ms; an unreadable header counts as 2 s. Non-vocal effects are never held.
+
+## Master Volume on Linux and Android (17 Dec 2026, not compiled yet)
+
+Windows sets the OS endpoint volume. Linux and Android have no such call, so `ApplySystemMasterVolume(0-64)` calls `SoundManager::SetMasterGain`, which stores the gain in `g_cpgeMasterGain` (`MasterGain.h`) and sets it on the effects engine. `MiniaudioStream` applies it to each stream device, so the Master Volume slider works on those platforms.

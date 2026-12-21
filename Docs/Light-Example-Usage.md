@@ -2213,3 +2213,34 @@ SubmitVectorLights();                                 // main.cpp: draws a warm 
 ## Star light by distance and occlusion (merged 2026-11-19, uncompiled)
 
 `LightsManager::StarLightAtDistance(luminosity, starRadius, distance, minimum = 0.03f)` - 0..1 strength of a star's light: inverse-square fall-off, half strength at 3 star radii + 4 km. `LightsManager::SphereShadowVisibility(from, to, centres, radii, count)` - 0..1 how much of the star at `to` a viewer at `from` can see past spheres (planets, stations, moons) in the way, with a smooth penumbra a quarter of the radius wide. Multiply them for the light a point in space receives, and feed the result to `SetVectorSun`'s ambient / diffuse and to glare, dash lighting and shadow strength.
+
+## Ready-made rig and spot lights (14 Dec 2026)
+
+```cpp
+lightsManager.SetStudioRig(L"scene");              // scene.key (shadowed), scene.fill, scene.rim
+lightsManager.RemoveLight(L"scene.rim");           // free a slot: the 3D shaders take 8 lights
+
+// Coloured pool under a lamp; call every frame with the same name to animate it.
+lightsManager.SetSpotLight(L"scene.pool", MyVector(x, 11.0f, z), MyVector(0.0f, -1.0f, 0.0f),
+                           MyColor(255, 80, 40, 255), 7.0f, 40.0f, 0.5f, 1.1f, 0.6f);  // intensity, range, inner, outer, falloff
+```
+
+The shader attenuates a spot by `1/(1 + distance^falloff)`, so use a falloff below 1 when the pool must reach a surface some units away.
+
+## Scene light limits (14 Dec 2026)
+
+`MAX_GLOBAL_LIGHTS` (Lights.h) is **409** on every platform: a constant buffer is at most 64 KB (16 + 160 bytes per light).
+
+| Renderer | Lights |
+|---|---|
+| DirectX 11, DirectX 12, Metal | 409 |
+| OpenGL, Vulkan | 409 on devices with 64 KB uniform blocks, otherwise what fits (at least 102) |
+
+OpenGL and Vulkan report the limit with `LightsManager::SetUniformBlockLimit` and trim the shader with `ApplyDeviceLightLimit` before compiling; `DeviceLightLimit()` is the live number.
+
+Unchanged limits: 8 per-model local lights (`MAX_LIGHTS`, uploaded for every model); shadows from 1 directional, 8 spot and 4 point lights; OpenGL's built-in fallback shader takes 8 (plain uniforms). Every lit pixel tests each live light, so frame time grows with the count, especially on phones. Lights beyond the ceiling are ignored, in no fixed order.
+
+### Shader layout rules (14 Dec 2026)
+
+- In HLSL cbuffers never pad with scalar arrays (`float pad[4]` takes four 16 byte registers); use `float4`, so the light stays 160 bytes as in `LightStruct`.
+- `GlobalLightBuffer::indexBase` is always 0. The HLSL shaders add it to the light index; without it fxc takes minutes to compile 409 lights (with it, about 9 seconds).

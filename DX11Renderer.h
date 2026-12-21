@@ -284,6 +284,12 @@ public:
     
     // Fast 2D path for heavy vector scenes (DX11Gpu2D.inl): shapes are queued as triangles and drawn by Direct3D.
     bool BeginGpu2D() override;
+    bool BeginInset(float x, float y, float scaleX, float scaleY) override;
+    void EndInset() override;
+    // Title-screen TV: a copy of the finished frame, redrawn small.  The owner is the target it was made on.
+    float m_insetX = 0.0f, m_insetY = 0.0f, m_insetSX = 1.0f, m_insetSY = 1.0f;
+    ComPtr<ID2D1Bitmap> m_insetCopy;
+    void* m_insetOwner = nullptr;
     void EndGpu2D() override;
 
     // Helper Functions

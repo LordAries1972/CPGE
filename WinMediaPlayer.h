@@ -36,6 +36,10 @@ public:
     void stop();
     void terminate();
     void applyPlayMusic(bool on);
+    // setLoopTrack(true): a track that ends is started again instead of moving on.  setReservedTrack(): a file name the playlist never advances INTO on its own
+    // (it is only played by requestTrack).  Set the reserved name before startPlaylistThread(): the player thread reads it without a lock.
+    void setLoopTrack(bool on) { loopTrack.store(on); }
+    void setReservedTrack(const std::wstring& name) { reservedTrack = name; }
     void setVolume(float volume);
     void fadeIn(int durationMs = 3000);
     void fadeOut(int durationMs = 3000);
@@ -115,6 +119,8 @@ private:
 
     bool bHasCleanedUp = false;
     std::vector<std::wstring> playlist;  // Playlist of files
+    std::atomic<bool> loopTrack{ false };       // setLoopTrack()
+    std::wstring reservedTrack;                 // setReservedTrack()
     size_t currentPlaylistIndex = 0;     // Current index in the playlist
     std::thread playbackThread;
     std::atomic<bool> bNotStarted{ false };

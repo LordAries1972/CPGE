@@ -171,6 +171,8 @@ set(SOURCES
     ${SRC_DIR}/IOLoaderThread.cpp
     ${SRC_DIR}/Physics.cpp
     ${SRC_DIR}/PUNPack.cpp
+    ${SRC_DIR}/CriticalAlert.cpp
+    ${SRC_DIR}/AntiDebug.cpp
     ${SRC_DIR}/RendererFactory.cpp
     ${SRC_DIR}/SceneManager.cpp
     ${SRC_DIR}/ScriptManager.cpp
@@ -219,12 +221,14 @@ list(APPEND SOURCES
 if(PLATFORM_LABEL STREQUAL "iOS")
     list(APPEND SOURCES
         ${SRC_DIR}/AppleApp.mm
+        ${SRC_DIR}/CriticalAlertApple.mm
         ${SRC_DIR}/WinSystemIOS.cpp
         ${SRC_DIR}/ios-metal-render.cpp
     )
 else()
     list(APPEND SOURCES
         ${SRC_DIR}/AppleApp.mm
+        ${SRC_DIR}/CriticalAlertApple.mm
         ${SRC_DIR}/WinSystemMacOS.cpp
         ${SRC_DIR}/macos-metal-render.cpp
     )

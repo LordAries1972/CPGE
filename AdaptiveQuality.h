@@ -14,6 +14,9 @@ class AdaptiveQuality
 public:
     // Pause sampling without discarding the measured fit or failed-probe cooldown.
     void Suspend() { m_ema = m_bad = m_good = 0.0f; }
+    // WARM-UP: ignore the next `seconds` of frames.  A scene load, a map reload or a first-draw cache fill makes a run of frames of 0.1 - 0.24 s that are NOT the scene's steady cost; sampled, they
+    // drove the detail down in 0.1 steps and the slow climb back (6 s or more per 0.05, the wait doubling after every failed probe) looked like a permanent frame-rate loss after a reload.
+    void Hold(float seconds) { m_warm = (std::max)(m_warm, seconds); m_ema = m_bad = m_good = 0.0f; }
 
     float Update(float frameSeconds, int requestedFps, bool automatic, bool reset = false)
     {
@@ -30,13 +33,16 @@ public:
             m_probe = false;
             m_active = true;
             m_fps = fps;
+            m_warm = 2.0f;                                                  // (the first couple of seconds of a new scene are loading, not rendering)
         }
         if (!std::isfinite(frameSeconds) || frameSeconds <= 0.0f || frameSeconds >= 0.25f)
         {
             // Scene loading, window drags and alt-tab are not sustainable render cost.
             m_ema = m_bad = m_good = 0.0f;
+            m_warm = (std::max)(m_warm, 1.5f);                              // a hitch usually starts a run of heavy frames (a reload, a cache build): do not sample those either
             return m_detail;
         }
+        if (m_warm > 0.0f) { m_warm -= frameSeconds; m_ema = m_bad = m_good = 0.0f; return m_detail; }
 
         const float budget = 1.0f / static_cast<float>(fps);
         // A time-based smoothing window behaves consistently at 30, 60, 90 and 120 FPS.
@@ -74,7 +80,7 @@ public:
 
 private:
     float m_detail = 1.0f, m_ema = 0.0f, m_bad = 0.0f, m_good = 0.0f;
-    float m_wait = 6.0f, m_sinceRaise = 1000.0f;
+    float m_wait = 6.0f, m_sinceRaise = 1000.0f, m_warm = 0.0f;
     int m_fps = 0;
     bool m_active = false, m_probe = false;
 };
@@ -104,6 +110,7 @@ public:
     }
 
     void Suspend() { m_lastGame = -1; m_sampling = false; }
+    void Hold(int game, float seconds) { if (game >= 0 && game < static_cast<int>(m_profiles.size())) m_profiles[game].controller.Hold(seconds); }     // see AdaptiveQuality::Hold
 
     AdaptiveGameOptions Update(float seconds, int fps, int game, bool gameplay, uint64_t environment)
     {
@@ -151,7 +158,7 @@ private:
         int fps = 0, tier = 0, slowFrames = 0;
         bool ready = false;
     };
-    std::array<Profile, 64> m_profiles{};
+    std::array<Profile, 128> m_profiles{};      // indexed by scene id: must cover every one (MyHighScores::kMaxGames is 68)
     int m_lastGame = -1;
     bool m_sampling = false;
 };

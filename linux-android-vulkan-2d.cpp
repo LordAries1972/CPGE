@@ -461,11 +461,19 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
             fxManager.RenderZoomedImage(int(BlitObj2DIndexType::IMG_GAMEINTRO1), 0, 0, iOrigWidth, iOrigHeight);
             m_drawToBackground = false;
         }
-        const int startX = (iOrigWidth - 536) / 2, startY = (iOrigHeight - 466) / 2;
+        int logoW = 536, logoH = 466;
+        #if defined(PLATFORM_ANDROID)
+            if (iOrigWidth > iOrigHeight)                  // landscape phones: the art fills most of the screen height
+            {
+                const float s = (std::min)(static_cast<float>(iOrigWidth) * 0.92f / 536.0f, static_cast<float>(iOrigHeight) * 0.92f / 466.0f);
+                logoW = static_cast<int>(536.0f * s); logoH = static_cast<int>(466.0f * s);
+            }
+        #endif
+        const int startX = (iOrigWidth - logoW) / 2, startY = (iOrigHeight - logoH) / 2;
         if (fxManager.IsImageFadeStrobeActive(BlitObj2DIndexType::IMG_TSOO))
-            fxManager.RenderImageFadeStrobe(BlitObj2DIndexType::IMG_TSOO, startX, startY, 536, 466);
+            fxManager.RenderImageFadeStrobe(BlitObj2DIndexType::IMG_TSOO, startX, startY, logoW, logoH);
         else
-            Blit2DObjectToSize(BlitObj2DIndexType::IMG_TSOO, startX, startY, 536, 466);
+            Blit2DObjectToSize(BlitObj2DIndexType::IMG_TSOO, startX, startY, logoW, logoH);
     }
 
     // Order matches the other renderers: effects, then the application overlay (the vector games), then the GUI.
@@ -475,7 +483,27 @@ void VulkanRenderer::RenderPlatformOverlay(VkCommandBuffer cmd)
     LoadingScreen::Draw(*this, iOrigWidth, iOrigHeight, true);   // loading.png + animation (only while loading)
     if (g_Overlay2DCallback) g_Overlay2DCallback(*this, iOrigWidth, iOrigHeight);
     m_2dClipDepth = 0;                                  // the GUI starts unclipped
+    const size_t guiVert[2] = { m_2dQueue[0].vertices.size(), m_2dQueue[1].vertices.size() };
+    const size_t guiDraw[2] = { m_2dQueue[0].draws.size(),    m_2dQueue[1].draws.size() };
     try { guiManager.Render(); } catch (...) {}         // intentional silent swallow (per-frame path)
+    // Mobile panel zoom: enlarge only what the GUI just queued.  Vertices are in PIXELS (see Vulkan2DQueue.inl), so the zoom is about the screen centre (cx, cy), the same point GUIManager::HandleAllInput maps touches about.
+    const float zoom = guiManager.UiScale();
+    const float zcx = static_cast<float>(iOrigWidth) * 0.5f, zcy = static_cast<float>(iOrigHeight) * 0.5f;   // zoom centre (pixels)
+    if (zoom > 1.0f)
+        for (int q = 0; q < 2; ++q)
+        {
+            for (size_t i = guiVert[q]; i < m_2dQueue[q].vertices.size(); ++i) { m_2dQueue[q].vertices[i].x = zcx + (m_2dQueue[q].vertices[i].x - zcx) * zoom; m_2dQueue[q].vertices[i].y = zcy + (m_2dQueue[q].vertices[i].y - zcy) * zoom; }
+            for (size_t i = guiDraw[q]; i < m_2dQueue[q].draws.size(); ++i)
+            {
+                Vk2DDraw& d = m_2dQueue[q].draws[i];
+                if (!d.clipped) continue;
+                const float cx = static_cast<float>(iOrigWidth) * 0.5f, cy = static_cast<float>(iOrigHeight) * 0.5f;
+                const float x0 = (std::max)(0.0f, cx + (static_cast<float>(d.clip.offset.x) - cx) * zoom), y0 = (std::max)(0.0f, cy + (static_cast<float>(d.clip.offset.y) - cy) * zoom);
+                const float x1 = (std::min)(cx * 2.0f, cx + (static_cast<float>(d.clip.offset.x) + static_cast<float>(d.clip.extent.width) - cx) * zoom);
+                const float y1 = (std::min)(cy * 2.0f, cy + (static_cast<float>(d.clip.offset.y) + static_cast<float>(d.clip.extent.height) - cy) * zoom);
+                d.clip = { { static_cast<int32_t>(x0), static_cast<int32_t>(y0) }, { static_cast<uint32_t>((std::max)(0.0f, x1 - x0)), static_cast<uint32_t>((std::max)(0.0f, y1 - y0)) } };
+            }
+        }
     m_2dClipDepth = 0;
     if (g_Overlay2DTopCallback) g_Overlay2DTopCallback(*this, iOrigWidth, iOrigHeight);     // controls that stay above the GUI
 }

@@ -1098,7 +1098,7 @@ private:
 class MyHighScores
 {
 public:
-    static constexpr int kMaxGames = 58;  /* Classic Pinball is scene 57 (Texas Hold'em is scene 56 (Pool 55 (Cribbage 54, Five Hundred 53, Music Master 2027 52) */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
+    static constexpr int kMaxGames = 68;  /* Victoria Racing 67, Deadly Driving 66, Summit Watch 65, Deadly Disc 64, Slot Machine 61, Black Jack 60, UNI-BASH is scene 59, Bridge 58, Classic Pinball is scene 57 (Texas Hold'em is scene 56 (Pool 55 (Cribbage 54, Five Hundred 53, Music Master 2027 52) */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
     static constexpr int kTopCount = 5;
     static constexpr int kMaxModes = 8;                   // separate tables per game
     // Records written before modes were kept apart, whose mode cannot be known: preserved (with their recordings) in this slot, which no screen shows, so they never mix into a real table.
@@ -1110,6 +1110,7 @@ public:
         uint64_t replay = 0; int raceContext = -1;
         int mode = 0;                                       // the game mode the score was set in
         int startWave = 0;                                  // the wave the run began on (0 = not recorded); a time-ranked table lists startWave -> wave
+        int kills = 0;                                      // enemies destroyed in the run (Surrounded's table shows it as its KILLS column; 0 = not recorded)
     };
 
     // PER-TABLE SCORES (Classic Pinball, game 57): a separate top 5 for every table in every mode.  The record's `wave` is the table number, so the file format is unchanged and
@@ -1122,11 +1123,18 @@ public:
     // Player play-back of a recorded run re-creates its old game state: while muted the table ignores every report, so a replay can never change a score, a wave or a retained recording.
     void SetMuted(bool muted) { m_muted = muted; }
     bool IsMuted() const { return m_muted; }
+    void ReportKills(int kills) { if (!m_muted) m_runKills = (std::max)(0, kills); }      // the run's kill count so far (kept for the table row when the run ends)
     void ReportWave(int wave);                              // the player reached `wave` in the current run
     // A run begins on `wave`: remembers it for the table and restarts the run clock, so a time never includes the start window.  Call after SetMode.
     void ReportStartWave(int wave);
     // TIME-RANKED tables (Space Invaders 2026 = game 42, SURVIVAL = mode 3): the longer a run lasts the higher it places; the score is kept but does not rank.
-    static bool TimeRanked(int game, int mode) { return game == 42 && mode == 3; }
+    // FASTEST-WIN tables: the card games (40 Hearts, 53 Five Hundred, 54 Cribbage, 56 Hold'em, 58 Bridge, 59 UNI-BASH, 60 Black Jack) and the slot machine (61).  There are no
+    // lives: a game is won or lost, only a win reports a score above 0, and the quickest win places highest.
+    // NO HIGH SCORES: the card games (40 Hearts, 53 Five Hundred, 54 Cribbage, 56 Hold'em, 58 Bridge, 59 UNI-BASH, 60 Black Jack) keep no table on any platform: nothing is ranked, no name is asked
+    // for, nothing is saved and the Hall of Fame is skipped.  (The slot machine, 61, is not a card game and keeps its table.)  Enforced in Update / Insert / RecordDemoScore / Qualifies*.
+    static bool NoScores(int game) { return game == 40 || game == 53 || game == 54 || game == 56 || game == 58 || game == 59 || game == 60; }
+    static bool FastestWins(int game) { return game == 40 || game == 53 || game == 54 || game == 56 || (game >= 58 && game <= 61); }
+    static bool TimeRanked(int game, int mode) { return FastestWins(game) || (game == 42 && mode == 3); }      // either direction: the time ranks, not the score
     bool ActiveTimeRanked() const { return m_active >= 0 && TimeRanked(m_active, ModeOf(m_active, -1)); }
     double PendingSeconds() const { return m_pendingSeconds; }
     int  PendingStartWave() const { return m_pendingStartWave; }
@@ -1136,7 +1144,7 @@ public:
     {
         const int m = ModeOf(m_active, m_pendingMode); int r = 0;
         const Entry* t = Slots(m_active, m, m_pendingWave);
-        while (r < kTopCount && !Beats(m_pendingScore, m_pendingSeconds, t[r], TimeRanked(m_active, m))) ++r;
+        while (r < kTopCount && !Beats(m_pendingScore, m_pendingSeconds, t[r], TimeRanked(m_active, m), FastestWins(m_active))) ++r;
         return r;
     }
     // The mode `game` is being played in.  Changing it while a run is in progress first enters that run in the OLD mode's table.  Cheap enough to call every frame.
@@ -1173,21 +1181,21 @@ public:
     Entry ActiveBest() const { return Best(m_active); }
     const Entry& Top(int game, int rank, int mode = -1) const { return Slots(game, ModeOf(game, mode), m_viewTable)[(rank >= 0 && rank < kTopCount) ? rank : 0]; }
     int  LastRank() const { return m_lastRank; }            // 0-based rank the most recent finished run took in the top 5, or -1
-    bool IsNewBest(int score) const { const Entry b = Best(m_active); return score > 0 && (ActiveTimeRanked() ? m_runSeconds >= b.seconds : score >= b.score); }
+    bool IsNewBest(int score) const { const Entry b = Best(m_active); return score > 0 && !FastestWins(m_active) && (ActiveTimeRanked() ? m_runSeconds >= b.seconds : score >= b.score); }
     // Would a run with this score and duration make the active table?
     bool Qualifies(int score, double seconds) const
     {
         const int m = ModeOf(m_active, -1);
-        return score > 0 && Beats(score, seconds, Slots(m_active, m, m_pending ? m_pendingWave : m_runWave)[kTopCount - 1], TimeRanked(m_active, m));
+        return score > 0 && !NoScores(m_active) && Beats(score, seconds, Slots(m_active, m, m_pending ? m_pendingWave : m_runWave)[kTopCount - 1], TimeRanked(m_active, m), FastestWins(m_active));
     }
 
 private:
     static int Clamp(int game) { return (game >= 0 && game < kMaxGames) ? game : 0; }
     // Does a run place above the entry `e`?  An empty slot is beaten by any run; equal results keep their seniority.
-    static bool Beats(int score, double seconds, const Entry& e, bool timed) { return timed ? (e.score <= 0 || seconds > e.seconds) : score > e.score; }
+    static bool Beats(int score, double seconds, const Entry& e, bool timed, bool fastest) { return timed ? (e.score <= 0 || (fastest ? seconds < e.seconds : seconds > e.seconds)) : score > e.score; }
     int ModeOf(int game, int mode) const { const int m = (mode < 0) ? m_mode[Clamp(game)] : mode; return (m >= 0 && m < kMaxModes) ? m : 0; }
     int Insert(int game, int score, int wave, const char* name, bool demo = false,
-        double seconds = 0.0, uint64_t replay = 0, double raceSeconds = 0.0, int raceContext = -1, int mode = 0, int startWave = 0);
+        double seconds = 0.0, uint64_t replay = 0, double raceSeconds = 0.0, int raceContext = -1, int mode = 0, int startWave = 0, int kills = 0);
     void CommitRun();
     void Load();
     static bool HiddenContext(int game, int context) { return game == 32 && context >= 0 && context < 20000000; }      // Racing times from before each mode had its own range
@@ -1219,6 +1227,7 @@ private:
     char  m_lastName[kNameLen + 1] = { 'P', 'L', 'A', 'Y', 'E', 'R', 0 };
     int   m_active   = -1;
     int   m_runWave  = 1;
+    int   m_runKills = 0, m_pendingKills = 0;                       // see ReportKills
     int   m_runStartWave = 0, m_pendingStartWave = 0;             // see ReportStartWave
     int   m_lastScore = 0;
     int   m_lastRank = -1;

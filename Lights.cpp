@@ -35,6 +35,68 @@ void LightsManager::CreateLight(const std::wstring& name, LightStruct type) {
     lightMap[name] = light;
 }
 
+namespace { int g_deviceLightLimit = MAX_GLOBAL_LIGHTS; }           // written once at renderer start-up
+
+void LightsManager::SetUniformBlockLimit(uint64_t blockBytes) {
+    const uint64_t fit = blockBytes > 16u ? (blockBytes - 16u) / sizeof(LightStruct) : 0u;
+    g_deviceLightLimit = fit < static_cast<uint64_t>(MAX_GLOBAL_LIGHTS) ? static_cast<int>(fit) : MAX_GLOBAL_LIGHTS;
+}
+
+int LightsManager::DeviceLightLimit() { return g_deviceLightLimit; }
+
+void LightsManager::ApplyDeviceLightLimit(std::string& shaderSource) {
+    const size_t at = shaderSource.find("#define MAX_GLOBAL_LIGHTS");
+    if (at == std::string::npos) return;
+    const size_t end = shaderSource.find('\n', at);
+    shaderSource.replace(at, (end == std::string::npos ? shaderSource.size() : end) - at,
+                         "#define MAX_GLOBAL_LIGHTS " + std::to_string(g_deviceLightLimit));
+}
+
+void LightsManager::SetStudioRig(const std::wstring& prefix, float scale) {
+    LightStruct key{};
+    key.type = static_cast<int>(LightType::DIRECTIONAL);
+    key.direction = XMFLOAT3(0.35f, -0.82f, 0.45f);
+    key.color = XMFLOAT3(1.0f, 0.95f, 0.86f);
+    key.ambient = XMFLOAT3(0.28f * scale, 0.26f * scale, 0.28f * scale);
+    key.specularColor = key.color;
+    key.intensity = 2.2f * scale;
+    key.castShadows = 1;
+    CreateLight(prefix + L".key", key);
+
+    LightStruct fill = key;                                     // from the other side, no ambient and no shadow
+    fill.direction = XMFLOAT3(-0.55f, -0.6f, -0.35f);
+    fill.color = XMFLOAT3(0.55f, 0.68f, 1.0f);
+    fill.specularColor = fill.color;
+    fill.ambient = XMFLOAT3(0.0f, 0.0f, 0.0f);
+    fill.intensity = 1.0f * scale;
+    fill.castShadows = 0;
+    CreateLight(prefix + L".fill", fill);
+
+    LightStruct rim = fill;                                     // from behind: picks out the top edges
+    rim.direction = XMFLOAT3(0.1f, -0.45f, -0.9f);
+    rim.color = XMFLOAT3(1.0f, 0.6f, 0.35f);
+    rim.specularColor = rim.color;
+    rim.intensity = 0.8f * scale;
+    CreateLight(prefix + L".rim", rim);
+}
+
+void LightsManager::SetSpotLight(const std::wstring& name, const MyVector& pos, const MyVector& dir, const MyColor& color,
+                                 float intensity, float range, float inner, float outer, float falloff) {
+    const MyVector d = dir.Normalized();
+    LightStruct l{};
+    l.type = static_cast<int>(LightType::SPOT);
+    l.position = XMFLOAT3(pos.x, pos.y, pos.z);
+    l.direction = XMFLOAT3(d.x, d.y, d.z);
+    l.color = XMFLOAT3(color.r / 255.0f, color.g / 255.0f, color.b / 255.0f);
+    l.specularColor = l.color;
+    l.intensity = intensity;                                    // GetAllLights applies Emission Intensity to the GPU copy
+    l.range = range;
+    l.innerCone = inner;
+    l.outerCone = outer;
+    l.lightFalloff = falloff;
+    CreateLight(name, l);
+}
+
 void LightsManager::UpdateLight(const std::wstring& name, const LightStruct& updatedData) {
     std::lock_guard<std::mutex> lock(mtx);
     if (lightMap.find(name) != lightMap.end()) {

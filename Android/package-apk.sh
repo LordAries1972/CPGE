@@ -436,8 +436,12 @@ apk_deflate() {  # apk_deflate <apk> <dir>
 # works on Linux and on Windows/Git Bash). A release build with no
 # llvm-strip fails loudly — it never ships an unstripped .so. Debug does
 # not need the NDK at all, so nothing here runs for debug.
+# The engine is built with ANDROID_STL=c++_shared, so libCPGE.so NEEDS libc++_shared.so: it is not part of the Android system
+# image and must sit in the APK next to libCPGE.so, or the app dies at launch with an UnsatisfiedLinkError.  It comes from
+# the NDK sysroot, so the NDK is resolved for debug and release alike (17 Dec 2026, same as the Vectors project).
 LLVM_STRIP=""
-if [[ "$CONFIG" == "release" ]]; then
+LIBCXX=""
+if true; then
     newest_ndk_dir() {  # newest_ndk_dir <base> -> newest dir (directories only)
         ls -d "$1"/*/ 2>/dev/null | sort -V | tail -1
     }
@@ -459,12 +463,17 @@ if [[ "$CONFIG" == "release" ]]; then
         exit 1
     fi
     _ndk_posix="$(posix_path "$NDK_ROOT")"
+    for _cxx in "$_ndk_posix"/toolchains/llvm/prebuilt/*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so; do
+        if [[ -f "$_cxx" ]]; then LIBCXX="$_cxx"; break; fi
+    done
+    [[ -n "$LIBCXX" ]] || { echo "ERROR: libc++_shared.so (arm64-v8a) not found in $NDK_ROOT — reinstall the NDK." >&2; exit 1; }
+    echo "libc++: $LIBCXX"
     for _pb in "$_ndk_posix"/toolchains/llvm/prebuilt/*/; do
         [[ -d "$_pb" ]] || continue
         _ls="$(find_tool "${_pb}bin" llvm-strip || true)"
         if [[ -n "$_ls" ]]; then LLVM_STRIP="$_ls"; break; fi
     done
-    [[ -n "$LLVM_STRIP" ]] || { echo "ERROR: llvm-strip not found in $NDK_ROOT/toolchains/llvm/prebuilt/*/bin — release builds must be stripped." >&2; echo "  Install the NDK via Android Studio (SDK Manager → SDK Tools → NDK (Side by side)) or: sdkmanager \"ndk;<version>\"" >&2; exit 1; }
+    [[ "$CONFIG" != "release" || -n "$LLVM_STRIP" ]] || { echo "ERROR: llvm-strip not found in $NDK_ROOT/toolchains/llvm/prebuilt/*/bin — release builds must be stripped." >&2; echo "  Install the NDK via Android Studio (SDK Manager → SDK Tools → NDK (Side by side)) or: sdkmanager \"ndk;<version>\"" >&2; exit 1; }
     echo "llvm-strip: $LLVM_STRIP"
 fi
 
@@ -544,6 +553,7 @@ fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE/lib/arm64-v8a" "$STAGE/assets"
 cp "$LIB" "$STAGE/lib/arm64-v8a/libCPGE.so"
+cp "$LIBCXX" "$STAGE/lib/arm64-v8a/libc++_shared.so"    # NEEDED by libCPGE.so (see the NDK block above)
 # Release: strip the STAGED copy (not the source — the build-dir and
 # root copies are left alone for the caller). llvm-strip was resolved
 # and required earlier; a missing one already failed the script.
@@ -553,10 +563,11 @@ if [[ "$CONFIG" == "release" ]]; then
     "$LLVM_STRIP" "$_staged"
     _after="$(stat -c%s "$_staged")"
     echo "Stripped: $_staged (${_before} -> ${_after} bytes)"
+    "$LLVM_STRIP" "$STAGE/lib/arm64-v8a/libc++_shared.so"
 fi
 cp -r "$REPO/Assets/." "$STAGE/assets/"
 rm -rf "$STAGE/assets/AIHistory"
-( cd "$STAGE" && apk_store "$OUT" lib/arm64-v8a/libCPGE.so && apk_deflate "$OUT" assets )
+( cd "$STAGE" && apk_store "$OUT" lib/arm64-v8a/libCPGE.so lib/arm64-v8a/libc++_shared.so && apk_deflate "$OUT" assets )
 
 # 4. Java helper dex (TTS JNI bridge, step 3). The manifest's
 # android:hasCode is true, so the dex must be present for the TTS class

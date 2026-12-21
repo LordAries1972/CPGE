@@ -695,6 +695,31 @@ namespace GamePhysics
     // One step: gravity (units / s^2, positive = down), bounce off the plane y = floorY with `restitution` (0..1), ground friction `friction` (0..1, per bounce) and spin damping.
     // Returns false once the body has come to rest (and then keeps it settled on the floor).
     bool TumbleStep(Tumbler& b, float dt, float floorY, float gravity, float restitution, float friction);
+
+    //------------------------------------------------------------------------------------------------
+    // Rigid-box vehicle dynamics in SI units (first user: Deadly Driving).  A body is a solid box with its own inertia tensor, so where it is
+    // struck decides how it spins.  Restitution / friction / blast values come from VehicleCrashTables in MathPrecalculation.h.
+    //------------------------------------------------------------------------------------------------
+    struct RigidBody
+    {
+        float p[3] = {}, v[3] = {}, w[3] = {};                               // centre of mass (m), velocity (m/s), angular velocity (rad/s), world frame
+        float ax[3] = { 1.0f, 0.0f, 0.0f }, ay[3] = { 0.0f, 1.0f, 0.0f }, az[3] = { 0.0f, 0.0f, 1.0f };     // body axes (width, height, length) in the world frame
+        float half[3] = {};                                                  // half extents along those axes
+        float invMass = 0.0f;                                                // 0: cannot be moved
+        float invI[3] = {};                                                  // inverse principal moments of inertia about the body axes
+    };
+    void  SetBoxBody(RigidBody& b, float mass, float wid, float hgt, float len);                 // mass, half extents and the solid-box inertia
+    void  ApplyImpulse(RigidBody& b, const float at[3], const float j[3]);                       // impulse j (N s) at world point `at`: changes v and w
+    // Collision impulse between two boxes at world point `at`, unit normal n from a to b, with Newton restitution and Coulomb friction.  Returns the normal impulse.
+    float ContactImpulse(RigidBody& a, RigidBody& b, const float at[3], const float n[3], float restitution, float friction);
+    // Box corners against the plane y = floorY: lifts the box out and applies the contact impulses.  `hardest` returns the fastest corner's closing speed.
+    bool  GroundContact(RigidBody& b, float floorY, float restitution, float friction, float& hardest);
+    void  AirDrag(float v[3], float invMass, float area, float dt);                              // quadratic aerodynamic drag (sea-level air, Cd 0.9)
+    // Motion written in road coordinates (x = right of the centreline, z = distance along it) on a road of curvature kappa (+ = bends right): adds the apparent
+    // accelerations so that a body in free flight travels in a true straight line while the road turns away from under it.
+    void  CurvedFrameStep(float kappa, float x, float& vx, float& vz, float dt);
+    // Effective gravity in a frame that follows the road's height profile h(s): g + h'' v^2.  It is <= 0 over a crest taken fast enough to take off.
+    float CrestGravity(float g, float heightBend, float speedAlong);
 }
 
 //==============================================================================

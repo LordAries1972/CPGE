@@ -1745,3 +1745,10 @@ Speed Raider 2026: `kAiSpeedKinds` is 20 (2026-12-05: bollards, flame vents, pis
 
 ## Texas Hold'em (Alt+F12)
 `HoldemHandRank` (best five of 5-7 cards: category << 20 | five kickers), `HoldemHandName` and `ChooseHoldemAction(AIHoldemFacts)` (fold / check-call / raise-to). See `Docs/Holdem-Example-Usage.md`.
+
+---
+
+## Merge of 2026-12-21 (from the Vectors project)
+
+* **`GamingAI::DemoTimeLimit(int configuredMinutes)`** returns how long one attract (demo) run lasts, in seconds, from the player's Demo Play Length setting (clamped to 3 - 60 minutes). The setting lives in `MyConfig::demoLengthMinutes` (one of `kDemoLengthMinutes`, `Configuration.h`); `DemoLengthIndex()` snaps a hand-edited value to the nearest offered length. A game reads it live: `gamingAI.DemoTimeLimit(config.myConfig.demoLengthMinutes)`.
+* New game policies kept in this class by the project rule that all AI lives here (the master has no game using them yet): Deadly Driving (`PlanDeadlyDriving`, `PickDrivingPlan`, `LearnDrivingPlan`), Summit Watch (`PlanSummitWatch`), Deadly Disc (`SteerDisc`, `RouteDisc`, `DiscSpace`, `RouteLanes`, `AIDiscLearner`), Boss Leader (`PilotBossCrew`, `ChooseBossWeapon`, `ChooseBossTarget`, `AIBossLearner`), Victoria Racing history id, and the Classic Pinball stuck-ball nudge policy. Every one is a pure function of the facts a game hands in: no state, no allocation per call.

@@ -2012,3 +2012,7 @@ fields. It edits only the `cfg*` fields (`cfgMode`, `cfgBalls`,
 `cfgTable`, `cfgView`, `cfgSlope`, `cfgSave`, `cfgTilt`, `cfgBall`);
 `PnStartGame` copies them into the running game. Attract mode relies on
 this — it overwrites the `cfg*` fields, starts a game, and restores them.
+
+## Mobile panel zoom (17 Dec 2026, not compiled yet)
+
+On Android `GUIManager::Render` enlarges the visible panel windows about the screen centre by the largest factor (at most 2.6) that keeps every visible panel on screen. `UiScale()` returns the factor (1 = none) and `HandleAllInput` maps the touch back to unzoomed panel coordinates. The Vulkan 2D queue scales the vertices and clip rectangles the GUI queued. `kGuiMobileZoom` (GUIManager.cpp) switches it off.

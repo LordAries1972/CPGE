@@ -1983,7 +1983,7 @@ void DX12Renderer::UpdateConstantBuffers() {
                 // asm MemoryZero: REP STOSQ; asm MemoryCopy: REP MOVSQ.
                 static const UINT kGlobalLightCBMinBytes = 1728;
                 MemoryZero(pLightData, kGlobalLightCBMinBytes);
-                MemoryCopy(&glb, pLightData, sizeof(GlobalLightBuffer));
+                MemoryCopy(&glb, pLightData, GlobalLightBytes(glb.numLights));          // live lights only
 
                 #if defined(_DEBUG_DX12RENDERER_) && defined(_DEBUG)
                     debug.logDebugMessage(LogLevel::LOG_DEBUG, L"DX12Renderer: Global light buffer updated. Light count: %d", glb.numLights);
@@ -2597,6 +2597,7 @@ void DX12Renderer::CleanupDX11On12Compatibility() {
         // Release Direct2D resources
         if (m_d2dContext) {
             m_d2dContext->SetTarget(nullptr);                                   // Clear render target
+            m_insetCopy.Reset();
             m_d2dContext.Reset();                                               // Release device context
         }
 
@@ -6174,6 +6175,34 @@ bool DX12Renderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0,
     dc->DrawBitmap(m_d2dTextures[textureId].Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &src, &p);
     dc->SetAntialiasMode(aa);
     return true;
+}
+
+// Snapshot the frame drawn so far and draw it again, scaled into the inset rectangle.
+bool DX12Renderer::BeginInset(float x, float y, float scaleX, float scaleY)
+{
+    m_insetX = x; m_insetY = y; m_insetSX = scaleX; m_insetSY = scaleY;
+    return m_d2dContext != nullptr;
+}
+
+void DX12Renderer::EndInset()
+{
+    Gpu2DFlush();                                                   // everything queued must be on the target first
+    if (!m_d2dContext) return;
+    ID2D1RenderTarget* rt = m_d2dContext.Get();
+    const D2D1_SIZE_U px = rt->GetPixelSize();
+    // Re-made only when the target or its size changes (never per frame).
+    if (!m_insetCopy || m_insetOwner != rt || m_insetCopy->GetPixelSize().width != px.width || m_insetCopy->GetPixelSize().height != px.height)
+    {
+        float dpiX = 96.0f, dpiY = 96.0f;
+        rt->GetDpi(&dpiX, &dpiY);
+        m_insetCopy.Reset();
+        if (FAILED(rt->CreateBitmap(px, nullptr, 0, D2D1::BitmapProperties(rt->GetPixelFormat(), dpiX, dpiY), &m_insetCopy))) return;
+        m_insetOwner = rt;
+    }
+    if (FAILED(m_insetCopy->CopyFromRenderTarget(nullptr, rt, nullptr))) return;
+    const D2D1_SIZE_F size = rt->GetSize();
+    rt->DrawBitmap(m_insetCopy.Get(), D2D1::RectF(m_insetX, m_insetY, m_insetX + size.width * m_insetSX, m_insetY + size.height * m_insetSY),
+                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 bool DX12Renderer::LoadSlotImage(int slot, const std::wstring& assetName)

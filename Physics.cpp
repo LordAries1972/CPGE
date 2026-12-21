@@ -4004,6 +4004,148 @@ namespace GamePhysics
         }
         return true;
     }
+
+    // ---- rigid-box vehicle dynamics -------------------------------------------------------------------------------------------------------------
+    namespace
+    {
+        inline float Dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+        inline void Cross3(const float* a, const float* b, float* out)
+        {
+            out[0] = a[1] * b[2] - a[2] * b[1]; out[1] = a[2] * b[0] - a[0] * b[2]; out[2] = a[0] * b[1] - a[1] * b[0];
+        }
+        // world-frame inverse inertia applied to t: project on each body axis, scale, project back
+        inline void InvInertia(const RigidBody& b, const float* t, float* out)
+        {
+            const float x = Dot3(b.ax, t) * b.invI[0], y = Dot3(b.ay, t) * b.invI[1], z = Dot3(b.az, t) * b.invI[2];
+            for (int i = 0; i < 3; ++i) out[i] = b.ax[i] * x + b.ay[i] * y + b.az[i] * z;
+        }
+        // velocity of the body's material point at offset r from the centre of mass
+        inline void PointVelocity(const RigidBody& b, const float* r, float* out)
+        {
+            Cross3(b.w, r, out);
+            for (int i = 0; i < 3; ++i) out[i] += b.v[i];
+        }
+        // how much the relative velocity along d changes per unit impulse along d at offset r (1 / effective mass)
+        inline float Compliance(const RigidBody& b, const float* r, const float* d)
+        {
+            if (b.invMass <= 0.0f) return 0.0f;
+            float c[3], ic[3], cr[3];
+            Cross3(r, d, c); InvInertia(b, c, ic); Cross3(ic, r, cr);
+            return b.invMass + Dot3(cr, d);
+        }
+        inline void ImpulseAtOffset(RigidBody& b, const float* r, const float* j)
+        {
+            if (b.invMass <= 0.0f) return;
+            float t[3], dw[3];
+            Cross3(r, j, t); InvInertia(b, t, dw);
+            for (int i = 0; i < 3; ++i) { b.v[i] += j[i] * b.invMass; b.w[i] += dw[i]; }
+        }
+    }
+
+    void SetBoxBody(RigidBody& b, float mass, float wid, float hgt, float len)
+    {
+        const float m = (mass > 1.0f) ? mass : 1.0f;
+        b.half[0] = wid * 0.5f; b.half[1] = hgt * 0.5f; b.half[2] = len * 0.5f;
+        b.invMass = 1.0f / m;
+        b.invI[0] = 12.0f / (m * (hgt * hgt + len * len));      // about the width axis (pitch)
+        b.invI[1] = 12.0f / (m * (wid * wid + len * len));      // about the height axis (yaw)
+        b.invI[2] = 12.0f / (m * (wid * wid + hgt * hgt));      // about the length axis (roll)
+    }
+
+    void ApplyImpulse(RigidBody& b, const float at[3], const float j[3])
+    {
+        const float r[3] = { at[0] - b.p[0], at[1] - b.p[1], at[2] - b.p[2] };
+        ImpulseAtOffset(b, r, j);
+    }
+
+    float ContactImpulse(RigidBody& a, RigidBody& b, const float at[3], const float n[3], float restitution, float friction)
+    {
+        const float ra[3] = { at[0] - a.p[0], at[1] - a.p[1], at[2] - a.p[2] }, rb[3] = { at[0] - b.p[0], at[1] - b.p[1], at[2] - b.p[2] };
+        float va[3], vb[3], rel[3];
+        PointVelocity(a, ra, va); PointVelocity(b, rb, vb);
+        for (int i = 0; i < 3; ++i) rel[i] = vb[i] - va[i];
+        const float vn = Dot3(rel, n), kn = Compliance(a, ra, n) + Compliance(b, rb, n);
+        if (vn >= 0.0f || kn <= 0.0f) return 0.0f;
+        const float jn = -(1.0f + restitution) * vn / kn;
+        float j[3] = { n[0] * jn, n[1] * jn, n[2] * jn }, back[3] = { -j[0], -j[1], -j[2] };
+        ImpulseAtOffset(b, rb, j); ImpulseAtOffset(a, ra, back);
+
+        // friction acts against the remaining sliding, never more than mu * normal impulse
+        PointVelocity(a, ra, va); PointVelocity(b, rb, vb);
+        for (int i = 0; i < 3; ++i) rel[i] = vb[i] - va[i];
+        const float along = Dot3(rel, n);
+        float t[3] = { rel[0] - n[0] * along, rel[1] - n[1] * along, rel[2] - n[2] * along };
+        const float slide = FAST_SQRT(Dot3(t, t));
+        if (slide > 1.0e-4f)
+        {
+            for (int i = 0; i < 3; ++i) t[i] /= slide;
+            const float kt = Compliance(a, ra, t) + Compliance(b, rb, t);
+            if (kt > 0.0f)
+            {
+                float jt = slide / kt; if (jt > friction * jn) jt = friction * jn;
+                for (int i = 0; i < 3; ++i) { j[i] = -t[i] * jt; back[i] = t[i] * jt; }
+                ImpulseAtOffset(b, rb, j); ImpulseAtOffset(a, ra, back);
+            }
+        }
+        return jn;
+    }
+
+    bool GroundContact(RigidBody& b, float floorY, float restitution, float friction, float& hardest)
+    {
+        hardest = 0.0f;
+        float r[8][3], deepest = 0.0f;
+        for (int c = 0; c < 8; ++c)
+        {
+            const float sx = (c & 1) ? b.half[0] : -b.half[0], sy = (c & 2) ? b.half[1] : -b.half[1], sz = (c & 4) ? b.half[2] : -b.half[2];
+            for (int i = 0; i < 3; ++i) r[c][i] = b.ax[i] * sx + b.ay[i] * sy + b.az[i] * sz;
+            const float depth = floorY - (b.p[1] + r[c][1]);
+            if (depth > deepest) deepest = depth;
+        }
+        if (deepest <= 0.0f) return false;
+        b.p[1] += deepest;
+        static constexpr float kUp[3] = { 0.0f, 1.0f, 0.0f };
+        for (int c = 0; c < 8; ++c)
+        {
+            if (b.p[1] + r[c][1] > floorY + 0.03f) continue;                 // this corner is clear of the ground
+            float vc[3];
+            PointVelocity(b, r[c], vc);
+            if (vc[1] >= 0.0f) continue;
+            if (-vc[1] > hardest) hardest = -vc[1];
+            const float kn = Compliance(b, r[c], kUp);
+            if (kn <= 0.0f) continue;
+            const float e = (-vc[1] > 1.5f) ? restitution : 0.0f;            // slow touches do not bounce (stops resting jitter)
+            const float jn = -(1.0f + e) * vc[1] / kn;
+            const float jUp[3] = { 0.0f, jn, 0.0f };
+            ImpulseAtOffset(b, r[c], jUp);
+            PointVelocity(b, r[c], vc);
+            const float slide = FAST_SQRT(vc[0] * vc[0] + vc[2] * vc[2]);
+            if (slide <= 1.0e-4f) continue;
+            const float t[3] = { vc[0] / slide, 0.0f, vc[2] / slide };
+            const float kt = Compliance(b, r[c], t);
+            if (kt <= 0.0f) continue;
+            float jt = slide / kt; if (jt > friction * jn) jt = friction * jn;
+            const float jf[3] = { -t[0] * jt, 0.0f, -t[2] * jt };
+            ImpulseAtOffset(b, r[c], jf);
+        }
+        return true;
+    }
+
+    void AirDrag(float v[3], float invMass, float area, float dt)
+    {
+        const float speed = FAST_SQRT(Dot3(v, v));
+        float k = 0.5f * 1.225f * 0.9f * area * speed * invMass * dt;      // fraction of the velocity lost this step
+        if (k > 0.5f) k = 0.5f;
+        for (int i = 0; i < 3; ++i) v[i] -= v[i] * k;
+    }
+
+    void CurvedFrameStep(float kappa, float x, float& vx, float& vz, float dt)
+    {
+        float stretch = 1.0f - kappa * x; if (stretch < 0.25f) stretch = 0.25f;
+        const float ax = -kappa * stretch * vz * vz, az = 2.0f * kappa * vx * vz / stretch;
+        vx += ax * dt; vz += az * dt;
+    }
+
+    float CrestGravity(float g, float heightBend, float speedAlong) { return g + heightBend * speedAlong * speedAlong; }
 }
 
 // ================================================================================================

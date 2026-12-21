@@ -1,4 +1,5 @@
 #include "Includes.h"
+#include "CriticalAlert.h"
 #include "Renderer.h"
 #include "Configuration.h"
 #include "Debug.h"
@@ -70,7 +71,7 @@ static void ShowUnsupportedRendererMessage(const wchar_t* rendererName)
     std::wstring msg = std::wstring(rendererName) +
         L" is not supported on your system, or the required drivers are missing!\n\n"
         L"The Game will NOW terminate!";
-    MessageBoxW(nullptr, msg.c_str(), L"Unsupported Render Pipeline", MB_OK | MB_ICONERROR);
+    CpgeShowCriticalAlert(L"UNSUPPORTED RENDER PIPELINE", msg, 2);
 }
 
 #endif // PLATFORM_WINDOWS

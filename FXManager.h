@@ -767,6 +767,11 @@ public:
                             int baseSpeed, float depthMultiplier,
                             int tileWidth, int tileHeight, float delay, bool cameraLinked);
 
+    // ---- Glow halo (lit lamps, bulbs, beacons) ----
+    // Three soft translucent discs with a whitened core, drawn at once in screen space: call it after the 3D pass, ideally
+    // between BeginGpu2D() and EndGpu2D().  `power` 0..1 scales the opacity.  It keeps no state, so it needs no lock.
+    static void DrawGlowHalo(Renderer& target, float cx, float cy, float radiusPx, const MyColor& color, float power);
+
     // ---- Particle explosion ----
     void CreateParticleExplosion(int startX, int startY, int maxParticles, int maxRadius);
     void RenderParticles(FXItem& fxItem);

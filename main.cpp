@@ -97,6 +97,12 @@
 
 #include "Renderer.h"
 #include "RenderAngle.h"                             // Render Angle: GUI pointer mapping while the picture is rotated
+#include "CriticalAlert.h"                           // Amiga style fatal / warning alert (replaces message boxes)
+#include "AntiDebug.h"                               // Release-only debugger-attach check
+
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+    void ApplySystemMasterVolume(int vol64);                 // defined in SoundManager.cpp (miniaudio master gain; Windows sets the OS endpoint volume in this file)
+#endif
 #if defined(PLATFORM_WINDOWS)
     #if defined(__USE_DIRECTX_11__)
         #include "DX11Renderer.h"
@@ -970,6 +976,59 @@ static void CloseEngineWindow(HINSTANCE /*hInstance*/)
 // renderers cannot rebind to (they bind their surface once at startup).
 static bool s_androidEngineStarted = false;
 
+// Phones/tablets: keep the screen awake and the system bars hidden. The window
+// may only be changed from the Java UI thread, so this calls CpgeStayActive.apply().
+// The class is in the APK's classes.dex, hence the activity's class loader
+// (FindClass on a native thread only sees system classes). A failure is logged
+// and the game carries on.
+static void AndroidStayActive(struct android_app* app)
+{
+    if (!app || !app->activity || !app->activity->vm)
+        return;
+
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attachedHere = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK)
+    {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK)
+            return;
+        attachedHere = true;            // only detach what we attached: other code may rely on the thread staying attached
+    }
+
+    bool applied = false;
+    if (env->PushLocalFrame(8) == JNI_OK)   // frees the local references on an already-attached thread
+    {
+        jobject activity = app->activity->clazz;
+        jclass activityClass = env->GetObjectClass(activity);
+        jmethodID getLoader = env->GetMethodID(activityClass, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        jobject loader = getLoader ? env->CallObjectMethod(activity, getLoader) : nullptr;
+        if (loader && !env->ExceptionCheck())
+        {
+            jclass loaderClass = env->GetObjectClass(loader);
+            jmethodID loadClass = env->GetMethodID(loaderClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+            jstring name = env->NewStringUTF("com.ultimanium.cpge.CpgeStayActive");
+            jclass helper = loadClass ? static_cast<jclass>(env->CallObjectMethod(loader, loadClass, name)) : nullptr;
+            if (helper && !env->ExceptionCheck())
+            {
+                jmethodID apply = env->GetStaticMethodID(helper, "apply", "(Landroid/app/Activity;)V");
+                if (apply)
+                {
+                    env->CallStaticVoidMethod(helper, apply, activity);
+                    applied = !env->ExceptionCheck();
+                }
+            }
+        }
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+        env->PopLocalFrame(nullptr);
+    }
+    if (attachedHere)
+        vm->DetachCurrentThread();
+    if (!applied)
+        debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Android] Could not apply the stay-active window settings.");
+}
+
 static void HandleAndroidAppCmd(struct android_app* app, int32_t cmd)
 {
     switch (cmd)
@@ -1002,6 +1061,8 @@ static void HandleAndroidAppCmd(struct android_app* app, int32_t cmd)
         case APP_CMD_GAINED_FOCUS:
             VectorPlatform::g_pointer.focused = (cmd == APP_CMD_GAINED_FOCUS);
             VectorPlatform::ClearTouches();         // a finger lifted while unfocused is never reported
+            if (cmd == APP_CMD_GAINED_FOCUS)
+                AndroidStayActive(app);             // re-applied each time: the system can restore the bars
             break;
 
         case APP_CMD_PAUSE:
@@ -1212,7 +1273,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
         WindowsVersion winVer = sysUtils.GetWindowsVersion();
         if (winVer < WindowsVersion::WINVER_WIN10)
         {
-            MessageBox(nullptr, L"Unsupported Windows Version.\nPlease use Windows 10 SP1 64Bit or later.", L"Error", MB_OK | MB_ICONERROR);
+            CpgeShowCriticalAlert(L"UNSUPPORTED WINDOWS VERSION", L"Please use Windows 10 SP1 64Bit or later.", 2);
             return EXIT_FAILURE;
         }
     #endif
@@ -1596,6 +1657,19 @@ extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action)
 // ----------------------------------------------------------------------------------------------
 static int RunEngine(HINSTANCE hInstance, int nCmdShow)
 {
+#if defined(NDEBUG)
+    // Shipped Release build only (debug builds are expected to run under a
+    // debugger). Not real protection — see AntiDebug.h — just a cheap check
+    // that fails the same way any other startup error does: log, clean
+    // shutdown, no special message or altered behaviour.
+    if (CpgeAntiDebug::DebuggerAttached())
+    {
+        debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[SYSTEM]: Startup check failed.\n");
+        CloseEngineWindow(hInstance);
+        return EXIT_FAILURE;
+    }
+#endif
+
     // Initialize the exception handler for comprehensive error tracking
     if (!exceptionHandler.Initialize()) {
         debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"Failed to initialize exception handler - Aborting!");
@@ -1682,7 +1756,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         // Restore audio levels that were saved in the config
         soundManager.SetGlobalVolume(static_cast<float>(config.myConfig.dialogVolume) / 64.0f);
         soundManager.SetAmbientVolume(static_cast<float>(config.myConfig.ambientVolume) / 64.0f);        // the looping background sounds (sirens, buzzes)
-        #if defined(PLATFORM_WINDOWS)
+        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
             ApplySystemMasterVolume(config.myConfig.masterVolume);
         #endif
 
@@ -1803,13 +1877,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
             debug.logLevelMessage(LogLevel::LOG_WARNING, L"[SYSTEM]: Requested display mode failed; restoring a bordered window.");
             if (!renderer->SetDisplayMode(DisplayMode::Windowed, config.myConfig.resolutionWidth,
                 config.myConfig.resolutionHeight, config.myConfig.refreshRate)) {
-            #if defined(PLATFORM_WINDOWS)
-                MessageBox(hwnd, L"Unable to initialise the requested display mode or recover a windowed renderer.",
-                    L"Display mode failed", MB_OK | MB_ICONERROR);
-            #else
-                // Linux / Android have no engine message box: the log is the report.
-                debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"[SYSTEM]: Unable to initialise the requested display mode or recover a windowed renderer.");
-            #endif
+                CpgeShowCriticalAlert(L"DISPLAY MODE FAILED", L"Unable to initialise the requested display mode or recover a windowed renderer.", 2);
                 return EXIT_FAILURE;
             }
             config.myConfig.displayMode = 0;
@@ -1908,11 +1976,9 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         // the loader already active.
         if (!renderer->StartRendererThreads())
         {
+            CpgeShowCriticalAlert(L"CRITICAL ERROR", L"Problem Starting Renderer Threads!!!", 2);
         #if defined(PLATFORM_WINDOWS)
-            MessageBox(nullptr, L"Problem Starting Renderer Threads!!!", L"Error", MB_OK | MB_ICONERROR);
             PostQuitMessage(0);
-        #else
-            debug.logLevelMessage(LogLevel::LOG_CRITICAL, L"Problem Starting Renderer Threads!!!");
         #endif
             return EXIT_FAILURE;
         }
@@ -1953,7 +2019,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         config.setOnApplyCallback([](const MyConfig& cfg) {
             soundManager.SetGlobalVolume(static_cast<float>(cfg.dialogVolume) / 64.0f);
             soundManager.SetAmbientVolume(static_cast<float>(cfg.ambientVolume) / 64.0f);
-            #if defined(PLATFORM_WINDOWS)
+            #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
                 ApplySystemMasterVolume(cfg.masterVolume);
             #endif
             #if defined(__USE_XMPLAYER__) || defined(__USE_S3MPLAYER__) || defined(__USE_MPTMPLAYER__) || defined(__USE_ITPLAYER__) || defined(__USE_MODPLAYER__)
@@ -2023,6 +2089,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
         
         while (!g_cpgeQuitRequested.load())
         {
+            CpgeShowPendingWarning();                          // yellow alert for a queued warning (CriticalAlert.cpp)
             // PumpPlatformMessages() dispatches ONE pending OS message (or X11
             // event) and returns true when it handled one, false when the
             // queue was empty — exactly the old PeekMessage/else cadence, so
@@ -2647,7 +2714,7 @@ static int RunEngine(HINSTANCE hInstance, int nCmdShow)
                         int vol = config.myConfig.masterVolume + adj;
                         vol = vol < 0 ? 0 : (vol > MAX_GLOBAL_VOLUME ? MAX_GLOBAL_VOLUME : vol);
                         config.myConfig.masterVolume = vol;
-                        #if defined(PLATFORM_WINDOWS)
+                        #if defined(PLATFORM_WINDOWS) || defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
                             ApplySystemMasterVolume(vol);
                         #endif
 

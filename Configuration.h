@@ -10,6 +10,22 @@ using json = nlohmann::json;
 
 extern const std::string lpCONFIG_FILENAME;
 
+// Demo (attract) play lengths offered on the Game Play tab, in minutes.  The last entry is the maximum.
+inline constexpr int kDemoLengthMinutes[] = { 3, 5, 7, 10, 15, 20, 25, 30, 45, 60 };
+inline constexpr int kDemoLengthCount = static_cast<int>(sizeof(kDemoLengthMinutes) / sizeof(kDemoLengthMinutes[0]));
+inline constexpr int kDemoLengthDefault = 5;
+// Index of the offered length nearest to `minutes` (a hand-edited config file snaps to a listed value).
+inline constexpr int DemoLengthIndex(int minutes)
+{
+    int best = 0;
+    for (int i = 1; i < kDemoLengthCount; ++i) {
+        const int d = kDemoLengthMinutes[i] > minutes ? kDemoLengthMinutes[i] - minutes : minutes - kDemoLengthMinutes[i];
+        const int b = kDemoLengthMinutes[best] > minutes ? kDemoLengthMinutes[best] - minutes : minutes - kDemoLengthMinutes[best];
+        if (d < b) best = i;
+    }
+    return best;
+}
+
 struct MyConfig {
     long double chksum = 0.0;
     long int current_money = 0;
@@ -31,11 +47,7 @@ struct MyConfig {
                                         // Loaded with j.value() and NOT part of calculateChecksum() so older configs keep validating.
     bool MipMapping = true;
     bool BackCulling = true;
-    #if defined(PLATFORM_ANDROID)
-        bool showDebugInfo = true;      // phones: the frame-rate display starts on (Settings > Game Play turns it off)
-    #else
-        bool showDebugInfo = false;
-    #endif
+    bool showDebugInfo = false;         // OFF by default on every platform (Settings > Game Play turns it on)
 
     long double fov = 60.0f;
     long double zoomSensitivity = 0.005f;
@@ -129,6 +141,15 @@ struct MyConfig {
     // settings (j.value default 0, clamped on load, NOT part of calculateChecksum()).
     int         renderAngle      = 0;
 
+    // Game Play tab: Auto Fire (hold the fire key / pad button to keep firing) and Demo Play Length (minutes one attract run lasts, one of kDemoLengthMinutes - see GamingAI::DemoTimeLimit).
+    bool        autoFire = false;
+    int         demoLengthMinutes = kDemoLengthDefault;
+
+    // Video tab, VECTOR SYSTEM: INTERLEAVE shows only every 2nd line of the vector picture (a scan-line look).  Horiz blacks every 2nd ROW, Vert every 2nd COLUMN; at most one is on.
+    bool        vectorInterleaveH = false;
+    bool        vectorInterleaveV = false;
+    bool        autoFov = false;                 // Choose a performance-safe vector-game FOV from live quality / detail (the manual FOV row is disabled while it is on).
+
     // Base resolution (desktop builds - see RenderAngle.h).  1 = a window larger than 1176 x 864 is rendered at 1176 x 864 and scaled up
     // (letterboxed, bilinear), so GPU cost stays flat at 1440p / 4K; 0 = render at the window's own size.  Latched when the renderer starts
     // (a change needs a video restart).  Optional key (older configs read as 1), not part of calculateChecksum().
@@ -164,11 +185,7 @@ struct MyConfig {
     // the manual recorder and hides its Game Menu entry; Windows / Linux HOME recording is not affected.  Default OFF on mobile / Apple GPUs
     // (Android, macOS, iOS) and ON on Windows / Linux.  The default only applies when the key is absent from GameConfig.cfg
     // (first run / old config) - a saved choice is never overwritten.  NOT part of calculateChecksum() (same rule as the AI fields).
-    #if defined(PLATFORM_ANDROID) || defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
-        bool    enableRecording = false;    // Android / macOS / iOS: OFF
-    #else
-        bool    enableRecording = true;     // Windows / Linux: ON (no-regression default)
-    #endif
+    bool    enableRecording = false;        // OFF by default on every platform (Settings > Game Play turns it on)
     int         vectorLighting    = 2;           // Vector Lighting (Video tab): 0 Low (flat, coarse bands) 1 Medium 2 High (smooth bands, sky / ground gradient, cool shadows) 3 Ultra (finest steps, strongest toning)
     int         vectorQuality     = 0;
     bool        vectorAutoOptimizeGames = false; // Auto only: fit live cosmetic options independently for each game

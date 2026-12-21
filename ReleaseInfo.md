@@ -3,7 +3,7 @@
 **Cross Platform Gaming Engine by Daniel J. Hobson**  
 *Melbourne, Australia 2023-2026*
 
-*Current Build Version: v0.1.1963*
+*Current Build Version: v0.1.1967*
 
 ---
 
@@ -55,7 +55,7 @@ lets make this Engine great!
 #### 2026
 
 - [December 2026](#december-2026---metal-render-platform-macos--ios)
-  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026) · [11](#december-11-2026)
+  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026) · [11](#december-11-2026) · [17](#december-17-2026)
 - [November 2026](#november-2026---vector-system-merged-into-the-base-engine)
   - [11](#november-11-2026) · [23](#november-23-2026) · [24](#november-24-2026)
 - [October 2026](#october-2026---shadows-reflections--engine-merge)
@@ -4410,6 +4410,42 @@ Excluded / preserved by design, same as July 07: TSOO's identity constants (`MY_
 
 
 ### December 2026 - Metal render platform (macOS + iOS)
+
+#### December 21, 2026
+
+Fourth engine-level (non-game) merge from the vector games project (CPGE2026-Vectors). Game code, game images, the demo-only `main.cpp` and the game rows of the options window were left out. **Windows Vulkan Release builds with 0 compile errors (`cmake-build vulkan release`); not run, and not built on DirectX 11 / 12, OpenGL, Linux, Android or Apple.**
+
+- **Picture-in-picture (`Renderer.h`, `DX11Renderer`, `DX12Renderer`, `OpenGLRenderer`, `VULKAN_Renderer`, `Vulkan2DQueue.inl`):** new `Renderer::BeginInset(x, y, scaleX, scaleY)` / `EndInset()`. Draw a normal frame between them and it ends up scaled into a rectangle. DirectX 11 / 12 copy the finished frame into a cached Direct2D bitmap (re-made only when the target or its size changes) and redraw it small; OpenGL shrinks the viewport; Vulkan rescales the queued 2D vertices and scissor rectangles (Windows also transforms its Direct2D overlay). Back-ends that cannot (Metal) keep the default `false`. See `Docs/OpenGLRenderer-Example-Usage.md`, `Docs/VulkanRenderer-Example-Usage.md`.
+- **Vulkan minimised window (`VULKAN_Renderer.cpp`):** a 0 x 0 surface no longer tears the swap chain down (that threw "extent is zero" and stopped the game); the current swap chain is kept until the window is restored.
+- **Physics (`Physics.h` / `Physics.cpp`, `MathPrecalculation.h`):** `GamePhysics::RigidBody` with `SetBoxBody`, `ApplyImpulse`, `ContactImpulse`, `GroundContact`, `AirDrag`, `CurvedFrameStep`, `CrestGravity`; `VehicleCrashTables` / `FAST_CRASH` (restitution and blast tables, no `exp()` per hit). See `Docs/Physics-Example-Usage.md`, `Docs/MathPrecalculation-Example-Usage.md`.
+- **`AdaptiveQuality.h`:** `Hold(seconds)` / `Hold(game, seconds)` and an automatic warm-up (2 s after a scene starts, 1.5 s after a hitch) so loads and cache fills are not read as the scene's cost; 128 per-scene profiles (was 64).
+- **High scores (`Vectors.h` / `Vectors.cpp`):** `kMaxGames` 68; `NoScores(game)` for the card games (nothing ranked, named or saved).
+- **`GamingAI`:** `DemoTimeLimit(minutes)` plus the policy and learning functions of the newest vector games (Deadly Driving, Summit Watch, Deadly Disc, Boss Leader, Victoria Racing history id, Classic Pinball stuck-ball nudge). See `Docs/GamingAI-Example-Usage.md`.
+- **Configuration (`Configuration.h` / `Configuration.cpp`):** new keys `autoFire`, `demoLengthMinutes` (`kDemoLengthMinutes`, `DemoLengthIndex`), `autoFov`, `vectorInterleaveH` / `vectorInterleaveV` so one `GameConfig.cfg` works in both projects (no master window row uses them yet). The file is now closed before any default save (Windows cannot replace an open file), and a failed save logs a warning (not an error, which would close the program) and removes its partial `.tmp` file.
+- **`VectorPlatform.h`:** `CPGE_TOUCH_UI` (Android and iOS) marks the touch-interface code paths. **`GUIManager.cpp`:** the Android panel enlargement now also applies on iOS. **`WinMediaPlayer.cpp`:** a new song always starts at 0 (a stale seek request from the previous song no longer leaks into it) and a from-the-top start is not faded in. **`VectorShapes`:** comment rename only.
+- **Not taken:** `main.cpp` (its changes belong to the vector demo: the intro hand-off, the Linux Alt+F4 rule, macOS wheel and iOS touch receivers, the embedded icon), so `AppleApp.mm` is also not taken (it calls those receivers); `Includes.h`, `Renderer.h` game image ids (`IMG_TITLE`, `IMG_DV*`, `IMG_BLD*`, `IMG_ROCK*`, `IMG_GRASS0`, `IMG_DC*`, `IMG_HZ*`), `ModelForge.h`, `MySteam`, `MyUtils`, `PortableMediaPlayer`, `BuildInfo.h`, the Jumpman / Street Thug / mini-map / building-map configuration keys, the Vectors project's removal of the 1176 x 864 base-resolution cap in `RenderAngle.h` (master keeps it), its new resolution and AI-recall defaults, its CMake and Visual Studio project changes (they only add game files), and every game and game document.
+
+*See: [`Renderer.h`](Renderer.h), [`Physics.h`](Physics.h), [`MathPrecalculation.h`](MathPrecalculation.h), [`AdaptiveQuality.h`](AdaptiveQuality.h), [`Vectors.h`](Vectors.h), [`GamingAI.h`](GamingAI.h), [`Configuration.h`](Configuration.h), [`VectorPlatform.h`](VectorPlatform.h), [`Vulkan2DQueue.inl`](Vulkan2DQueue.inl)*
+
+#### December 17, 2026
+
+Third engine-level (non-game) merge from the vector games project (CPGE2026-Vectors). Game code, game images and game configuration rows were left out. **Not yet compiled or run on any platform.**
+
+- **Amiga style alert (new `CriticalAlert.h` / `CriticalAlert.cpp`, `CriticalAlertApple.mm`, `CpgeCriticalAlert.java`):** every `LOG_ERROR`, `LOG_CRITICAL` and `LOG_TERMINATION` message now raises a black-screen alert drawn with the platform's own window system (never the engine renderer, so it still works when the renderer failed). RED = fatal, YELLOW = a recoverable warning raised with `CpgeQueueWarningAlert()`. Rendering halts (`g_cpgeRenderHalt`) until the user confirms. The message boxes in `Debug.cpp`, `main.cpp` (unsupported Windows, display mode failed, renderer threads) and `RendererFactory.cpp` use it, and all five renderers return early from `RenderFrame()` while it is up. See `Docs/CriticalAlert-Example-Usage.md`.
+- **Debugger check (new `AntiDebug.h` / `AntiDebug.cpp`):** a Release-only startup check (Windows `IsDebuggerPresent` + `CheckRemoteDebuggerPresent`, Linux `TracerPid`). It fails like any other startup error. It is a deterrent, not protection.
+- **Light limit raised from 8 to 409:** `MAX_GLOBAL_LIGHTS` is 409 on every platform (a 64 KB constant buffer). `GlobalLightBuffer` gains `indexBase` (always 0, keeps fxc compile time down); only the live lights are uploaded (`GlobalLightBytes`). OpenGL and Vulkan read the device uniform-block limit (`LightsManager::SetUniformBlockLimit`, `DeviceLightLimit`, `ApplyDeviceLightLimit`) and trim the shader before compiling. The four model pixel shaders (`ModelPixel.hlsl / .glsl / .metal`, `DX12NativeModelPixel.hlsl`) and the inline Vulkan shader changed together. New `LightsManager::SetStudioRig` (key, fill and rim) and `SetSpotLight`.
+- **`FXManager::DrawGlowHalo`:** soft glow with a whitened core for lamps and beacons.
+- **`VectorRender`:** 49152 visible faces per frame (was 32768); `SetCapture` hands world-space polygons to a callback so a vector scene can be rebuilt as 3D models; `DrawBanner` takes an optional `maxWidth`.
+- **DirectX 11:** `g_Scene3DActive` (`Renderer.h`) lets a 2D scene run the normal model pass (lights, shadows, depth) under its overlay.
+- **High scores (`Vectors.h` / `Vectors.cpp`):** a KILLS column (`ReportKills`), fastest-win tables for games with no lives (`FastestWins`), and names saved with a space stored as `~`.
+- **Loading screen:** `LoadTrack` gains the Cache and Decrypt kinds and `StageLabel()` (the kind of work in progress, never a file name); `AssetCache.h` reports them. See `Docs/LoadTrack-Example-Usage.md`.
+- **Master Volume on Linux / Android:** new `MasterGain.h`; `SoundManager::SetMasterGain` and `ApplySystemMasterVolume` (Linux / Android), applied by every miniaudio output. `main.cpp` now calls it on those platforms too.
+- **Android:** the screen stays on and the system bars stay hidden (`CpgeStayActive.java`, applied from `main.cpp` on every focus gain); the launch logo is scaled up on landscape phones; GUI panels are enlarged on Android so every visible panel fits (`GUIManager::UiScale`, `kGuiMobileZoom`, a test the user has to confirm). The Java sources are in the tree, but `classes.dex` must be rebuilt (`Android/build-dex.sh`).
+- **`WinMediaPlayer`:** `setLoopTrack` and `setReservedTrack`. **`KeyboardHandler`:** unknown key codes are no longer logged. **`GamingAI`:** the Vector games' policy and learning updates.
+- **Build:** `CriticalAlert` and `AntiDebug` are in the Visual Studio project and the root, Linux and Metal CMake files. Linux Release now builds with `-O3` and link-time optimisation when the toolchain supports it.
+- **Not taken:** game images (`IMG_PNFLOOR`, `IMG_HEALTHWARNING`), `ModelForge.h`, `PortableMediaPlayer`, the demo-only Alt+F4 / F10 key handling, the embedded icon, and `BuildInfo.h`.
+
+*See: [`CriticalAlert.h`](CriticalAlert.h), [`AntiDebug.h`](AntiDebug.h), [`Lights.h`](Lights.h), [`Vectors.h`](Vectors.h), [`LoadTrack.h`](LoadTrack.h), [`MasterGain.h`](MasterGain.h)*
 
 #### December 11, 2026
 

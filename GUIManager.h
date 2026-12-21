@@ -205,6 +205,9 @@ struct GUIAnim {
 
 class GUIManager;                                       // Forward declare
 
+// TEST (11 Dec 2026, to be confirmed by the user): on Android, panel windows are enlarged to suit the screen.  false = the old size.
+constexpr bool kGuiMobileZoom = true;
+
 class GUIWindow {
 public:
     std::string name;                                   // Windows Assigned Name for Lookup
@@ -311,6 +314,8 @@ private:
 
 class GUIManager {
 public:
+    float UiScale() const { return m_uiScale.load(std::memory_order_relaxed); }     // mobile panel zoom (1 = none)
+    std::atomic<float> m_uiScale{ 1.0f };               // render thread writes it, input handling reads it
     GUIManager();
     ~GUIManager();
 

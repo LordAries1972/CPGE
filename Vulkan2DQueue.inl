@@ -75,6 +75,43 @@ VkVertex2D* VulkanRenderer::Add2DVertices(int texIndex, uint32_t count)
     return q.vertices.data() + first;
 }
 
+// Title-screen TV: every vertex queued between Begin and End is scaled into the inset rectangle.  Windows also
+// draws text / curves through Direct2D, so its overlay target gets the same transform.
+bool VulkanRenderer::BeginInset(float x, float y, float scaleX, float scaleY)
+{
+    m_insetX = x; m_insetY = y; m_insetSX = scaleX; m_insetSY = scaleY;
+    for (int i = 0; i < 2; ++i) m_insetFirst[i] = m_2dQueue[i].vertices.size();
+    #if defined(PLATFORM_WINDOWS)
+        if (m_d2dRenderTarget)
+            m_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F(scaleX, 0.0f, 0.0f, scaleY, x, y));
+    #endif
+    return true;
+}
+
+void VulkanRenderer::EndInset()
+{
+    #if defined(PLATFORM_WINDOWS)
+        if (m_d2dRenderTarget) m_d2dRenderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    #endif
+    for (int i = 0; i < 2; ++i)
+    {
+        Vk2DQueue& q = m_2dQueue[i];
+        for (size_t v = m_insetFirst[i]; v < q.vertices.size(); ++v)
+        {
+            q.vertices[v].x = m_insetX + q.vertices[v].x * m_insetSX;
+            q.vertices[v].y = m_insetY + q.vertices[v].y * m_insetSY;
+        }
+        for (Vk2DDraw& d : q.draws)                                 // scissor rectangles move with their shapes
+        {
+            if (!d.clipped || d.first < m_insetFirst[i]) continue;
+            d.clip.offset.x = static_cast<int32_t>(m_insetX + static_cast<float>(d.clip.offset.x) * m_insetSX);
+            d.clip.offset.y = static_cast<int32_t>(m_insetY + static_cast<float>(d.clip.offset.y) * m_insetSY);
+            d.clip.extent.width = static_cast<uint32_t>(static_cast<float>(d.clip.extent.width) * m_insetSX);
+            d.clip.extent.height = static_cast<uint32_t>(static_cast<float>(d.clip.extent.height) * m_insetSY);
+        }
+    }
+}
+
 // A vertex colour as the swap chain expects it.
 VkVertex2D VulkanRenderer::Colour2DVertex(const MyColor& color) const
 {

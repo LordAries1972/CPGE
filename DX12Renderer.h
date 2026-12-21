@@ -440,6 +440,12 @@ public:
         const MyColor& color, bool is2D) override;                              // Draw rectangle
     // Fast 2D path for heavy vector scenes (DX12Gpu2D.inl): shapes are queued as triangles and drawn by Direct3D 12.
     bool BeginGpu2D() override;
+    bool BeginInset(float x, float y, float scaleX, float scaleY) override;
+    void EndInset() override;
+    // Title-screen TV: a copy of the finished frame, redrawn small.  The owner is the target it was made on.
+    float m_insetX = 0.0f, m_insetY = 0.0f, m_insetSX = 1.0f, m_insetSY = 1.0f;
+    ComPtr<ID2D1Bitmap> m_insetCopy;
+    void* m_insetOwner = nullptr;
     void EndGpu2D() override;
     void DrawCircle(const Vector2& center, float radius, const MyColor& color, bool filled = true) override;
     void DrawCurve(float startX, float startY, float ctrlX, float ctrlY, float endX, float endY,

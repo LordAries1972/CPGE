@@ -96,6 +96,7 @@ bool Configuration::loadConfig() {
     try {
         // Read the whole file; open it if sealed (decrypt + verify the file checksum), or take it as plain JSON (older / hand-edited file).
         const std::vector<uint8_t> raw((std::istreambuf_iterator<char>(configStream)), std::istreambuf_iterator<char>());
+        configStream.close();                   // before ANY saveConfig() below: Windows cannot replace a file that is still open
         std::string text;
         const int sealState = CfgOpen(raw, text);
         if (sealState == 2) throw std::runtime_error("GameConfig.cfg failed its checksum (corrupt or tampered)");   // handled below: log and keep the defaults
@@ -128,6 +129,11 @@ bool Configuration::loadConfig() {
         myConfig.buildSubVersion = j["buildSubVersion"];
         myConfig.build = j["build"];
         myConfig.fov = j["fov"];
+        myConfig.autoFov = j.value("autoFov", false);
+        myConfig.autoFire = j.value("autoFire", false);
+        myConfig.demoLengthMinutes = kDemoLengthMinutes[DemoLengthIndex(j.value("demoLengthMinutes", kDemoLengthDefault))];
+        myConfig.vectorInterleaveH = j.value("vectorInterleaveH", false);
+        myConfig.vectorInterleaveV = j.value("vectorInterleaveV", false) && !myConfig.vectorInterleaveH;     // never both (Horiz wins a hand-edited file)
         myConfig.maxPitch = j["maxPitch"];
         myConfig.minPitch = j["minPitch"];
         myConfig.nearPlane = j["nearPlane"];
@@ -189,7 +195,6 @@ bool Configuration::loadConfig() {
         // reset every setting to its default and write a fresh sealed file, then carry on.
         std::wstring msg = L"[Configuration] GameConfig.cfg could not be used (" + sysUtils.widen(e.what()) + L") - resetting ALL settings to defaults.";
         debug.logLevelMessage(LogLevel::LOG_WARNING, msg);
-        configStream.close();
         myConfig = MyConfig();
         myConfig.rendererType = ValidateRendererForPlatform(myConfig.rendererType);
         if (!saveConfig()) debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Configuration] Could not save the default configuration; continuing with defaults in memory.");
@@ -284,6 +289,11 @@ bool Configuration::saveConfig() {
         j["enableRecording"] = myConfig.enableRecording;
         j["showDebugInfo"] = myConfig.showDebugInfo;
         j["fov"] = myConfig.fov;
+        j["autoFov"] = myConfig.autoFov;
+        j["autoFire"] = myConfig.autoFire;
+        j["demoLengthMinutes"] = myConfig.demoLengthMinutes;
+        j["vectorInterleaveH"] = myConfig.vectorInterleaveH;
+        j["vectorInterleaveV"] = myConfig.vectorInterleaveV;
         j["maxPitch"] = myConfig.maxPitch;
         j["minPitch"] = myConfig.minPitch;
         j["zoomSensitivity"] = myConfig.zoomSensitivity;
@@ -346,7 +356,9 @@ bool Configuration::saveConfig() {
     }
     catch (const std::exception& e) {
 		std::wstring msg = L"Error saving configuration: " + sysUtils.widen(e.what());
-        debug.logLevelMessage(LogLevel::LOG_ERROR, msg);        
+        debug.logLevelMessage(LogLevel::LOG_WARNING, msg);   // a warning, not an error: an error dialog would close the program
+        std::error_code removeEc;
+        std::filesystem::remove(std::filesystem::path(tmpFile), removeEc);   // the old file is untouched; drop the partial one
         return false;
     }
 

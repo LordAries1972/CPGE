@@ -189,6 +189,12 @@
     <ClCompile Include="windows-vulkan-render.cpp" />
     <ClCompile Include="Physics.cpp" />
     <ClCompile Include="PUNPack.cpp" />
+    <ClCompile Include="CriticalAlert.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="AntiDebug.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="RendererFactory.cpp" />
     <ClCompile Include="SceneManager.cpp" />
     <ClCompile Include="ScriptManager.cpp" />
@@ -263,6 +269,9 @@
     <ClInclude Include="AdaptiveQuality.h" />
     <ClInclude Include="Platform.h" />
     <ClInclude Include="PUNPack.h" />
+    <ClInclude Include="CriticalAlert.h" />
+    <ClInclude Include="AntiDebug.h" />
+    <ClInclude Include="MasterGain.h" />
     <ClInclude Include="Renderer.h" />
     <ClInclude Include="RenderAngle.h" />
     <ClInclude Include="resource.h" />

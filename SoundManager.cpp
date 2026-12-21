@@ -93,6 +93,7 @@ namespace {
 
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
 #include "miniaudio.h"
+#include "MasterGain.h"
 
 namespace {
     // The miniaudio engine, owned by SoundManager (as the opaque
@@ -355,6 +356,19 @@ void SoundManager::AddToQueue(SFX_ID id, float volume, StereoBalance balance, Pl
             L", priority: " + std::to_wstring(static_cast<int>(priority)));
     #endif
 }
+
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_ANDROID)
+// Master Volume (0-64): stored for the stream and music outputs, and set on the sound-effect engine here.
+void SoundManager::SetMasterGain(float gain) {
+    g_cpgeMasterGain.store(gain);
+    if (m_miniaudioEngine != nullptr)
+        if (ma_engine* engine = static_cast<MiniaudioEngine*>(m_miniaudioEngine)->Engine()) ma_engine_set_volume(engine, gain);
+}
+extern SoundManager soundManager;
+void ApplySystemMasterVolume(int vol64) {
+    soundManager.SetMasterGain(static_cast<float>(std::clamp(vol64, 0, 64)) / 64.0f);
+}
+#endif
 
 void SoundManager::SetGlobalVolume(float volume) {
     m_globalVolume = std::clamp(volume, 0.0f, 1.0f);

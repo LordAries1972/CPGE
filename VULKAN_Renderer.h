@@ -252,6 +252,8 @@ public:
     void WaitForGPUToFinish()          override;
 
     void PushClipRect(float x, float y, float w, float h) override;
+    bool BeginInset(float x, float y, float scaleX, float scaleY) override;
+    void EndInset() override;
 #if !defined(PLATFORM_WINDOWS)
     bool SetOverlayViewport(int top, int height) override { m_2dViewTop = top; m_2dViewHeight = height; return true; }
     bool QueryWindowExtent(int& width, int& height) override;
@@ -748,6 +750,8 @@ private:
     struct Vk2DQueue  { std::vector<VkVertex2D> vertices; std::vector<Vk2DDraw> draws; };
     struct Vk2DBuffer { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; void* mapped = nullptr; size_t capacity = 0; };
     Vk2DQueue  m_2dQueue[2];
+    float      m_insetX = 0.0f, m_insetY = 0.0f, m_insetSX = 1.0f, m_insetSY = 1.0f;   // title-screen TV (BeginInset)
+    size_t     m_insetFirst[2] = {};                                // queue sizes when the inset began
     Vk2DBuffer m_2dBuffer[VK_MAX_FRAMES_IN_FLIGHT][2];
     VkPipeline m_2dListPipeline   = VK_NULL_HANDLE;                 // the 2D pipeline with triangle-list topology
     VkPipeline m_2dListPipelineMS = VK_NULL_HANDLE;                 // ... for the multisampled pass
