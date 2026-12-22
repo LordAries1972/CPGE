@@ -1,6 +1,6 @@
 # The Vector Demo System
 
-**What this is.** The Vector Demo is the collection of 58 scenes (5 educational vector demonstrations, 52 playable games and a hidden gallery) that ships on top of the **CPGE - Cross Platform Gaming Engine**. It is both a game collection and the engine's proof of capability: every game is built from the same shared engine systems, so reading what each game uses shows what any CPGE title can do.
+**What this is.** The Vector Demo is the collection of 63 playable games (scenes 6-68), a title screen and a hidden model gallery that ships on top of the **CPGE - Cross Platform Gaming Engine**. It is both a game collection and the engine's proof of capability: every game is built from the same shared engine systems, so reading what each game uses shows what any CPGE title can do.
 
 **How to read this document.**
 
@@ -13,10 +13,10 @@
 
 **Honesty notes.**
 
-* The older scenes 6-33 sit in one 44,000-line file and were scanned only by section; their "Uses" lines are the confirmed highlights, not exhaustive lists. Their own guides in `Docs/` are the authority for detail.
+* The older scenes 6-33 sit in one very large file (`main-gaming-funcs.cpp`) and were scanned only by section; their "Uses" lines are the confirmed highlights, not exhaustive lists. Their own guides in `Docs/` are the authority for detail.
 
-* Scene numbers follow `Games-How-To-Play.md` (scenes 1-5 demonstrations, 6 onward games). A few code comments count from zero, so when a code comment and this list differ by one, the key combination is the reliable identifier.
-* The system-usage claims in Parts 3 and 4 come from scanning each game's source files for references to the engine system (done 2026-12-09). "Uses X" means the source calls it; it does not mean the game exercises every feature of X. Where this document is unsure (the older games live in one very large file) it says "see the game's guide" instead of guessing.
+* Updated 2026-12-22. Scene numbers and names are the ones the game itself shows (scenes 1-5 were the former vector demonstrations and are no longer used; games start at 6). A few code comments count from zero, so when a code comment and this list differ by one, the key combination is the reliable identifier.
+* The system-usage claims in Parts 3 and 4 come from scanning each game's source files for references to the engine system (2026-12-09 for scenes 6-58; 2026-12-22 for the later ones). "Uses X" means the source calls it; it does not mean the game exercises every feature of X. Where this document is unsure (the older games live in one very large file) it says "see the game's guide" instead of guessing.
 * Many batches in this project were written without a build, as the repository rules require (the owner compiles manually). The per-game guides in `Docs/` record each game's verification status; this document describes the source as it stands.
 
 ---
@@ -25,7 +25,7 @@
 
 The word "vector" is used in two ways in this project. Keep them apart.
 
-* **Vector maths:** `MyVector`, quaternions, cross / dot products (`Vectors.h`). Scenes 1-5 teach this.
+* **Vector maths:** `MyVector`, quaternions, cross / dot products (`Vectors.h`).
 * **Vector graphics (the style of the whole demo):** pictures built from lines and flat-coloured polygons that are calculated, not loaded.
 
 ## 0.1 The difference in one table
@@ -86,7 +86,7 @@ The Vector Demo contains **no engine code**: it is a client. It owns game state,
 |---|---|---|
 | Namespace | `namespace VectorDemo` | Everything game-side lives here; compiled when `__USE_VECTOR_DEMO__` is defined. |
 | Shell | `main.cpp` | Window, engine start-up, per-frame hook, input routing to the demo. |
-| Older games | `main-gaming-funcs.cpp` / `.h` | Scenes 6-33: `GameAsteroids`, `GameDefender` (Guardian), `GameOmega` (Scoptiliptic), `GameScramble`, `GamePacman`, `GameStardust`, `GameNeon`, `GameTrench`, `GameVoxel`, `GamePacman3D`, `GameMarble`, `GameJumpman`, `GameGyrospace`, `GameDungeon`, `GameTunnel`, `GameMorpheous`, `GameRts`, `GameProjectX`, `GameSpartans`, `GameMissile`, `GameStix`, `GameTempest`, `GameBattleZone`, `GameTutankham`, `GameBurgerMaster`, `GameDecention`. Also the shared blast-light, score-award, demo-bot and sound tables. |
+| Older games | `main-gaming-funcs.cpp` / `.h` | Scenes 6-33: `GameAsteroids`, `GameDefender` (Guardian), `GameOmega` (Scoptiliptic), `GameScramble`, `GamePacman`, `GameStardust`, `GameNeon`, `GameTrench`, `GameVoxel`, `GamePacman3D`, `GameMarble`, `GameJumpman`, `GameGyrospace`, `GameDungeon`, `GameTunnel`, `GameMorpheous`, `GameRts`, `GameProjectX`, `GameSpartans`, `GameMissile`, `GameStix`, `GameVec Master`, `GameBattleZone`, `GameTutankham`, `GameBurgerMaster`, `GameDecention`. `GameVec Master` is **Vec Master**, `GameMarble` is **Crazy Marbles**, `GameProjectX` is **Danger Zone**, `GameDefender` is **Guardian**. Also the shared blast-light, score-award, demo-bot and sound tables. |
 | Newer games | `*.inl` files | Each game is a family of `.inl` includes pulled into `namespace VectorDemo` (for example `Pinball*.inl`, `Racing*.inl`, `SoldierOn*.inl`). Naming convention: `Game.inl` or `GameCore / Play / Render / UI / Models`. |
 | Shared framework | `Arcade*.inl`, `TwoPlayer.inl`, `HowToPlay*.inl`, `RadioPanel.inl`, `VectorTouch*.inl`, `VectorGallery.inl`, `Board*.inl` | See 1.4. |
 | Engine pieces the demo leans on | `VectorRender`, `VectorShapes`, `VectorRadar`, `VectorAA.h`, `VectorCompat.h`, `VectorPlatform.h`, `RenderAngle.h` | Reusable, game-free vector toolkit (see Part 2). |
@@ -105,7 +105,8 @@ The Vector Demo contains **no engine code**: it is a client. It owns game state,
 | **Input adapter** | `GameInput` (main) + `VectorTouch.inl` | One input struct: left stick, aim stick, fire / bomb / pause / action buttons. Fed by keyboard, joystick (any pad) or Android touch controls. Games never read devices directly. |
 | **Attract / demo mode** | demo bots + `GamingAI` | Every game plays itself when idle ("the demo shows how it is played"), driven by GamingAI policies. |
 | **Two players** | `TwoPlayer.inl` | Take-turns two-player mode for every arcade game (scenes 5 to kSceneCount-1). |
-| **Hall of fame** | score tables in the demo + `FileIO` | Top five per game and per mode, persisted in `Assets/highscores.txt`; the hall screen is drawn in vector lettering. |
+| **Hall of fame** | `MyHighScores` (`Vectors.h`) | Top five per game and per mode, persisted in `Assets/highscores.txt`; the hall screen is drawn in vector lettering. Card games keep no table. |
+| **Sealed saves** | `SecureSave.h` over `PUNPack` | Every game save (scores, unlocks, hangar, route choice, chess games, System Explorer and Terror Light slots, MIDI learn map) is encrypted and checksummed; a changed or unsealed file counts as no save. |
 | **Level unlocks** | demo state | "Start only where you have been": each reached level/area/wave is unlocked as a start point and kept between sessions. |
 | **Recording and play-back** | `ArcadeReplay.inl`, `ArcadeStateRecord.inl`, `ScreenRecorder`, `MoviePlayer` | High-score video capture on a worker thread (asynchronous start so the encoder never freezes the first frames); object-state recording stores the raw game-state structures so a run can be replayed as the game itself, not only as video. |
 | **How To Play** | `HowToPlay.inl`, `HowToPlayPads.inl` | Ctrl+H vector window with the rules, the keys and detailed Xbox / PlayStation controller pages. |
@@ -242,7 +243,7 @@ Used where work is slow or must not stall the frame: Chess and Go search, Music 
 
 ## 2.12 Randomiser - `MyRandomizer`
 
-Seeded random numbers: formations (Project X's 1024 sine formations), level generation (mazes, tombs, tracks, floors, vaults), card shuffles, weather and enemy rolls. Seeds make levels reproducible so recordings and the "levels reached" unlock list stay consistent.
+Seeded random numbers: formations (Danger Zone's 1024 sine formations), level generation (mazes, tombs, tracks, floors, vaults), card shuffles, weather and enemy rolls. Seeds make levels reproducible so recordings and the "levels reached" unlock list stay consistent.
 
 ## 2.13 Hardware and special systems
 
@@ -275,18 +276,18 @@ The "older" scenes 6-33 live in one file, so only the columns confirmed there ar
 | 13 | Trench Run | Y | | | | | | | | Y | |
 | 14 | Voxel Guard | Y | | | | | | | | Y | |
 | 15 | Chomper 3D | Y | | | | | | | | | |
-| 16 | Marble Madness | Y | | Y | | | | | | | |
+| 16 | Crazy Marbles | Y | | Y | | | | | | | |
 | 17 | Jumpman | | | Y | | | | | | | |
 | 18 | Gyrospace | | | | | | | | | | |
 | 19 | Dungeon | | | | Y | | | | | | |
 | 20 | Spiral Tunnel | | | | | | | | | Y | |
 | 21 | Morpheous | | | Y | | | | | Y | Y | |
 | 22 | Dominion | | | Y | Y | | | | | Y | |
-| 23 | Project X | Y | | | | | | | Y | | |
+| 23 | Danger Zone | Y | | | | | | | Y | | |
 | 24 | Space Spartans | Y | | Y | | | | | | | |
 | 25 | Incoming | | | | | | | | | | |
 | 26 | Stix | | | | | | | | | | |
-| 27 | Tempest | Y | | | | | | | | | |
+| 27 | Vec Master | Y | | | | | | | | | |
 | 28 | Battle Zone | Y | | | | | | | | Y | |
 | 29 | Tutankham | Y | | | | | | | | Y | |
 | 30 | Decention | | Y | Y | | | | | Y | | |
@@ -318,6 +319,16 @@ The "older" scenes 6-33 live in one file, so only the columns confirmed there ar
 | 56 | Pool | Y | Y | Y | | Y | | | | | BilliardPhysics, FAST_BILLIARD |
 | 57 | Texas Hold'em | | | Y | Y | Y | | | | | |
 | 58 | Classic Pinball | Y | Y | Y | Y | Y | | | Y | | TablePhysics |
+| 59 | Bridge | | | Y | | Y | | | | | |
+| 60 | UNI-BASH | | | Y | | Y | | | | | |
+| 61 | Black Jack | | | Y | | Y | | | | | |
+| 62 | CPGE Slot Machine | | | | | Y | | | | | |
+| 63 | Surrounded | | | Y | | Y | | | | | |
+| 64 | Boss Leader | | | Y | Y | Y | | | | | |
+| 65 | The Colosseum | | | Y | Y | Y | | | | | |
+| 66 | Summit Watch | | | Y | Y | Y | | | | | |
+| 67 | Deadly Driving | Y | | Y | Y | Y | | | | | road texture |
+| 68 | Victoria Racing | | Y | Y | Y | Y | | | | Y | real map data |
 | - | Vector Gallery | | | | Y | | | | | | |
 
 ---
@@ -326,19 +337,9 @@ The "older" scenes 6-33 live in one file, so only the columns confirmed there ar
 
 **Common to every game below (not repeated per game):** `GameInput` (keyboard + pad + touch), the table-driven maths (`FAST_*`), `SoundManager` through `PlaySfx`, vector lettering, `VectorShapes` meshes drawn by the vector pipeline, the demo (attract) player, the shared hall of fame, two-player take-turns mode, scene fades, Ctrl+H help, Alt+R radio, recording gate and Render Angle. Each entry lists what is *specific* to the game.
 
-## 4.1 The vector demonstrations (scenes 1-5)
+## 4.1 The title screen
 
-Educational scenes for the engine's vector mathematics with a numeric readout. P/Space pauses, C toggles the 14-second auto-cycle, Alt+O opens options.
-
-| # | Scene | Demonstrates |
-|---|---|---|
-| 1 | Flying vectors | `RotatedAround`, `Reflect`, quaternions: arrows bouncing in a box. |
-| 2 | Vector field | `RotateAroundBatch`, `Slerp`, hue by direction: 14 rotating arrows. |
-| 3 | Cross / dot / project | `Cross`, `Dot`, `Project`, `Angle`, `SignedAngle` with live results. |
-| 4 | Reflect / project on plane | `Reflect`, `ProjectOnPlane`, `FromToRotation`: a ray bouncing off a plane. |
-| 5 | Slerp / quaternions | `Slerp` vs `Lerp`, `RotateTowards`. |
-
-Systems: `Vectors.h/.cpp` (the engine's `MyVector`, quaternion and batch maths), the 2D renderer and vector lettering. Guide: `Vectors-Example-Usage.md`.
+`TitleScreen.inl`: the engine starts on `Assets/title.png`. A randomly chosen game plays in attract mode inside the picture's TV (`Renderer::BeginInset` / `EndInset`) for at least 45 seconds (restarting if it ends sooner), fades and hands over to the next, with a text scroller along the bottom bar and no high scores. The picture is animated (the world turns; the players' heads bob, smile and blink, their hands work the buttons and joysticks and the gamepad floats, each as a cut-out over a filled-in backdrop so the scenery stays still (`Tools/GenTitleParts.py` makes `Assets/title-parts.png`); background machines glow and sparkle; shimmers cross "CPGE" and "Vector Demo" and sparkles flash over the CPGE banner; neon comets run round the borders of the two side signs, flaring at the corners; the players swap remarks and answers in 3D speech bubbles (3 s each)); the coordinates belong to this `title.png`, so re-measure them if the picture changes. Start / Enter / Menu opens Arcade Select. A full-screen demo left for 30 minutes returns here. Scene indices 0-4 (the former vector demonstrations) are no longer used; games still start at index `kDemoSceneCount` (5). The Metal back end has no inset yet, so its TV stays black.
 
 ## 4.2 The classic arcade games (scenes 6-33)
 
@@ -369,22 +370,22 @@ Geometry Wars twin-stick with random 3D fields and objectives, upgrade shop, geo
 Three phases per attack wave (space battle, surface, trench) with a fixed chase camera. **Uses:** `Physics` projectile helpers, `VectorRadar`, large mesh sets, scrolling world. **Shows:** multi-phase scene design.
 
 ### 14 - Voxel Guard (F4)
-Resogun style on a cylinder world; voxel enemies that burst into voxel cubes; three rosters; Resogun backdrops. **Uses:** `FAST_*` heavily (voxel bursts), `GamePhysics`, `VectorRadar`, large mesh counts. **Shows:** voxel destruction and curved-world scrolling.
+Resogun style on a cylinder world; voxel enemies that burst into voxel cubes; three rosters; eight layered, seamlessly scrolling backdrops (`VoxelBackdrops.inl`). **Uses:** `FAST_*` heavily (voxel bursts), `GamePhysics`, `VectorRadar`, large mesh counts. **Shows:** voxel destruction and curved-world scrolling.
 
 ### 15 - Chomper 3D (F5)
 The same rules as Chomper with a chase camera inside the maze; Pac-Man is a sphere with two halves; floor and wall light shading with 32-step gradient. **Uses:** `GamePhysics`, 3D camera maths, mesh shading. **Shows:** the same game logic under a different view.
 
-### 16 - Marble Madness (F6)
+### 16 - Crazy Marbles (F6)
 Random 3D hilly tracks with slope gravity and friction, 15 enemy kinds with a level table (`kMbMinLevel`), swept landing, a path-planning bot. **Uses:** `GamePhysics` ground-follow style helpers, `GamingAI` (bot planner), `MyRandomizer`, 3D chase camera. **Shows:** terrain physics and a planner bot.
 
 ### 17 - Jumpman (F7)
-Single-screen platformer with growing maze (24x4 to 56x8) and zooming camera; second roster of 13 enemies; strategic robot placement from level 2; hero model. **Uses:** `GamingAI` (navigation for demo), `FAST_*`, `MathPrecalc` falls. **Shows:** zooming cameras and strategic enemy placement.
+Single-screen platformer with growing maze (24x4 to 56x8) and zooming camera; 27 creature types (`JumpmanMonsters.inl`), shooters that turn to face you before firing, no enemy faster than 85% of the hero, bouncing rocks that explode when they stop, bombs kept away from turrets; strategic robot placement from level 2; hero model. **Uses:** `GamingAI` (navigation for demo), `FAST_*`, `MathPrecalc` falls. **Shows:** zooming cameras and strategic enemy placement.
 
 ### 18 - Gyrospace (F8)
 Gyruss: orbit the rim and fire into the centre; spiral flight paths; four warps per planet; arc-drone barrier pair with hum and hit highlight. **Uses:** `FAST_SINCOS_DEG`-style polar maths, flight-path generator, sfx. **Shows:** polar-coordinate gameplay.
 
 ### 19 - Dungeon (F9)
-Gauntlet-style random mazes with draining health; four heroes (Barbarian, Archer, Elf, Wizard) chosen on a start window; 3D hero preview; FOV setting. Code: `GameDungeon` + `DungeonHeroes.inl` (prefix `Gn`, hero meshes `Gh`). **Uses:** `LightsManager` torchlight, mesh builders (ellipsoids, lathes, tubes, bevelled prisms via `GhFinish`), the mini-map. **Shows:** hero model construction and start windows.
+Gauntlet-style random mazes with draining health; four heroes (Barbarian, Archer, Elf, Wizard) chosen on a start window; detailed hero figures traced from reference pictures and a large 3D hero preview; textured walls and wall tops lit by torches and explosions; FOV setting. Code: `GameDungeon` + `DungeonHeroes.inl` (prefix `Gn`, hero meshes `Gh`). **Uses:** `LightsManager` torchlight, mesh builders (ellipsoids, lathes, tubes, bevelled prisms via `GhFinish`), the mini-map. **Shows:** hero model construction and start windows.
 
 ### 20 - Spiral Tunnel (F10)
 Endless winding tunnel lit by the ship's own light; strobe waves and nine obstacle types; boss every fourth wave. **Uses:** tunnel spline maths, `VectorRadar`, light falloff to black. **Shows:** procedural tunnels.
@@ -395,7 +396,7 @@ Top-down space combat over a growing arena (120 to 280 units), a half-transparen
 ### 22 - Dominion (F12)
 Dune-style RTS. Random landscapes (water, bridges, hills, forests, ore), resources gold / copper / silver, extractors, 12 buildings, 14+ units, nukes, rally points, a start window with FOV, a living battlefield. Code: `GameRts` plus `DominionEnv.inl`, `DominionMeshes.inl`, `DominionMountains.inl`, `DominionNuke.inl`. **Uses:** `GamingAI::PlanRtsStrategy`, `PlanRtsNuke`, `PlanRtsProduction` (the enemy commander mines everything, builds a full base and masses an army before attacking), `LightsManager` (nuke flash, blasts), mini-map widget, `FAST_*`. **Shows:** a whole RTS built from the shared toolkit with a strategic AI that sits in the core.
 
-### 23 - Project X (Ctrl+F1)
+### 23 - Danger Zone (Ctrl+F1)
 Side-scrolling shoot-'em-up with 1024 sine formations, 21 ship kinds in three tiers, 20 manoeuvres, probes, hazards, tempo per wave; start window. Files: `ProjectXFormations.inl`, `ProjectXStart.inl`. **Uses:** `MyRandomizer`, `Physics` projectile helpers, hall specifics. **Shows:** formation-generation and data-driven waves.
 
 ### 24 - Space Spartans (Ctrl+F2)
@@ -407,7 +408,7 @@ Missile Command: six cities, three bases, expanding fireballs. **Uses:** `FAST_*
 ### 26 - Stix (Ctrl+F4)
 Qix: claim 75% of a field. **Uses:** polygon capture / flood fill, 2D renderer fill. **Shows:** pure 2D geometry games.
 
-### 27 - Tempest (Ctrl+F5)
+### 27 - Vec Master (Ctrl+F5)
 16 webs (rings and planes), rim claw, superzapper. **Uses:** `FAST_*` for web geometry, `Physics` helpers, `VecLines` batched thick lines. **Shows:** a web geometry system. Guide: `ArcadeClassics-Example-Usage.md`.
 
 ### 28 - Battle Zone (Ctrl+F6)
@@ -440,6 +441,8 @@ Tactical shooter with maps up to 512x512, five scenarios (Normal, Tower Ascent, 
 * `MathPrecalc` for terrain, vision and range maths; fill batching and infantry / prop LOD for speed.
 * 108 ElevenLabs sfx (`SoldierSfx_*`, bank `kSfxSoX0`), hall per mode, `RenderAngle`.
 
+Six traced soldier classes (`SoldierOnHeroes.inl`), infantry that close in and leave buildings to reach you.
+
 **Shows:** large procedural worlds, combat physics, inventory AI and levelled missions. Guides: `SoldierOn-Example-Usage.md`, `SoldierOn-Missions-Example-Usage.md`.
 
 ### 38 - Street Thug (Ctrl+Alt+F4)
@@ -448,6 +451,8 @@ Open-city crime game: roads, ramps, interiors, doors, manholes and 1024-cell tun
 * `Physics::VehicleYawRate`, `FrictionCircleLateral`, `CornerSpeed`, `PursuitCornerSpeed`: car handling and police pursuit.
 * `LightsManager`: coloured lamp tint on models and surfaces.
 * `MathPrecalc` for the city, `Bestiary.inl` as the catalogue of all person and vehicle definitions, music tracks, 98 ElevenLabs sfx (`StreetThug_*`, bank `kSfxStX0`), recording hook.
+
+Buildings are lit by a per-floor baked light map that follows Video > Vector Lighting; upper roads are textured.
 
 **Shows:** a whole city with traffic, police and an AI that learns navigation. Guide: `StreetThug-Example-Usage.md`, `Bestiary-Example-Usage.md`.
 
@@ -477,7 +482,7 @@ Hearts / Rickety Kate for 3-6 players; 52-face 3D card models and animated card 
 ### 42 - Backgammon (Ctrl+Alt+F8)
 3D board with animated dice, 8 board types, 8 checker sets; quickest wins score most (time, turns, gammon / backgammon, difficulty). Files: `Backgammon*.inl`. **Uses:** `GamingAI::ChooseBackgammonTurn` (picks the best of the generated legal positions), `GUIManager`. **Shows:** a move generator where AI chooses among candidate positions.
 
-## 4.5 The 2026-2027 arcade batch (scenes 43-58)
+## 4.5 The 2026-2027 arcade batch (scenes 43-68)
 
 ### 43 - Space Invaders 2026 (Ctrl+Alt+F9)
 Modes: Classic, Arcade 2026, Boss Rush, Survival (time ranking, random demo mode); wave flags, shield rules, bomb burst delays, enemy armour by level, side-step marching for all shapes. File: `SpaceInvaders.inl`. **Uses:** `GamingAI::PlanInvaderPace/Mods`, `PlanEnemyArmour`, `ChooseBossAttack`, `PlanInvaderPace`, `LightsManager`, a shared ElevenLabs bank with Decention. **Shows:** a policy-driven difficulty curve (all in the core).
@@ -543,6 +548,36 @@ No-limit poker for 2-6 players, 5000 chips each, real clay chips, blinds that ri
 
 **Shows:** how the base engine's physics helpers carry a complete simulation, with the game keeping only state, facts and presentation. Guides: `ClassicPinball-Example-Usage.md`, `Pinball-Example-Usage.md`. Note: the newest batches (decks, taller tables, detail pass) were written without a build.
 
+### 59 - Bridge (Alt+Shift+F2)
+Contract bridge for 4 to 6 players, Chicago or rubber. File: `Bridge.inl` (cards, camera and table from `HeartsRender.inl`). **Uses:** `GamingAI::ChooseBridgeCall` / `ChooseBridgeCard`, `GUIManager`, bank `kSfxBr0`. **Shows:** bidding and partnership play. Guide: `Bridge-Example-Usage.md`.
+
+### 60 - UNI-BASH (Alt+Shift+F3)
+Colour-and-number card game for 2 to 6 players with five animated decks. File: `Uno.inl`. **Uses:** `GamingAI::ChooseUnoPlay` / `ChooseUnoColour` / `ChooseUnoChallenge`, `UnoRemembersCall`, `UnoSpotsMissedCall`, bank `kSfxUn0`. **Shows:** house-rule options over shared card rendering. Guide: `UniBash-Example-Usage.md`.
+
+### 61 - Black Jack (Alt+Shift+F5), 18+
+Casino blackjack for 1 to 5 players with six rule sets and buy-in tokens. File: `Blackjack.inl`. **Uses:** `GamingAI::ChooseBlackjackBet` / `ChooseBlackjackAction` / `ChooseBlackjackInsurance`. **Shows:** data-driven table rules. Guide: `Blackjack-Example-Usage.md`.
+
+### 62 - CPGE Slot Machine (Alt+F4), 18+
+50 themed machines, 5 x 3 or 5 x 5, wilds, scatters and free spins. Files: `SlotMachine.inl`, `SlotItems.inl`. **Uses:** `MyRandomizer`, `GUIManager`. **Shows:** themed art and paytables. Guide: `SlotMachine-Example-Usage.md`.
+
+### 63 - Surrounded (Alt+Shift+F4)
+Top-down space survivor: 100 scenarios, 40 craft, level-up cards and a persistent hangar shop. Files: `Surrounded*.inl`. **Uses:** `GamingAI::PlanSurroundPace` / `PilotSurround` / `ChooseSurroundCard`. **Shows:** crowd LOD and lasting progression. Guide: `Surrounded-Example-Usage.md`.
+
+### 64 - Boss Leader (5)
+Squad rescue and artillery: march a crew, hand out jobs, fire barrages; 2000 levels. Files: `BossLeader*.inl`. **Uses:** `GamingAI::PilotBossCrew`, `ChooseBossWeapon`, `ChooseBossTarget`, `AIBossLearner`. **Shows:** destructible terrain and a learning enemy. Guide: `BossLeader-Example-Usage.md`.
+
+### 65 - The Colosseum (4)
+Disc combat: five trials on one grid engine, 2000 levels, 100 enemies, 100 bosses. Files: `DeadlyDisc*.inl`. **Uses:** `GamingAI::SteerDisc`, `RouteDisc`, `RouteLanes`, `DiscSpace`, `AIDiscLearner`. **Shows:** one engine, many rule sets. Guide: `TheColosseum-Example-Usage.md`.
+
+### 66 - Summit Watch (3)
+Climb by line of sight and outwit the watchers, 2000 levels. Files: `SummitWatch*.inl`. **Uses:** `GamingAI::PlanSummitWatch`. **Shows:** sight tests on height fields. Guide: `SummitWatch-Example-Usage.md`.
+
+### 67 - Deadly Driving (2)
+Cause the biggest crash and feed the fire; 2000 scenarios. Files: `DeadlyDriving*.inl`. **Uses:** `GamingAI::PlanDeadlyDriving` / `PickDrivingPlan` / `LearnDrivingPlan`, `GamePhysics::RigidBody`, textured road. **Shows:** rigid-body crashes. Guide: `DeadlyDriving-Example-Usage.md`.
+
+### 68 - Victoria Racing (Shift+F1)
+Race between real Victorian places on real roads, with traffic, police, trains and a day cycle. Files: `Victoria*.inl`, data in `Assets/Victoria`. **Shows:** streamed tracks built from map data. Design: `VictoriaRacing-Design.md`.
+
 ### Vector Gallery (Ctrl+Shift+Alt+F12, outside the scene ring)
 Hidden gallery of the demo's models and creature collections (galleries for Decention / Space Invaders, Toadster, Time Agent, Music Master and others), with Page Up / Down scrolling. File: `VectorGallery.inl`. **Uses:** `VectorShapes` meshes, `LightsManager`, `MathPrecalc`. **Shows:** the model catalogue as a browsable showcase. Guide: `VectorGallery-Example-Usage.md`.
 
@@ -565,6 +600,7 @@ Hidden gallery of the demo's models and creature collections (galleries for Dece
 | Audio at scale | banks of 36 to 108 samples per game, music players, radio, TTS |
 | Cabinet-ready display | Render Angle, anti-aliasing, FPS and quality governor, recording gate |
 | Recording and replay of runs, as video or as raw game state | all arcade games |
+| Encrypted, tamper-checked saves | every game that saves (`SecureSave.h`, `PUNPack`) |
 | Strategy and learning | SIALS strategy layer, history API, style learning, typed external commands |
 | Cross-platform with one adapter | Windows, Linux, Android, macOS / iOS, with touch controls |
 
@@ -576,7 +612,7 @@ Hidden gallery of the demo's models and creature collections (galleries for Dece
 4. Add the sound bank in `Assets/Samples` (not elsewhere) and its `kSfx*` ids.
 5. Document the rules in Ctrl+H help, `Docs/Games-How-To-Play.md` and `Assets/HowToPlay/Games-How-To-Play.md`, and write `Docs/<Game>-Example-Usage.md`.
 6. Add every new Settings row's height to its tab's scroll range.
-7. Re-read every edit and check argument counts at each call site before handing back; the project builds are performed manually by the owner.
+7. Re-read every edit and check argument counts at each call site before handing back; then build with `cmake-build vulkan release` before handing back.
 
 ## 5.3 Where to read more
 
