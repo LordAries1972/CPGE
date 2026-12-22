@@ -107,9 +107,9 @@ With our First Release, you can now create a full working 2D/3D game using the 2
 - Custom Windows and Controls with support of vector panels, windows and controls. 
 
 - Android Phone/Tablet system can now be made to these respective devices!  Minimum API is SDK 34! (Will write soon a requisite page just for this; build
-- scripts and installer is available on windows platform using the Android Studio system).  Read more and I will link the page as soon as I humanly
-- can for this.  Yes, the build scripts also work on Linux platform, but make sure you have all the requisites right before packaging to an APK as
-- building an APK is a time consuming process like 10-15 mins on average (That is on windows 11, but yeah my system is sh!t).
+scripts and installer is available on windows platform using the Android Studio system).  Read more and I will link the page as soon as I humanly
+can for this.  Yes, the build scripts also work on Linux platform, but make sure you have all the requisites right before packaging to an APK as
+building an APK is a time consuming process like 10-15 mins on average (That is on windows 11, but yeah my system is sh!t).
 
 - Linux Platform is also now working with the same as above, tested on Ubuntu 26 only for now!
 Basically everything you need to create a standard 2D & 3D Based Looking Gaming system on the Linux Platform; as explained above with the android, a single
