@@ -4413,37 +4413,17 @@ Excluded / preserved by design, same as July 07: TSOO's identity constants (`MY_
 
 #### December 23, 2026
 
-Changes made in the vector games project (CPGE2026-Vectors). These are game changes: the game code itself is not part of this master project. **Windows Vulkan Release builds (`cmake-build vulkan release`); not play-tested, and not built on DirectX 11 / 12, OpenGL, Linux, Android or Apple.** Models were checked by offline renders only.
+Engine notes for the newer standalone systems (added to the master in the December 11 merge and listed there only by name).
 
-**Victoria Racing**
-
-- **Roads:** pre-race road-map builder (clean junctions, flared mouths, dirt tracks with loose gravel), rivers drawn below the road with bridges and flush rails, smoother hills, wider freeway lanes, one set of traffic lights per intersection, zebra crossings and stop lines in towns only, overtaking-lane lines that meet the road edge line, side-road traffic restored and smoothed.
-- **Sky / terrain:** fixes for the ground slab that covered the sky and for the missing hillside faces that followed it.
-- **Scenery:** animated billboards and vehicle adverts, helicopter / jet formation / zeppelin on suitable weather, and every building now drawn from its real OpenStreetMap outline with storeys, use and name (new `Assets/Victoria/vic_buildings.bin`, rebuilt `vic_scenery.bin`, new `Tools/VicMap/pack_buildings.py`; map data (c) OpenStreetMap contributors, ODbL).
-- **Races:** about 200 more towns and suburbs and a new SPRINT (under 25 km) race type.
-- **Driving:** the world is paced to feel like the dial speed, and every undamaged car can reach its top speed.
-- **Damage:** rams damage cars by closing speed instead of blowing them up; the player dies above 99 %, any other car at 100 %; opponents and traffic over 75 % trail smoke; destroyed cars stay out for 5 seconds; the damage gauge now shows the true figure.
-- **Race AI:** avoids stopped and blocking cars, keeps moving past crashes, uses nitro on clear road.
-- **Cars:** new supercharged Holden HQ Monaro GTS traced from photographs; all nine Lamborghinis rebuilt on their own traced bodies.
-- **Start window:** map colour key in the right panel.
-
-**Dungeon Crawl (Ctrl+F10)**
-
-- Every monster newly sculpted and animated (or drawn with an animated creature rig); obsolete models removed; Bestiary and Vector Gallery updated.
-- New inventory (I) and a merchant on every 5th floor (E), with a traced merchant model.
-- New traced treasure chest that opens and stays open, and a traced mimic chest.
-
-**Terror Light (Alt+F7)**
-
-- All 20 demon types newly sculpted.
-- Traced merchant model; he is now on every 5th floor as well as by chance.
-- New treasure chest (opens and stays open) and a mimic chest.
-
-**Other games**
-
-- **Chaotic Towers (Shift+F2):** new game - spiral tower climb, ropes and moving floors, 24 animated creature rigs, torches, ceiling lasers and turrets.
-- **Boss Leader:** new platform graphics, waits and spacing, smarter demo.
-- **Voxel Guard:** smoother background scrolling.
+- **`OSMImporter.h` / `OSMImporter.cpp` - OpenStreetMap terrain import:** turns map data into a renderable vector world: terrain (mountains, hills, flattened lakes, sea filled from coastlines), contours and isobaths, animated water, land-use ground colours, buildings with realistic roofs, draped roads / rails / rivers, barriers, trees, 2D map lines and a road-snapping index. Reads `.osm` XML, `.osm.pbf`, gzip / bzip2 / zip and JOSM / QGIS exports, and merges any number of files into one map. Built-in decompression; needs only the C++17 standard library and the engine's `XMLParser`. See [`Docs/OSMImporter-Example-Usage.md`](Docs/OSMImporter-Example-Usage.md).
+- **`OSMRenderBridge.h` - showing the imported world:** the only link between the importer and the renderers. 3D through `MyVectorRender` with distance-based terrain and water detail and a face budget, plus a rotating top-down 2D map with a position marker. Written to draw on DirectX 11 / 12, OpenGL, Vulkan and Metal.
+- **`GPSTracking.h` / `GPSTracking.cpp` - GPS position tracking:** takes NMEA 0183 receivers, operating-system location fixes or GPX playback; Kalman filtering, speed and heading, per-frame position prediction, track history and odometer, on the same local coordinate frame as the importer (`SnapToLine` gives road matching). Thread safe; the platform layer supplies the OS fixes. See [`Docs/GPSTracking-Example-Usage.md`](Docs/GPSTracking-Example-Usage.md).
+- **`Collisions.h` / `Collisions.cpp`:** standalone, stateless 2D / 3D collision tests, sweeps, contacts and bounce response. See [`Docs/Collisions-example-usage.md`](Docs/Collisions-example-usage.md).
+- **`MidiInput`:** real-time input from every connected MIDI device as decoded, time-stamped events.
+- **`MicInput`:** live microphone pitch tracking (note, loudness, voiced or not).
+- **`SongDecoder`:** decodes a whole compressed song to mono float samples for beat and pitch analysis.
+- **`AssetCache.h`:** encrypted, checksummed, compressed disk cache of decoded images, so later runs skip the decode.
+- **`LoadTrack.h`:** thread-safe registry of what is being loaded, for the loading screen.
 
 #### December 21, 2026
 
