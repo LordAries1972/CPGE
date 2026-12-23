@@ -59,8 +59,8 @@ These five Render Engines above, will cover all OS (Operating System) platforms.
 - In-house GLTF 2.0 (.gltf & .glb) parser (fully working)
 - In-house FBX 7+ (.fbx) parser (fully working)
 - Supports dynamic loading of models, lights, and cameras
-- Model instances are isolated from base assets to prevent data corruption and faster re-loading times (Cacheing)
-- Cacheing system to reduce major load times.
+- Model instances are isolated from base assets to prevent data corruption and faster re-loading times (Caching)
+- Caching system to reduce major load times.
 
 ### 🚀 Engine Capabilities
 - Instance-based rendering with full constant buffer separation.
@@ -68,7 +68,7 @@ These five Render Engines above, will cover all OS (Operating System) platforms.
 - Fade-in/fade-out logic for both Visual and/or sounds and music.
   Including the ability to set within a XM Pattern structured playlist
   and where to go next at an instance.  This allows the user to write
-  muliple songs within one XM Tracker file which will save lots of memory
+  multiple songs within one XM Tracker file which will save lots of memory
   as per to things like an individual single MP3 file.
 
 - Threaded asset loading and audio playback for MP3/M4A or XM Tracker files.
@@ -76,7 +76,7 @@ These five Render Engines above, will cover all OS (Operating System) platforms.
 - Strict pre-validation of model and buffer data before setup or rendering.
 - Check-Summed Configuration file to prevent anti-tampering!
 - Game Pad/Joystick Operations for both 2D and 3D gaming Scenarios.
-- Queing SFX Management System.
+- Queuing SFX Management System.
 - Threading System.
 - FX Engine for special pre-built effects for both 2D and 3D systems.
 - GUI (Graphics User Interface) Intuition System.
@@ -93,14 +93,14 @@ These five Render Engines above, will cover all OS (Operating System) platforms.
 Daniel's philosophy is built on precision and stability:
 - **Strict AI Compliance Mode** ensures code correctness, traceability, and standards adherence.
 
-- **No third-party wrappers** — all functionality (Besides only Steam, GooglePlay, iOS AppStore is only for the
+- **No third-party wrappers** — all functionality (Besides only Steam, Google Play, iOS App Store is only for the
   Commercial User! (Have NO Choice on this!)) is handcrafted, including model parsers, XM playback, MP3 streaming,
   and all the rest of it!!!
 
-- JSON Parser is by Niels Lohmann and his work also too falls under the MIT License.  See below for his GitHUB link.
+- JSON Parser is by Niels Lohmann and his work also too falls under the MIT License.  See below for his GitHub link.
 
-- **Debug-centric design** — with deep diagnostics, color-coded shader fallbacks, and verbose logging for every subsystem; do not worry, you mess up, I got ya back!
-- **Platform-first design** — ensuring compatibility across multiple operating systems and graphical render backends.
+- **Debug-centric design** — with deep diagnostics, color-coded shader fall-backs, and verbose logging for every subsystem; do not worry, you mess up, I got ya back!
+- **Platform-first design** — ensuring compatibility across multiple operating systems and graphical render back-ends.
 
 ## Licensing
 
@@ -130,7 +130,7 @@ more importantly, demonstrates the very power of the people and FOSS (Free Open-
 > * "Never Hang Back or get stuck in the mudd, Forwards is the only way to get through it all!"
 > * "Old School programming is slowly been forgotten, it is vital for the newer generation of people to learn and keep it going!"
 > * Doing my Part for the Free Open Source Software Community.
-> — Daniel J. Hobson of Melbourne, Australia 2023-2026
+> — Daniel J. Hobson of Melbourne, Australia 2023-2027
 ---
 
 ## Contact & Contributions
@@ -141,7 +141,7 @@ For inquiries, collaboration, or contributions to CPGE:
 
 📂 My Website: [https://ultimanium.com/](https://ultimanium.com/index.php?action=cpge)  
 
-When you visit mysite, I please ask that you do not use a VPN / Proxy deferer or otherwise you will be blocked.  My site is strictly about legitamacy and if you cannot do that! well we do not need you as you have already proven your dis-honesty with us! ... Seniors and reliable only apply!
+When you visit my site, I please ask that you do not use a VPN / Proxy defer-er or otherwise you will be blocked.  My site is strictly about legitimacy and if you cannot do that! well we do not need you as you have already proven your dis-honesty with us! ... Seniors and reliable only apply!
 
 📂 JSON Parser by Niels Lohmann GitHub Repository: [https://github.com/nlohmann/json](https://github.com/nlohmann/json)  
 💬 Open issues or discussions directly on the repo or on my website CPGE forum board.
