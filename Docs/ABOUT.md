@@ -29,7 +29,7 @@ that are fully realized in the CPGE codebase.
 
 **CPGE** is a real-time game engine developed with an emphasis on **strict modularity for Rendering**, **Music & SFX Playback**, **thread safety**, and 
 **Cross-Platform Compatibility** on all major operating systems — With that said, all systems are written from scratch, with no reliance
-to ensure complete control and transparency over behavior, performance, and debugging when required, and as you develope your own gaming/application system.
+to ensure complete control and transparency over behavior, performance, and debugging when required, and as you develope your own gaming or application system.
 
 ### ✅ Supported Operating Systems
 - Windows 10 and above
