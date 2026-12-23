@@ -45,8 +45,9 @@ Versions of the required OS's above that are missing, will be given later as dev
 - DirectX 12 (Fully working!)
 - OpenGL (Fully working!)
 - Vulkan (Fully working!)
+- Metal (Needs Verifying on a real MacOS platform)
 
-These four Render Engines above, will cover all OS (Operating System) platforms.
+These five Render Engines above, will cover all OS (Operating System) platforms.
 
 ### 🔊 Audio and Media Backends
 - DirectSound (WAV support)
@@ -56,6 +57,7 @@ These four Render Engines above, will cover all OS (Operating System) platforms.
 
 ### 📆 Scene Management
 - In-house GLTF 2.0 (.gltf & .glb) parser (fully working)
+- In-house FBX 7+ (.fbx) parser (fully working)
 - Supports dynamic loading of models, lights, and cameras
 - Model instances are isolated from base assets to prevent data corruption and faster re-loading times (Cacheing)
 - Cacheing system to reduce major load times.
