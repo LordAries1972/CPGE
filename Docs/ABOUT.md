@@ -11,7 +11,7 @@
 
 **GitHub**: [https://github.com/LordAries1972/CPGE](https://github.com/LordAries1972/CPGE)
 
-**Contact**: [Ultimanium.com](https://ultimanium.com/index.php?action=contact-manager)
+**Contact**: [Ultimanium.com](https://ultimanium.com/index.php?action=contact-manager) This will be updated soon to a .com.au site.
 
 ---
 
