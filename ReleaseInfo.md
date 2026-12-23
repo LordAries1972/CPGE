@@ -55,7 +55,7 @@ lets make this Engine great!
 #### 2026
 
 - [December 2026](#december-2026---metal-render-platform-macos--ios)
-  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026) · [11](#december-11-2026) · [17](#december-17-2026)
+  - [02](#december-02-2026) · [03](#december-03-2026) · [04](#december-04-2026) · [11](#december-11-2026) · [17](#december-17-2026) · [23](#december-23-2026)
 - [November 2026](#november-2026---vector-system-merged-into-the-base-engine)
   - [11](#november-11-2026) · [23](#november-23-2026) · [24](#november-24-2026)
 - [October 2026](#october-2026---shadows-reflections--engine-merge)
@@ -4410,6 +4410,40 @@ Excluded / preserved by design, same as July 07: TSOO's identity constants (`MY_
 
 
 ### December 2026 - Metal render platform (macOS + iOS)
+
+#### December 23, 2026
+
+Changes made in the vector games project (CPGE2026-Vectors). These are game changes: the game code itself is not part of this master project. **Windows Vulkan Release builds (`cmake-build vulkan release`); not play-tested, and not built on DirectX 11 / 12, OpenGL, Linux, Android or Apple.** Models were checked by offline renders only.
+
+**Victoria Racing**
+
+- **Roads:** pre-race road-map builder (clean junctions, flared mouths, dirt tracks with loose gravel), rivers drawn below the road with bridges and flush rails, smoother hills, wider freeway lanes, one set of traffic lights per intersection, zebra crossings and stop lines in towns only, overtaking-lane lines that meet the road edge line, side-road traffic restored and smoothed.
+- **Sky / terrain:** fixes for the ground slab that covered the sky and for the missing hillside faces that followed it.
+- **Scenery:** animated billboards and vehicle adverts, helicopter / jet formation / zeppelin on suitable weather, and every building now drawn from its real OpenStreetMap outline with storeys, use and name (new `Assets/Victoria/vic_buildings.bin`, rebuilt `vic_scenery.bin`, new `Tools/VicMap/pack_buildings.py`; map data (c) OpenStreetMap contributors, ODbL).
+- **Races:** about 200 more towns and suburbs and a new SPRINT (under 25 km) race type.
+- **Driving:** the world is paced to feel like the dial speed, and every undamaged car can reach its top speed.
+- **Damage:** rams damage cars by closing speed instead of blowing them up; the player dies above 99 %, any other car at 100 %; opponents and traffic over 75 % trail smoke; destroyed cars stay out for 5 seconds; the damage gauge now shows the true figure.
+- **Race AI:** avoids stopped and blocking cars, keeps moving past crashes, uses nitro on clear road.
+- **Cars:** new supercharged Holden HQ Monaro GTS traced from photographs; all nine Lamborghinis rebuilt on their own traced bodies.
+- **Start window:** map colour key in the right panel.
+
+**Dungeon Crawl (Ctrl+F10)**
+
+- Every monster newly sculpted and animated (or drawn with an animated creature rig); obsolete models removed; Bestiary and Vector Gallery updated.
+- New inventory (I) and a merchant on every 5th floor (E), with a traced merchant model.
+- New traced treasure chest that opens and stays open, and a traced mimic chest.
+
+**Terror Light (Alt+F7)**
+
+- All 20 demon types newly sculpted.
+- Traced merchant model; he is now on every 5th floor as well as by chance.
+- New treasure chest (opens and stays open) and a mimic chest.
+
+**Other games**
+
+- **Chaotic Towers (Shift+F2):** new game - spiral tower climb, ropes and moving floors, 24 animated creature rigs, torches, ceiling lasers and turrets.
+- **Boss Leader:** new platform graphics, waits and spacing, smarter demo.
+- **Voxel Guard:** smoother background scrolling.
 
 #### December 21, 2026
 
