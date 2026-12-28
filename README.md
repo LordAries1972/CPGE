@@ -306,10 +306,10 @@ Linux gaming has seen explosive growth with Steam Deck and Proton, and Android r
 
 ### How to Contribute
 
-1. Visit the [CPGE Phase 2 branch on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase2)
+1. Visit the [CPGE Phase 3 branch on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase3)
 2. Review the existing codebase and identify an area that aligns with your expertise
 3. Coordinate significant work with the project maintainers on GitHub before you begin
-4. Submit pull requests against the main repository at: [github.com/LordAries1972/CPGE](https://github.com/LordAries1972/CPGE)
+4. Submit pull requests against the Phase3 repository at: [github.com/LordAries1972/CPGE](https://github.com/LordAries1972/CPGE)
 5. Clearly describe what you changed, why, and which platform(s) you tested on
 
 All contributors will be credited in the project. Serious, sustained contributors may be invited into a core team role.
