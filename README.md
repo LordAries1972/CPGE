@@ -13,7 +13,7 @@ The idea of this is to give the developer a great starting frame-work to use wit
 The upcoming CPGE Phase 2 release brings the new vector gaming system to life with now **60+ playable game demonstrations ** into Windows, Linux, Apple (MacOS) and both platform mobile devices. 
 
 The games demonstrate the engine in action through playable examples and is strictly only a show-case example set; the games that are used within the system are either based off my original
-ideas or from other existing games with their own delicate twists added to them.  This demonstration must adhere to the fact that this games can never be sold and is strictly only for
+ideas or from other existing games with their own delicate twists added to them.  This demonstration must adhere to the fact that these games (demo system) can never be sold and is strictly only for
 educational use only.
 
 | Platform | Vector release status | Rendering backends |
