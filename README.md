@@ -82,7 +82,7 @@ record a build history file as well and can be found here below:-
 
 ## What you could achieve with CPGE so far!
 
-The full vector gaming system is now working on Windows across all four supported rendering back-ends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 48 playable demonstrations.
+The full vector gaming system is now working on Windows across all four supported rendering back-ends (DirectX 11, DirectX 12, OpenGL and Vulkan). You can use it to build your own vector-based games. The upcoming Phase 2 release showcases the system with 60+ playable demonstrations.
 
 With our First Release, you can now create a full working 2D/3D game using the 2D / 3D Rendering system via DirectX 11, DirectX 12, OpenGL & Vulkan under the Windows Platform.  
 
