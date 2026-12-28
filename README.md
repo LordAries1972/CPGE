@@ -40,7 +40,7 @@ do not be slack and give the respect to the contributor(s) of CPGE gaming engine
 
 ### Demo use and credits
 
-**The current 48 games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundles.**
+**The current 60+ games are strictly non-commercial demonstrations only. Do not sell them, list them for sale, or include them in a paid product, marketplace listing, or bundles.**
 
 Some demonstrations are inspired by existing games. Credit belongs to the original creators, developers, publishers, and other applicable rights holders. Third-party game names, artwork, audio, trademarks, and other materials remain the property of their respective owners. Attribution does not grant permission to use or redistribute third-party material.
 
@@ -62,7 +62,7 @@ CPGE was originally co-founded and base systems from ground up were designed by 
 
 > **Website status:** The Ultimanium Designs website (`ultimanium.com`) is temporarily offline while we look for a new hosting provider. Links to the site, including the recorded demos and donations page, are currently unavailable. For CPGE source and contributions, use [CPGE Phase 2 on GitHub](https://github.com/LordAries1972/CPGE/tree/Phase2).
 
-The vector demo system before this Christmas of 2026, will be released, merged which then supports full 60 fps vectoring systems within the CPGE Project System under any platform!
+The vector demo system v1.0.3052 was released this Christmas of 2026, and merged which then supports full 60 fps vectoring systems within the CPGE Project System under any platform!
 All I can say, have fun playing them and a Merry Christmas to you, your loved ones and family; God bless everyone and may 2027 be as hopeful as it can be!
 
 ## History Related Links
