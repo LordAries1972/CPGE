@@ -10,7 +10,7 @@ The idea of this is to give the developer a great starting frame-work to use wit
 
 ## Phase 3 as of 28th Dec, 2026
 
-Phase 3 is now the current working branch for this system, so anybody who is contributing, your commits need to go here.  The aim of this development Branch is more now focused on developing the remaining 3D system elements and anything that did not make it into the Phase 2 Development branch.  More will be updated here as the new changes updates get here.
+Phase 3 is now the current working branch for this system, so anybody who is contributing, your commits need to go here.  The aim of this development Branch is more now focused on developing the remaining 3D system elements and anything that did not make it into the Phase 2 Development branch.  More will be updated here as the new changes or updates get here.
 
 ## Phase 2 Vector Gaming Release (Closed)
 
