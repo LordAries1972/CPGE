@@ -8,7 +8,11 @@ CPGE is a powerful and flexible gaming engine designed to work across multiple p
 
 The idea of this is to give the developer a great starting frame-work to use with a game or system that they want to develop and the objective of this is to make it work across all platforms (Yes a big project!).  To use this successfully, you will need a very good understanding on C/C++ & low level programming, especially on the targeted O/S you want to develop it for as some things can vary from each OS and Renderer Platform and AI Prompting for those who want to vibe code.
 
-## Phase 2 Vector Gaming Release
+## Phase 3 as of 28th Dec, 2026
+
+Phase 3 is now the current working branch for this system, so anybody who is contributing, your commits need to go here.  The aim of this development Branch is more now focused on developing the remaining 3D system elements and anything that did not make it into the Phase 2 Development branch.  More will be updated here as the new changes updates get here.
+
+## Phase 2 Vector Gaming Release (Closed)
 
 The upcoming CPGE Phase 2 release brings the new vector gaming system to life with now **60+ playable game demonstrations ** into Windows, Linux, Apple (MacOS) and both platform mobile devices. 
 
