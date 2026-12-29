@@ -406,6 +406,10 @@ public:
     void HandleArrowRight();
     void HandleMouseWheel(int delta);
 
+private:
+    void UpdateLanguage();             // once per frame (end of Render): applies the configured language and draws the download screen
+public:
+
     std::shared_ptr<GUIWindow> GetWindow(const std::string& name);
     std::unordered_map<std::string, std::shared_ptr<GUIWindow>> windows;
 

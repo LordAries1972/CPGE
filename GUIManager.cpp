@@ -14,6 +14,7 @@ Dependencies: Includes.h, Renderer.h, DX11Renderer.h, DX12Renderer.h, VulkanRend
 #define NOMINMAN
 
 #include "Includes.h"
+#include "translate.h"
 #include "Renderer.h"
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -41,6 +42,16 @@ extern HWND hwnd;
 extern Debug debug;
 extern ThreadManager threadManager;
 
+
+// TRANSLATED CAPTIONS (translate.h).  English keeps the vector UI lettering; another language goes to the platform text renderer, which has every script.
+static void GuiUiText(Renderer& r, const std::wstring& english, float x, float y, float h, const MyColor& col, bool centered = false, float maxWidth = 0.0f)
+{
+    if (!Translator::Get().Active()) { MyVectorText::DrawUiText(r, english, x, y, h, col, centered, maxWidth); return; }
+    const std::wstring& text = Translator::Get().Tr(english);
+    float size = h * 1.25f, w = static_cast<float>(text.size()) * size * 0.52f;
+    if (maxWidth > 0.0f && w > maxWidth && w > 0.0f) { size *= maxWidth / w; w = maxWidth; }
+    r.DrawMyText(text, Vector2(centered ? x - w * 0.5f : x, y - size * 0.65f), col, size);      // (y is the text's vertical centre)
+}
 GUIWindow::GUIWindow(const std::string& name, GUIWindowType type, const Vector2& position,
     const Vector2& size, const MyColor& backgroundColor, int backgroundTextureId, Renderer* renderer)
     : name(name), type(type), position(position), size(size), backgroundColor(backgroundColor),
@@ -324,6 +335,46 @@ void GUIManager::Render() {
         if (!window->bWindowDestroy && window->isVisible)
             window->Render();
     }
+
+    UpdateLanguage();                      // drawn last: the download screen covers every window
+}
+
+// LANGUAGE (translate.h).  The configured language is loaded at start-up and again whenever the options window has closed with another one.
+// A language that is not on this machine is downloaded when the player picks it; a saved one that is missing at start-up gives English.
+void GUIManager::UpdateLanguage()
+{
+    Translator& tr = Translator::Get();
+    static bool started = false;
+    if (!started)
+    {
+        started = true;
+        tr.SetDirectory(AssetsDir / L"Lang");
+        if (!tr.IsInstalled(config.myConfig.language)) { config.myConfig.language = "en"; config.saveConfig(); }
+    }
+    bool optionsOpen = false;
+    {
+        std::lock_guard<std::timed_mutex> lock(mutex);
+        const auto it = windows.find("ConfigWindow");
+        optionsOpen = it != windows.end() && it->second && !it->second->bWindowDestroy && it->second->isVisible;
+    }
+    if (!optionsOpen && tr.Code() != config.myConfig.language) tr.SetLanguage(config.myConfig.language);
+    tr.Poll();
+
+    const Translator::Progress dl = tr.Status();
+    if (dl.state == Translator::Download::Idle) return;
+    Renderer& r = *myRenderer;
+    const bool failed = dl.state == Translator::Download::Failed;
+    const float W = static_cast<float>(r.iOrigWidth), H = static_cast<float>(r.iOrigHeight);
+    const float pw = W * 0.62f, ph = H * 0.30f, px = (W - pw) * 0.5f, py = (H - ph) * 0.5f;
+    const float fs = H * 0.034f, bx = px + pw * 0.06f, bw = pw * 0.88f, by = py + ph * 0.48f, bh = ph * 0.14f;
+    r.DrawRectangle(Vector2(0.0f, 0.0f), Vector2(W, H), MyColor(0, 0, 8, 220), true);
+    r.DrawRectangle(Vector2(px, py), Vector2(pw, ph), MyColor(10, 14, 36, 250), true);
+    r.DrawMyText((failed ? L"DOWNLOAD FAILED:  " : L"DOWNLOADING LANGUAGE:  ") + Translator::NameOf(dl.code), Vector2(bx, py + ph * 0.18f), MyColor(255, 255, 255, 255), fs);
+    r.DrawRectangle(Vector2(bx, by), Vector2(bw, bh), MyColor(30, 40, 80, 255), true);
+    if (!failed && dl.total > 0)
+        r.DrawRectangle(Vector2(bx, by), Vector2(bw * (std::min)(1.0f, static_cast<float>(dl.done) / static_cast<float>(dl.total)), bh), MyColor(80, 220, 140, 255), true);
+    r.DrawMyText(failed ? L"Check your internet connection.  Click to continue in English" : L"Click to cancel and stay in English",
+                 Vector2(bx, py + ph * 0.72f), MyColor(180, 196, 240, 255), fs * 0.7f);
 }
 
 void GUIManager::HandleAllInput(const Vector2& screenPosition, bool& isLeftClick) {
@@ -350,6 +401,13 @@ void GUIManager::HandleAllInput(const Vector2& screenPosition, bool& isLeftClick
     // new control press; held frames can only continue the existing capture.
     const bool pressEdge = isLeftClick && !m_prevLeftDown;
     m_prevLeftDown = isLeftClick;
+
+    // The language download screen is modal: a click cancels it (back to English) and nothing underneath sees the input.
+    if (Translator::Get().Status().state != Translator::Download::Idle)
+    {
+        if (pressEdge) { Translator::Get().CancelDownload(); config.myConfig.language = "en"; config.saveConfig(); }
+        return;
+    }
 
     // Create a snapshot of valid windows to avoid iterator invalidation
     std::vector<std::pair<std::string, std::shared_ptr<GUIWindow>>> validWindows;
@@ -674,12 +732,6 @@ void GUIManager::HandleMouseWheel(int delta) {
     auto focused = GetFocusedWindow();
     if (!focused) return;
 
-    // If the focused window has registered its own wheel handler, use it.
-    if (focused->onMouseWheel) {
-        focused->onMouseWheel(delta);
-        return;
-    }
-
     // An open ComboBox dropdown is the topmost surface, so it takes the wheel first.
     // delta is positive = scroll up (decrease offset), negative = scroll down.
     for (auto& ctrl : focused->controls) {
@@ -687,8 +739,14 @@ void GUIManager::HandleMouseWheel(int delta) {
         const int total   = static_cast<int>(ctrl.items.size());
         const int maxRows = std::min(ctrl.dropdownMaxRows, total);
         ctrl.listScrollOffset = std::clamp(
-            ctrl.listScrollOffset + ((delta > 0) ? -1 : 1), 0, std::max(0, total - maxRows));
+            ctrl.listScrollOffset + ((delta > 0) ? -3 : 3), 0, std::max(0, total - maxRows));
         ctrl.hoverIndex = -1;                              // row under cursor changed; refreshed on next move
+        return;
+    }
+
+    // If the focused window has registered its own wheel handler, use it.
+    if (focused->onMouseWheel) {
+        focused->onMouseWheel(delta);
         return;
     }
 
@@ -1213,6 +1271,16 @@ void GUIWindow::HandleMouseClick(const Vector2& mousePosition, bool& isLeftClick
                 mousePosition.x <= control.position.x + control.size.x &&
                 mousePosition.y >= dropY &&
                 mousePosition.y <= dropY + dropH;
+
+            // SCROLL BAR (right edge of the open list): press or drag to move through it; the list stays open
+            if (inDrop && isLeftClick && total > maxRows && maxRows > 0 && mousePosition.x >= control.position.x + control.size.x - 16.0f) {
+                const float k = std::clamp((mousePosition.y - dropY) / dropH, 0.0f, 1.0f);
+                control.listScrollOffset = std::clamp(static_cast<int>(k * static_cast<float>(total - maxRows) + 0.5f), 0, total - maxRows);
+                control.hoverIndex = -1;
+                control.isPressed  = false;
+                clickConsumed      = true;
+                break;
+            }
 
             if ((isMouseOver || inDrop) && isLeftClick) {
                 if (!control.isPressed && !clickConsumed) {
@@ -2008,7 +2076,7 @@ void GUIWindow::Render() {
 
             if (control.type == GUIControlType::Button || control.type == GUIControlType::Panel) {
                 if (!control.label.empty())
-                    MyVectorText::DrawUiText(*r, control.label,
+                    GuiUiText(*r, control.label,
                         drawPos.x + control.size.x * 0.5f,
                         drawPos.y + control.size.y * 0.5f,
                         control.lblFontSize * 0.78f, fc(control.txtColor), true,
@@ -2096,11 +2164,11 @@ void GUIWindow::Render() {
                     r->DrawCircle(Vector2(cx - radius * 0.22f, cy - radius * 0.28f),
                         radius * 0.42f, fc(MyColor(255, 255, 255, 80)), true);
                     if (control.useShadowedText) {
-                        r->DrawMyTextCentered(control.label,
+                        r->DrawMyTextCentered(Translator::Get().Tr(control.label),
                             Vector2(control.position.x + 1.0f, control.position.y + 1.0f),
                             fc(control.shadowedTxtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                     }
-                    r->DrawMyTextCentered(control.label, control.position,
+                    r->DrawMyTextCentered(Translator::Get().Tr(control.label), control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                     // Locked by a parent option: dim the whole button so it reads as unavailable
                     if (control.isDisabled) {
@@ -2126,11 +2194,11 @@ void GUIWindow::Render() {
                     // measures the text itself and computes the true centre position.
                     if (control.useShadowedText)
                     {
-                        r->DrawMyTextCentered(control.label,
+                        r->DrawMyTextCentered(Translator::Get().Tr(control.label),
                             Vector2(control.position.x + 2.0f, control.position.y + 2.0f),
                             fc(control.shadowedTxtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                     }
-                    r->DrawMyTextCentered(control.label, control.position,
+                    r->DrawMyTextCentered(Translator::Get().Tr(control.label), control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                     // Locked by a parent option: dim the whole button so it reads as unavailable
                     if (control.isDisabled) {
@@ -2145,11 +2213,11 @@ void GUIWindow::Render() {
 
                     if (control.useShadowedText)
                     {
-                        r->DrawMyTextCentered(control.label,
+                        r->DrawMyTextCentered(Translator::Get().Tr(control.label),
                             Vector2(control.position.x + 2.0f, control.position.y + 2.0f),
                             fc(control.shadowedTxtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                     }
-                    r->DrawMyTextCentered(control.label, control.position,
+                    r->DrawMyTextCentered(Translator::Get().Tr(control.label), control.position,
                         fc(control.txtColor), control.lblFontSize, control.size.x, control.size.y, control.bold);
                 }
                 // Locked by a parent option: dim the whole button so it reads as unavailable
@@ -2187,7 +2255,7 @@ void GUIWindow::Render() {
                     // Vector windows never fall back to the renderer font for
                     // labels; use the shared stroke-glyph table instead.
                     // Clear UI text: a larger glyph than before, shrunk to the control's width when the label is long.
-                    MyVectorText::DrawUiText(*r, control.label,
+                    GuiUiText(*r, control.label,
                         control.position.x + 5.0f,
                         control.position.y + control.size.y * 0.5f,                 // DrawUiText's y is the text's vertical CENTRE: centre it in the label's own box (was a fixed offset from the top)
                         control.lblFontSize * 0.76f, fc(control.txtColor), false,
@@ -2206,12 +2274,12 @@ void GUIWindow::Render() {
                 resize.y -= 6.0f;
                 // Optional drop-shadow (drawn 1px offset before main text)
                 if (control.useShadowedText) {
-                    r->DrawMyText(control.label,
+                    r->DrawMyText(Translator::Get().Tr(control.label),
                         Vector2(resizedPos.x + 1.0f, resizedPos.y + 1.0f),
                         resize, fc(control.shadowedTxtColor), control.lblFontSize);
                 }
                 // Draw the text content with the specified text color
-                r->DrawMyText(control.label, resizedPos, resize, fc(control.txtColor), control.lblFontSize);
+                r->DrawMyText(Translator::Get().Tr(control.label), resizedPos, resize, fc(control.txtColor), control.lblFontSize);
 
                 break;
             }
@@ -2249,7 +2317,7 @@ void GUIWindow::Render() {
                 }
                 if (vectorWindow) {
                     if (!control.label.empty())
-                        MyVectorText::DrawUiText(*r, control.label,
+                        GuiUiText(*r, control.label,
                             control.position.x + control.size.x * 0.5f,
                             control.position.y + control.size.y * 0.5f,
                             control.lblFontSize * 0.78f, fc(control.txtColor), true,
@@ -2270,13 +2338,13 @@ void GUIWindow::Render() {
 
                         const float captionX = control.position.x +
                             (control.size.x - captionW) * 0.5f;
-                        r->DrawMyText(control.label,
+                        r->DrawMyText(Translator::Get().Tr(control.label),
                                       Vector2(captionX, captionY),
                                       fc(control.txtColor), control.lblFontSize);
                     }
                     else
                     {
-                        r->DrawMyText(control.label,
+                        r->DrawMyText(Translator::Get().Tr(control.label),
                                       Vector2(control.position.x + 6.0f, captionY),
                                       fc(control.txtColor), control.lblFontSize);
                     }
@@ -2630,7 +2698,7 @@ void GUIWindow::Render() {
                 if (!control.label.empty()) {
                     const float approxH = control.lblFontSize * 1.25f;
                     const float centredY = control.position.y + (control.size.y - approxH) * 0.5f;
-                    r->DrawMyText(control.label,
+                    r->DrawMyText(Translator::Get().Tr(control.label),
                         Vector2(control.position.x + 6.0f, centredY),
                         fc(control.txtColor), control.lblFontSize);
                 }
@@ -2797,7 +2865,7 @@ void GUIWindow::Render() {
                         txtCol = MyColor(235, 205, 120, 255);
 
                     const float fs = control.lblFontSize > 0.0f ? control.lblFontSize : 12.0f;
-                    r->DrawMyText(control.items[i], Vector2(lx + 5.0f, rowY + 3.0f),
+                    r->DrawMyText(Translator::Get().Tr(control.items[i]), Vector2(lx + 5.0f, rowY + 3.0f),
                         fc(txtCol), fs);
                 }
 
@@ -2898,10 +2966,24 @@ void GUIWindow::Render() {
                 r->DrawRectangle(Vector2(btnX - 1.0f, cy + 2.0f), Vector2(1.0f, ch - 4.0f),
                     fc(MyColor(28, 32, 48, 255)), true);
 
-                // ▼ arrow centred in button
-                r->DrawMyTextCentered(L"▼",
-                    Vector2(btnX, cy), fc(MyColor(195, 205, 228, 225)),
-                    9.0f, btnW, ch, false);
+                // THE ARROW: a vector chevron centred in the button (not a font character), pointing down, and up while the list is open.
+                // Two thick strokes as polygons, scaled to the control: a dark edge under a bright core, like the vector lettering.
+                {
+                    const float ax = btnX + btnW * 0.5f, ay = cy + ch * 0.5f;
+                    const float hw = (std::min)(btnW, ch) * 0.24f, hh = hw * 0.55f * (control.isDropdownOpen ? -1.0f : 1.0f);
+                    auto stroke = [&](float x0, float y0, float x1, float y1, float half, const MyColor& col)
+                    {
+                        const float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
+                        if (len < 0.01f) return;
+                        const float ux = dx / len * half, uy = dy / len * half;              // half a width past each end closes the point
+                        const Vector2 q[4] = { Vector2(x0 - ux - uy, y0 - uy + ux), Vector2(x1 + ux - uy, y1 + uy + ux), Vector2(x1 + ux + uy, y1 + uy - ux), Vector2(x0 - ux + uy, y0 - uy - ux) };
+                        r->DrawFilledPolygon(q, 4, col);
+                    };
+                    const MyColor edge = fc(MyColor(0, 0, 0, 200)), core = fc(btnHov ? MyColor(120, 230, 255, 255) : MyColor(195, 205, 228, 255));
+                    const float th = (std::max)(1.0f, ch * 0.06f);
+                    stroke(ax - hw, ay - hh, ax, ay + hh, th + 1.0f, edge); stroke(ax, ay + hh, ax + hw, ay - hh, th + 1.0f, edge);
+                    stroke(ax - hw, ay - hh, ax, ay + hh, th, core);        stroke(ax, ay + hh, ax + hw, ay - hh, th, core);
+                }
 
                 // Selected item text
                 if (control.selectedIndex >= 0 &&
@@ -2909,7 +2991,7 @@ void GUIWindow::Render() {
                     const float fs = control.lblFontSize > 0.0f ? control.lblFontSize : 12.0f;
                     const float approxH = fs * 1.25f;
                     const float textY   = cy + (ch - approxH) * 0.5f;
-                    r->DrawMyText(control.items[control.selectedIndex],
+                    r->DrawMyText(Translator::Get().Tr(control.items[control.selectedIndex]),
                         Vector2(cx + 6.0f, textY), fc(control.txtColor), fs);
                 }
 
@@ -2927,7 +3009,75 @@ void GUIWindow::Render() {
         clipActive = false;
     }
 
-    // --- Second pass: open ComboBox dropdowns (must paint over all other controls) ---
+    // Ensure clip rect is popped before custom rendering (e.g. config scrollbar)
+    // so that onCustomRender is never scissored.
+    if (clipActive) {
+        r->PopClipRect();
+        clipActive = false;
+    }
+
+    // Custom rendering extension — drawn on top of all controls; used by windows
+    // (e.g. ConsoleWindow) that require content beyond the generic GUIControl set.
+    if (onCustomRender) {
+        if (vectorWindow) r->PushClipRect(position.x, position.y, size.x, size.y);
+        try { onCustomRender(r); }
+        catch (...) {
+            // Per-frame path: intentionally silent to avoid flooding the log; generic controls already drew.
+        }
+        if (vectorWindow) r->PopClipRect();
+    }
+
+    if (vectorWindow) {
+        // Shared animated outer frame.  Segment phases create a colour wave
+        // travelling clockwise around every vector window; alpha is faded per
+        // segment so the frame glides rather than flashing as one solid line.
+        constexpr int kFrameSegments = 20;
+        r->PushClipRect(position.x, position.y, size.x, size.y);
+        const float framePad = 2.0f;
+        const float fx0 = position.x + framePad, fy0 = position.y + framePad;
+        const float fx1 = position.x + size.x - framePad, fy1 = position.y + size.y - framePad;
+        for (int seg = 0; seg < kFrameSegments; ++seg) {
+            const float phase = vectorTime * 1.55f + static_cast<float>(seg) * 0.52f + (vectorSeed & 15u) * 0.08f;
+            const float wave = 0.5f + 0.5f * FastTrig::Sin(phase);
+            const float hue = 0.5f + 0.5f * FastTrig::Sin(phase + 2.1f);
+            const MyColor glowEdge(
+                static_cast<uint8_t>(vectorAccent.r * (0.35f + hue * 0.45f)),
+                static_cast<uint8_t>(vectorAccent.g * (0.65f + wave * 0.35f)),
+                vectorAccent.b,
+                static_cast<uint8_t>(35.0f + wave * 70.0f * m_fadeAlpha));
+            const MyColor edge(
+                static_cast<uint8_t>(vectorAccent.r * (0.65f + hue * 0.35f)),
+                static_cast<uint8_t>(vectorAccent.g * (0.78f + wave * 0.22f)),
+                vectorAccent.b,
+                static_cast<uint8_t>(125.0f + wave * 130.0f * m_fadeAlpha));
+            const int side = seg / 5;
+            const float t0 = (seg % 5) * 0.2f, t1 = (seg % 5 + 1) * 0.2f;
+            if (side == 0) {
+                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, glowEdge, 6.0f, true);
+                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, edge, 3.0f, true);
+            } else if (side == 1) {
+                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, glowEdge, 6.0f, true);
+                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, edge, 3.0f, true);
+            } else if (side == 2) {
+                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, glowEdge, 6.0f, true);
+                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, edge, 3.0f, true);
+            } else {
+                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, glowEdge, 6.0f, true);
+                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, edge, 3.0f, true);
+            }
+        }
+        const float cornerPulse = 3.0f + 2.0f * (0.5f + 0.5f * FastTrig::Sin(vectorTime * 3.0f));
+        const MyColor cornerCol(vectorAccent.r, vectorAccent.g, vectorAccent.b,
+            static_cast<uint8_t>(170.0f + 80.0f * m_fadeAlpha));
+        r->DrawCircle(Vector2(fx0, fy0), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx1, fy0), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx1, fy1), cornerPulse, cornerCol, true);
+        r->DrawCircle(Vector2(fx0, fy1), cornerPulse, cornerCol, true);
+        r->PopClipRect();
+    }
+
+    // --- Second pass: open ComboBox dropdowns (painted LAST: over every control AND the window frame) ---
+    if (clipActive) { r->PopClipRect(); clipActive = false; }
     for (auto& control : controls) {
         if (bWindowDestroy) break;
         if (control.type != GUIControlType::ComboBox) continue;
@@ -2997,7 +3147,7 @@ void GUIWindow::Render() {
             MyColor txtCol = (selected || hovered)
                 ? MyColor(240, 245, 255, 255) : MyColor(190, 198, 218, 255);
             const float fs = control.lblFontSize > 0.0f ? control.lblFontSize : 12.0f;
-            r->DrawMyText(control.items[i], Vector2(cx + 8.0f, rowY + 3.0f), fc(txtCol), fs);
+            r->DrawMyText(Translator::Get().Tr(control.items[i]), Vector2(cx + 8.0f, rowY + 3.0f), fc(txtCol), fs);
         }
 
         // Scroll indicator — thin thumb on the right when there are more items than rows
@@ -3006,77 +3156,12 @@ void GUIWindow::Render() {
             const float trackH = static_cast<float>(maxRows) * iH;
             const float thumbH = std::max(12.0f, trackH * static_cast<float>(maxRows) / static_cast<float>(total));
             const float t      = static_cast<float>(first) / static_cast<float>(total - maxRows);
-            r->DrawRectangle(Vector2(cx + cw - 5.0f, trackY + t * (trackH - thumbH)),
-                Vector2(3.0f, thumbH), fc(MyColor(95, 108, 150, 200)), true);
+            r->DrawRectangle(Vector2(cx + cw - 12.0f, trackY), Vector2(11.0f, trackH), fc(MyColor(16, 20, 32, 255)), true);
+            r->DrawRectangle(Vector2(cx + cw - 11.0f, trackY + t * (trackH - thumbH)),
+                Vector2(9.0f, thumbH), fc(MyColor(120, 190, 255, 255)), true);
         }
     }
 
-    // Ensure clip rect is popped before custom rendering (e.g. config scrollbar)
-    // so that onCustomRender is never scissored.
-    if (clipActive) {
-        r->PopClipRect();
-        clipActive = false;
-    }
-
-    // Custom rendering extension — drawn on top of all controls; used by windows
-    // (e.g. ConsoleWindow) that require content beyond the generic GUIControl set.
-    if (onCustomRender) {
-        if (vectorWindow) r->PushClipRect(position.x, position.y, size.x, size.y);
-        try { onCustomRender(r); }
-        catch (...) {
-            // Per-frame path: intentionally silent to avoid flooding the log; generic controls already drew.
-        }
-        if (vectorWindow) r->PopClipRect();
-    }
-
-    if (vectorWindow) {
-        // Shared animated outer frame.  Segment phases create a colour wave
-        // travelling clockwise around every vector window; alpha is faded per
-        // segment so the frame glides rather than flashing as one solid line.
-        constexpr int kFrameSegments = 20;
-        r->PushClipRect(position.x, position.y, size.x, size.y);
-        const float framePad = 2.0f;
-        const float fx0 = position.x + framePad, fy0 = position.y + framePad;
-        const float fx1 = position.x + size.x - framePad, fy1 = position.y + size.y - framePad;
-        for (int seg = 0; seg < kFrameSegments; ++seg) {
-            const float phase = vectorTime * 1.55f + static_cast<float>(seg) * 0.52f + (vectorSeed & 15u) * 0.08f;
-            const float wave = 0.5f + 0.5f * FastTrig::Sin(phase);
-            const float hue = 0.5f + 0.5f * FastTrig::Sin(phase + 2.1f);
-            const MyColor glowEdge(
-                static_cast<uint8_t>(vectorAccent.r * (0.35f + hue * 0.45f)),
-                static_cast<uint8_t>(vectorAccent.g * (0.65f + wave * 0.35f)),
-                vectorAccent.b,
-                static_cast<uint8_t>(35.0f + wave * 70.0f * m_fadeAlpha));
-            const MyColor edge(
-                static_cast<uint8_t>(vectorAccent.r * (0.65f + hue * 0.35f)),
-                static_cast<uint8_t>(vectorAccent.g * (0.78f + wave * 0.22f)),
-                vectorAccent.b,
-                static_cast<uint8_t>(125.0f + wave * 130.0f * m_fadeAlpha));
-            const int side = seg / 5;
-            const float t0 = (seg % 5) * 0.2f, t1 = (seg % 5 + 1) * 0.2f;
-            if (side == 0) {
-                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, glowEdge, 6.0f, true);
-                r->DrawLine(fx0 + (fx1 - fx0) * t0, fy0, fx0 + (fx1 - fx0) * t1, fy0, edge, 3.0f, true);
-            } else if (side == 1) {
-                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, glowEdge, 6.0f, true);
-                r->DrawLine(fx1, fy0 + (fy1 - fy0) * t0, fx1, fy0 + (fy1 - fy0) * t1, edge, 3.0f, true);
-            } else if (side == 2) {
-                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, glowEdge, 6.0f, true);
-                r->DrawLine(fx1 - (fx1 - fx0) * t0, fy1, fx1 - (fx1 - fx0) * t1, fy1, edge, 3.0f, true);
-            } else {
-                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, glowEdge, 6.0f, true);
-                r->DrawLine(fx0, fy1 - (fy1 - fy0) * t0, fx0, fy1 - (fy1 - fy0) * t1, edge, 3.0f, true);
-            }
-        }
-        const float cornerPulse = 3.0f + 2.0f * (0.5f + 0.5f * FastTrig::Sin(vectorTime * 3.0f));
-        const MyColor cornerCol(vectorAccent.r, vectorAccent.g, vectorAccent.b,
-            static_cast<uint8_t>(170.0f + 80.0f * m_fadeAlpha));
-        r->DrawCircle(Vector2(fx0, fy0), cornerPulse, cornerCol, true);
-        r->DrawCircle(Vector2(fx1, fy0), cornerPulse, cornerCol, true);
-        r->DrawCircle(Vector2(fx1, fy1), cornerPulse, cornerCol, true);
-        r->DrawCircle(Vector2(fx0, fy1), cornerPulse, cornerCol, true);
-        r->PopClipRect();
-    }
 
     // Vector close choreography.  The style is stable for this window but
     // varies across windows, so closing several panels does not look cloned.

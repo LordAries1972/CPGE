@@ -211,6 +211,9 @@
     <ClCompile Include="VectorShapes.cpp" />
     <ClCompile Include="VectorRadar.cpp" />
     <ClCompile Include="VectorRender.cpp" />
+    <ClCompile Include="VectorScript.cpp" />
+    <ClCompile Include="VectorGallery.cpp" />
+    <ClCompile Include="translate.cpp" />
     <ClCompile Include="MidiInput.cpp" />
     <ClCompile Include="MicInput.cpp" />
     <ClCompile Include="SongDecoder.cpp" />
@@ -291,6 +294,10 @@
     <ClInclude Include="VectorShapes.h" />
     <ClInclude Include="VectorRadar.h" />
     <ClInclude Include="VectorRender.h" />
+    <ClInclude Include="VectorScript.h" />
+    <ClInclude Include="VectorGallery.h" />
+    <ClInclude Include="translate.h" />
+    <ClInclude Include="SecureSave.h" />
     <ClInclude Include="AssetCache.h" />
     <ClInclude Include="LoadTrack.h" />
     <ClInclude Include="MidiInput.h" />

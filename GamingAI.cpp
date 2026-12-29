@@ -194,7 +194,7 @@ public:
             "neon-arena","trench-run","voxel-guard","chomper-3d","marble-madness","jumpman","gyrospace","dungeon",
             "spiral-tunnel","morpheous","dominion","danger-zone","space-spartans","incoming","stix","tempest","battle-zone",
             "tutankham","decention","burger-master","dungeon-crawl","racing","chess","chess-3d","xiangqi","soldier-on","street-thug","system-explorer",
-            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027","vault-runner-2026","terror-light","speed-raider-2026","music-master-2027","five-hundred","cribbage","pool","texas-holdem","classic-pinball","bridge","uni-bash","blackjack","slot-machine","surrounded","boss-leader","deadly-disc","summit-watch","deadly-driving","victoria-racing"};
+            "go","hearts","backgammon","space-invaders-2026","galaxian-2026","galaga-2026","toadster-2026","terra-cresta-2026","time-agent-2026","high-rise-agent-2027","vault-runner-2026","terror-light","speed-raider-2026","music-master-2027","five-hundred","cribbage","pool","texas-holdem","classic-pinball","bridge","uni-bash","blackjack","slot-machine","surrounded","boss-leader","deadly-disc","summit-watch","deadly-driving","victoria-racing", "chaotic-towers"};
         static_assert(sizeof(ids)/sizeof(ids[0]) == kAiLastArcadeScene-4, "every arcade scene needs a history id");
         return scene >= 5 && scene <= kAiLastArcadeScene ? ids[scene-5] : "engine";
     }
@@ -758,6 +758,35 @@ void GamingAI::RecordInventoryResult(uint64_t sequence,bool applied,float mass,f
     auto event=history.Make(GameHistory::InventoryResult); event.sequence=sequence;
     event.accepted=applied; event.policy={mass,health,0,0}; history.Push(event);
 }
+int GamingAI::CommitDirection(AITurnCommit& memory,int wanted,float now,float hold,bool urgent) {
+    if (memory.until-now>hold) memory=AITurnCommit();                  // the game clock restarted
+    if (wanted<0) return wanted;
+    const bool back=memory.dir>=0 && wanted==((memory.dir+2)&3);
+    if (back && now<memory.until && !urgent) return memory.dir;
+    if (back) memory.until=now+hold;
+    memory.dir=wanted; return wanted;
+}
+bool GamingAI::ThreatLatch(bool& fleeing,float distance,float enter,float leave) {
+    if (distance<=enter) fleeing=true; else if (distance>=leave) fleeing=false;
+    return fleeing;
+}
+AIInventoryDecision GamingAI::PlanMerchantTrade(const AIInventoryItem* bag,int bagCount,const AIInventoryItem* offers,const int* prices,int offerCount,int gold) {
+    AIInventoryDecision result;
+    for (int i=0;i<bagCount;++i) {                      // wear anything better first, then sell what is left
+        result.item=bag[i].id;
+        result.operation=bag[i].quality>bag[i].equippedQuality ? AIInventoryOperation::Equip : AIInventoryOperation::Drop;
+        return result;
+    }
+    float best=0;
+    for (int i=0;i<offerCount && i<64;++i) {
+        const auto& o=offers[i]; if (!o.usable || prices[i]>gold) continue;
+        float score=0;
+        if (o.kind==AIInventoryKind::Equipment && o.quality>o.equippedQuality) score=10.0f+(o.quality-o.equippedQuality)*3.0f;
+        else if (o.kind==AIInventoryKind::Recovery && o.count<3) score=12.0f-o.count*3.0f;
+        if (score>best) { best=score; result.operation=AIInventoryOperation::Use; result.item=o.id; }
+    }
+    return result;
+}
 AIInventoryDecision GamingAI::PlanInventory(AIInventoryMemory& memory,const AIInventoryState& state,const AIInventoryItem* items,int count,float dt) {
     AIInventoryDecision result;
     memory.wait=(std::max)(0.0f,memory.wait-(std::clamp)(dt,0.0f,0.25f));
@@ -1166,6 +1195,16 @@ int GamingAI::PlanDemoSeparation(AIDemoEscapeMemory& m, const AIDemoContact* con
 }
 float GamingAI::GunnerPositionScore(float distance, int cover, int lanes) {
     return lanes * 8.0f + (std::min)(cover, 2) * 4.0f - std::fabs(distance - 28.0f) * 0.2f - (distance < 10.0f ? 60.0f : 0.0f);
+}
+bool GamingAI::SoldierShouldClose(float distance, float aggression) {
+    return distance < 36.0f + 18.0f * (std::clamp)(aggression, 0.0f, 1.0f);
+}
+float GamingAI::SoldierStandOff(float range) {
+    return (std::clamp)(range * 0.40f, 6.0f, 18.0f);
+}
+float GamingAI::SoldierLeaveDelay(int floorsAway, float distance, float aggression) {
+    // A moment to notice, the stairs, then the walk to the door: farther and higher takes longer, a keener enemy less.
+    return (std::clamp)((2.0f + 1.5f * static_cast<float>((std::max)(0, floorsAway)) + distance * 0.06f) * (1.25f - 0.5f * (std::clamp)(aggression, 0.0f, 1.0f)), 1.5f, 10.0f);
 }
 bool GamingAI::GunnerShouldAdvance(bool visible, float distance, float range, float contactAge) {
     return (visible && distance > range * 0.85f) || (!visible && contactAge > 1.5f);
@@ -7415,6 +7454,67 @@ AIDriverProfile GamingAI::VehicleDriverProfile(AIDriverType type, float difficul
     return p;
 }
 
+AIRaceLaneOrder GamingAI::PlanRaceLane(const AIRaceLaneFacts& f) {
+    static constexpr float kHorizon = 260.0f;             // metres of road that count; more clear than this is all the same
+    static constexpr float kStep = 0.7f, kSide = 0.45f, kRolling = 16.0f;   // lane candidates, and the air kept beside an obstacle
+    struct Result { float clear, ttc, cap; };
+    const auto test = [&f](float lane) -> Result {
+        Result r{ kHorizon, 1.0e9f, 1.0e9f };
+        for (int i = 0; i < f.count; ++i) {
+            const AIRaceObstacle& o = f.obstacle[i];
+            const float closing = f.speed - o.speed;
+            const float gap = o.along - (o.halfL + f.halfL), wide = o.halfW + f.halfW + kSide;
+            if (o.along < -(o.halfL + f.halfL)) continue;                                          // behind
+            const float t = closing > 0.5f ? (gap > 0.0f ? gap / closing : 0.0f) : 1.0e9f;
+            const float oLat = o.lat + o.latVel * (t < 1.0f ? t : 1.0f);
+            if (gap <= 0.5f) {                                                                     // alongside: never steer into it
+                if (std::fabs(o.lat - lane) < wide && std::fabs(lane - oLat) < std::fabs(f.lat - oLat) - 0.05f) { r.clear = 0.0f; r.ttc = 0.0f; }
+                continue;
+            }
+            if (closing <= 0.5f && gap > 12.0f) continue;                                           // pulling away
+            // where I would be, sideways, by the time I reach it if I head for this lane now
+            const float reachT = t < 100.0f ? t : 100.0f, most = f.latRate * reachT;
+            const float move = lane - f.lat, mine = f.lat + (move > most ? most : (move < -most ? -most : move));
+            const bool inLane = std::fabs(lane - oLat) < wide, late = !inLane && std::fabs(mine - oLat) < wide;
+            if (!inLane && !late) continue;
+            const float run = closing > 0.5f ? gap * (f.speed > 1.0f ? f.speed : 1.0f) / closing : gap * 4.0f;   // my own travel before reaching it
+            const float along = o.speed > 0.0f ? o.speed : 0.0f;
+            float v;
+            if (inLane) {                                                                          // this lane runs into it
+                if (run < r.clear) r.clear = run;
+                v = along + std::sqrt(2.0f * f.brake * 0.7f * (gap > 3.0f ? gap - 3.0f : 0.0f));
+            } else {                                                                               // this lane gets round it, but only if I slow enough to get across in time
+                const float soon = 200.0f + run * 0.1f;
+                if (soon < r.clear) r.clear = soon;
+                const float need = (wide - std::fabs(f.lat - oLat)) / (f.latRate > 0.5f ? f.latRate : 0.5f);
+                v = along + gap / (need > 0.1f ? need : 0.1f);
+            }
+            if (t < r.ttc) r.ttc = t;
+            if (o.halfW < 10.0f && v < kRolling) v = kRolling;                                     // NEVER stop behind a car: keep rolling and go round (only a shut crossing stops it)
+            if (v < r.cap) r.cap = v;
+        }
+        return r;
+    };
+    AIRaceLaneOrder best; float bestScore = -1.0e18f;
+    const auto consider = [&](float lane) {
+        lane = lane < f.minLat ? f.minLat : (lane > f.maxLat ? f.maxLat : lane);
+        const Result r = test(lane);
+        float score = r.clear - 3.0f * std::fabs(lane - f.desiredLat) - 2.0f * std::fabs(lane - f.lat);
+        if (std::fabs(lane - f.previousLat) < 0.5f) score += 12.0f;                                 // stay committed: no weaving between equal gaps
+        if (lane > f.keepMaxLat) score -= 60.0f;                                                    // the oncoming side only when it is clearly better
+        if (score > bestScore) { bestScore = score; best.lat = lane; best.clear = r.clear; best.timeToHit = r.ttc; best.maxSpeed = r.cap; }
+    };
+    consider(f.desiredLat); consider(f.lat); consider(f.previousLat);
+    for (float lane = f.minLat; lane <= f.maxLat; lane += kStep) consider(lane);
+    consider(f.maxLat);
+    // a car just ahead that the chosen lane gets past is an overtake: the moment to burn nitro, once the car is actually over in the clear lane
+    for (int i = 0; i < f.count && !best.passing; ++i)
+        best.passing = f.obstacle[i].along > -2.0f && f.obstacle[i].along < 90.0f && f.obstacle[i].speed >= -0.5f && std::fabs(f.obstacle[i].lat - best.lat) > f.obstacle[i].halfW + f.halfW;
+    best.nitro = best.clear >= 200.0f && best.timeToHit > 4.0f && std::fabs(best.lat - f.lat) < 1.3f && f.speed > 20.0f;
+    if (best.clear >= kHorizon) best.maxSpeed = 1.0e9f;
+    return best;
+}
+
 AIVehicleOrder GamingAI::PlanVehicle(AIVehicleMemory& m, const AIVehicleFacts& f, const AIDriverProfile& p) {
     const float dt = VCl(f.dt, 0.0005f, 0.25f);
     const AIVehicleBody& b = f.body;
@@ -12609,6 +12709,30 @@ AIDrivingMove GamingAI::PlanDeadlyDriving(const AIDrivingFacts& f)
     return m;
 }
 
+AITowerMove GamingAI::PlanTowerMove(const AITowerFacts& f)
+{
+    AITowerMove m;
+    const float dir = f.toGoal >= 0.0f ? 1.0f : -1.0f;
+    m.fire = f.foeDist < 6.0f && static_cast<float>(f.foeSide) == dir;
+    if (f.ride == 2) { m.x = dir; m.jump = f.release; return m; }                      // hang on the rope until it is over the far side
+    if (f.ride == 3) { if (f.release) { m.x = dir; } return m; }                       // stand on the travelling floor until it arrives
+    if (f.ride == 4) return m;
+    if (f.ride == 1) { if (f.liftArrived) m.x = dir; return m; }                       // stand still until the lift is at the top
+    if (f.foeDist < 3.0f && static_cast<float>(f.foeSide) != dir) { m.fire = true; m.x = static_cast<float>(f.foeSide) * 0.01f; return m; }
+    if (f.foeDist < 2.5f && static_cast<float>(f.foeSide) == dir) { m.x = dir * 0.01f; return m; }      // hold and shoot it down first
+    if (f.duckNow) { m.duck = true; return m; }
+    if (f.waitNow) return m;
+    m.x = dir;
+    if (f.moverGap) { if (f.gapAhead && !f.moverReady) m.x = 0.0f; return m; }         // wait at the edge for the travelling floor
+    if (f.up == 2 || f.up == 3)                                                        // a rope: wait at the edge, then leap for it
+    {
+        if (f.gapAhead) { if (f.ropeReady) m.jump = true; else m.x = 0.0f; }
+        return m;
+    }
+    m.jump = f.jumpNow || f.gapAhead;
+    return m;
+}
+
 AISummitMove GamingAI::PlanSummitWatch(const AISummitFacts& f)
 {
     const auto move = [](AISummitAct a, int tile) { AISummitMove m; m.act = a; m.tile = tile; return m; };
@@ -12717,6 +12841,15 @@ int GamingAI::SteerDisc(const AIDiscSteer& s, float dt)
 }
 
 // ---- BOSS LEADER policy ------------------------------------------------------------------------------------------------------------------------------------------------
+AIBossRescue GamingAI::RescueBossCrew(float stuck, bool quotaMet, bool riding)
+{
+    // Escalate: get off a lift or platform, try the other direction, (from 18 s the job policy tunnels or digs), and at last give the walker up so the level can end.
+    if (stuck > (quotaMet ? 30.0f : 60.0f)) return AIBossRescue::Abandon;
+    if (riding && stuck > 8.0f) return AIBossRescue::LeaveRide;
+    if (stuck > 12.0f) return AIBossRescue::TurnBack;
+    return AIBossRescue::None;
+}
+
 int GamingAI::PilotBossCrew(const AIBossCrewFacts& f)
 {
     // A drop that would kill comes first: bridge it, else parachute (only useful when there IS a floor), else hold the crowd back.
@@ -12727,11 +12860,18 @@ int GamingAI::PilotBossCrew(const AIBossCrewFacts& f)
         if (f.count[kAiBossJobBlock] > 0) return kAiBossJobBlock;
         return -1;
     }
+    // OVER, NOT UNDER: a wall is climbed (or stepped up by building).  Tunnelling and digging are only the way out for someone who is stuck.
+    if (f.stuck)
+    {
+        if (f.wallHeight > 2 && !f.wallRock && f.count[kAiBossJobBash] > 0) return kAiBossJobBash;
+        if (f.count[kAiBossJobMine] > 0) return kAiBossJobMine;
+        if (f.count[kAiBossJobDig] > 0) return kAiBossJobDig;
+    }
     if (f.wallHeight > 2)
     {
-        if (!f.wallRock && f.count[kAiBossJobBash] > 0) return kAiBossJobBash;       // a tunnel lets the whole squad through
+        if (f.climber) return -1;                                                    // he will go up it on his own
+        if (f.count[kAiBossJobClimb] > 0) return kAiBossJobClimb;
         if (f.count[kAiBossJobBuild] > 0 && f.wallHeight <= 10) return kAiBossJobBuild;
-        if (!f.climber && f.count[kAiBossJobClimb] > 0) return kAiBossJobClimb;
     }
     return -1;
 }

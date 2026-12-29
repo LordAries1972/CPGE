@@ -1098,7 +1098,7 @@ private:
 class MyHighScores
 {
 public:
-    static constexpr int kMaxGames = 68;  /* Victoria Racing 67, Deadly Driving 66, Summit Watch 65, Deadly Disc 64, Slot Machine 61, Black Jack 60, UNI-BASH is scene 59, Bridge 58, Classic Pinball is scene 57 (Texas Hold'em is scene 56 (Pool 55 (Cribbage 54, Five Hundred 53, Music Master 2027 52) */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
+    static constexpr int kMaxGames = 69;  /* Chaotic Towers 68, Victoria Racing 67, Deadly Driving 66, Summit Watch 65, Deadly Disc 64, Slot Machine 61, Black Jack 60, UNI-BASH is scene 59, Bridge 58, Classic Pinball is scene 57 (Texas Hold'em is scene 56 (Pool 55 (Cribbage 54, Five Hundred 53, Music Master 2027 52) */                // covers the arcade scene IDs, including System Explorer at 38 (Space Invaders 2026 is 42; Galaxian / Galaga 2026 are 43 / 44; the hidden gallery, 45, keeps no scores)
     static constexpr int kTopCount = 5;
     static constexpr int kMaxModes = 8;                   // separate tables per game
     // Records written before modes were kept apart, whose mode cannot be known: preserved (with their recordings) in this slot, which no screen shows, so they never mix into a real table.

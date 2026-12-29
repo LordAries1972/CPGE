@@ -50,6 +50,7 @@ struct MyConfig {
     bool showDebugInfo = false;         // OFF by default on every platform (Settings > Game Play turns it on)
 
     long double fov = 60.0f;
+    bool autoFov = false;                 // Choose a performance-safe vector-game FOV from live quality/detail.
     long double zoomSensitivity = 0.005f;
     long double moveSensitivity = 0.0005f;
     long double joystickSensitivity = 0.01f;
@@ -67,11 +68,11 @@ struct MyConfig {
     long double TTSVolume = 1.0f;
 
     // Display / window settings.
-    // Defaults to 800×600 windowed; loadConfig() overwrites these with saved values.
-    // If GameConfig.cfg is absent or corrupt, 800×600 windowed is the safe fallback.
+    // Defaults to 1152×864 windowed; loadConfig() overwrites these with saved values.
+    // If GameConfig.cfg is absent or corrupt, 1152×864 windowed is the safe fallback.
     int displayMode      = 0;   // 0=Windowed  1=Borderless  2=Full Screen
-    int resolutionWidth  = 800;
-    int resolutionHeight = 600;
+    int resolutionWidth  = 1152;
+    int resolutionHeight = 864;
     int refreshRate      = 60;
 
     // Renderer selection — clamped to the valid range for the current platform by
@@ -141,19 +142,6 @@ struct MyConfig {
     // settings (j.value default 0, clamped on load, NOT part of calculateChecksum()).
     int         renderAngle      = 0;
 
-    // Game Play tab: Auto Fire (hold the fire key / pad button to keep firing) and Demo Play Length (minutes one attract run lasts, one of kDemoLengthMinutes - see GamingAI::DemoTimeLimit).
-    bool        autoFire = false;
-    int         demoLengthMinutes = kDemoLengthDefault;
-
-    // Video tab, VECTOR SYSTEM: INTERLEAVE shows only every 2nd line of the vector picture (a scan-line look).  Horiz blacks every 2nd ROW, Vert every 2nd COLUMN; at most one is on.
-    bool        vectorInterleaveH = false;
-    bool        vectorInterleaveV = false;
-    bool        autoFov = false;                 // Choose a performance-safe vector-game FOV from live quality / detail (the manual FOV row is disabled while it is on).
-
-    // Base resolution (desktop builds - see RenderAngle.h).  1 = a window larger than 1176 x 864 is rendered at 1176 x 864 and scaled up
-    // (letterboxed, bilinear), so GPU cost stays flat at 1440p / 4K; 0 = render at the window's own size.  Latched when the renderer starts
-    // (a change needs a video restart).  Optional key (older configs read as 1), not part of calculateChecksum().
-    int         baseResolution   = 1;
 
     // Emission (Video tab).  Applied by every renderer when it uploads the material's emissive strength:
     //   final strength = material emissiveStrength (as authored) * EmissionScale()
@@ -177,17 +165,27 @@ struct MyConfig {
     //   vectorEffects    : shock-wave rings, fireballs and smoke on top of the debris cubes
     // AI history and startup policy (Game Play tab, persisted, applied live).
     bool        aiRecordSessions = true;
-    bool        aiRecallRecent = true;
+    bool        aiRecallRecent = false;
     bool        aiAdaptiveStrategies = true;
-    bool        aiRestartCountdown = true;
+    bool        aiRestartCountdown = false;
     // Video recording master enable (Game Play tab, "Enable Recording:", from the master CPGE Metal port, 2 Dec 2026).
     // ALL platforms: OFF records no high-score runs and the high-score tables offer no play-back (ArcadeReplay.inl).  On mobile / Apple OFF also stops
     // the manual recorder and hides its Game Menu entry; Windows / Linux HOME recording is not affected.  Default OFF on mobile / Apple GPUs
     // (Android, macOS, iOS) and ON on Windows / Linux.  The default only applies when the key is absent from GameConfig.cfg
     // (first run / old config) - a saved choice is never overwritten.  NOT part of calculateChecksum() (same rule as the AI fields).
     bool    enableRecording = false;        // OFF by default on every platform (Settings > Game Play turns it on)
+    std::string language = "en";                     // Game Play tab: on-screen language code (translate.h); "en" = English
+    bool        autoFire = false;                    // Game Play tab: true = holding fire (key, pad button) keeps firing; false = every shot needs its own press
+    int         demoLengthMinutes = kDemoLengthDefault;   // Game Play tab: how long one demo (attract) run lasts, one of kDemoLengthMinutes
+
+    // INTERLEAVE (Video tab, VECTOR SYSTEM): only every 2nd line of the vector picture is shown, the lines between stay black - a scan-line look.
+    // Horiz: every 2nd ROW is blacked out; Vert: every 2nd COLUMN.  At most one is on (turning one on turns the other off).
+    bool        vectorInterleaveH = false;
+    bool        vectorInterleaveV = false;
     int         vectorLighting    = 2;           // Vector Lighting (Video tab): 0 Low (flat, coarse bands) 1 Medium 2 High (smooth bands, sky / ground gradient, cool shadows) 3 Ultra (finest steps, strongest toning)
     int         vectorQuality     = 0;
+    bool        showMiniMap = true;           // Start-window option shared by every game that has a minimap / radar: false hides it during play (MiniMapOn() in main.cpp)
+    int         buildingMapQuality = 1;      // Building-map size/detail: 0 Compact, 1 Large, 2 Huge (applies on the next map/floor generation)
     bool        vectorAutoOptimizeGames = false; // Auto only: fit live cosmetic options independently for each game
     int         vectorTargetFps   = 60;
     long double vectorDetailDist  = 1.0;

@@ -451,6 +451,8 @@ struct AIInventoryState {
     float mass = 0, capacity = 0, requiredSpace = 0;
     bool full = false, open = false, safe = false, hasWindow = true, autonomous = false;
 };
+// SMOOTH STEERING for grid movers (4 directions, 0..3, opposite = +2): a chosen turn-back is held, and a threat is fled until it is well behind, so the demo never shivers.
+struct AITurnCommit { int dir = -1; float until = 0.0f; };
 struct AIInventoryMemory { float wait = 0; bool prompted = false; };
 struct AIInventoryDecision { AIInventoryOperation operation = AIInventoryOperation::None; int item = -1, amount = 1; };
 struct AIGroundVehicleMemory {
@@ -546,6 +548,17 @@ struct AIVehicleFacts {
     bool inContact = false, legitimateStop = false;                                   // touching another vehicle now; stopped on purpose (red light, bus stop)
     const AIVehicleNeighbour* neighbours = nullptr; int count = 0;
 };
+// THE RACE LANE PICKER (Racing and Victoria Racing master AI).  Everything solid on the road ahead - rivals, traffic, parked wrecks, police, road blocks, a train - is one obstacle; the
+// planner tries lanes across the whole road and takes the one that runs clear the longest.  Road frame: along = metres ahead (centre to centre), lat = metres right of the centre line.
+struct AIRaceObstacle { float along = 0, lat = 0, speed = 0, latVel = 0, halfW = 1.0f, halfL = 2.3f; };      // speed along the road: negative = oncoming, 0 = standing
+struct AIRaceLaneFacts {
+    float lat = 0, speed = 0, desiredLat = 0, previousLat = 0;
+    float minLat = -6, maxLat = 6, keepMaxLat = 6;          // the drivable road, and the right-hand limit normally kept to (beyond it: the oncoming side)
+    float halfW = 1.0f, halfL = 2.3f, brake = 10.0f, latRate = 4.0f;
+    const AIRaceObstacle* obstacle = nullptr; int count = 0;
+};
+struct AIRaceLaneOrder { float lat = 0, maxSpeed = 1.0e9f, clear = 0, timeToHit = 1.0e9f; bool passing = false, nitro = false; };
+
 struct AIVehicleDebug {
     float ttc = 1.0e9f, bestScore = 0, confidence = 0;
     uint8_t candidates = 0, viable = 0; uint16_t rejected[static_cast<int>(AIVehicleReject::Count)] = {};
@@ -2466,12 +2479,14 @@ struct AIDiscLearner {
 // takes, whom the enemy gunners pick) and what the enemy LEARNS about the player during the session (fixed memory, no allocation).
 enum { kAiBossJobBlock = 0, kAiBossJobBuild, kAiBossJobBash, kAiBossJobMine, kAiBossJobDig, kAiBossJobClimb, kAiBossJobFloat, kAiBossJobBomb, kAiBossJobs };
 constexpr int kAiBossTactics = 10;                      // the ten ways a shot can be fired (shell, bolt, scatter, cluster, bouncer, drill, airstrike, seeker, fire, mine)
+enum class AIBossRescue { None, LeaveRide, TurnBack, Abandon };
 struct AIBossCrewFacts {                                // what lies ahead of one walking crew member
     int  wallHeight = 0;                                // 0 = no wall within reach, else its height in cells
     bool wallRock = false;                              // rock cannot be tunnelled
     int  dropDepth = 0;                                 // 0 = floor ahead, else how far down the next floor is (999 = none: death)
     int  count[kAiBossJobs] = {};                       // uses left of each job
     bool climber = false, floater = false;
+    bool stuck = false;                                 // no headway for a long while: only now may the crew tunnel or dig a way out
 };
 struct AIBossTargetFacts { float dist = 0.0f; float hp = 60.0f; int job = -1; };      // one crew member as an enemy gunner sees it (job: what it is busy doing, -1 = walking)
 struct AIBossLearner {                                  // the enemy's session memory of how the player plays and which of its own shots work
@@ -2523,7 +2538,16 @@ struct AIUnoFacts {
 // (PlanInvaderPace) and how the attract-mode pilot flies (PilotInvader).  Both are pure functions of their facts: no state, no allocation. ----
 constexpr int kInvadersScene = 42;                      // the scene id of Space Invaders 2026
 constexpr int kVictoriaScene = 67;                     // the scene id of VICTORIA RACING (Shift+F1)
-constexpr int kAiLastArcadeScene = 67;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (65 = Summit Watch, 63 = Boss Leader, 62 = Surrounded, 61 = Slot Machine, 60 = Black Jack, 59 = UNI-BASH, 58 = Contract Bridge, 57 = Classic Pinball, 56 = Texas Hold'em, 55 = Pool, 54 = Cribbage, 53 = Five Hundred, 52 = Music Master 2027)
+constexpr int kTowersScene = 68;                        // the scene id of CHAOTIC TOWERS (Shift+F2)
+// CHAOTIC TOWERS: the game reports what lies ahead of its attract-mode climber; GamingAI chooses the move.  A pure function of the facts.
+struct AITowerFacts {
+    float toGoal = 0.0f, foeDist = 99.0f;                 // sectors to this floor's way up (signed) and to the nearest creature
+    int   up = 0, ride = 0, foeSide = 1;                  // up: 0 open ramp 2 rope break ahead 3 great rope ahead; ride: 0 none 1 lift 2 rope 3 floor 4 crossing
+    bool  grounded = true, liftHere = false, liftArrived = false, gapAhead = false, moverGap = false, moverReady = false, ropeReady = false, release = false;   // release: the ride has reached the far side
+    bool  jumpNow = false, duckNow = false, waitNow = false, foeLow = false;
+};
+struct AITowerMove { float x = 0.0f; bool jump = false, duck = false, up = false, fire = false; };
+constexpr int kAiLastArcadeScene = 68;                  // the highest arcade scene id: raise it (and add the history id in GamingAI.cpp) with every new game (65 = Summit Watch, 63 = Boss Leader, 62 = Surrounded, 61 = Slot Machine, 60 = Black Jack, 59 = UNI-BASH, 58 = Contract Bridge, 57 = Classic Pinball, 56 = Texas Hold'em, 55 = Pool, 54 = Cribbage, 53 = Five Hundred, 52 = Music Master 2027)
 struct AIInvaderPace {
     float speedMul = 1.0f;                              // formation and diver speed multiplier
     float fireInterval = 1.2f;                          // mean seconds between enemy shots
@@ -3149,6 +3173,12 @@ public:
     uint64_t CurrentGameSession() const;
     void RecordPlayback(uint64_t session, uint64_t playback, const AIGameFrame& result, float seconds);
     static AIInventoryDecision PlanInventory(AIInventoryMemory& memory, const AIInventoryState& state, const AIInventoryItem* items, int count, float dt);
+    // One step at a merchant: Equip a better bag item, Drop (= sell) a spare, or Use (= buy) an offer; None when done.
+    // The direction to use now: `wanted`, unless it turns straight back within `hold` seconds of the last turn-back (then the old heading is kept; `urgent` overrides).
+    static int CommitDirection(AITurnCommit& memory, int wanted, float now, float hold, bool urgent);
+    // Hysteresis: starts when the threat is within `enter`, ends only when it is beyond `leave`.
+    static bool ThreatLatch(bool& fleeing, float distance, float enter, float leave);
+    static AIInventoryDecision PlanMerchantTrade(const AIInventoryItem* bag, int bagCount, const AIInventoryItem* offers, const int* prices, int offerCount, int gold);
     uint64_t RecordInventoryDirective(int scene, AIInventoryOperation operation, int item, bool automatic);
     void RecordInventoryResult(uint64_t sequence, bool applied, float mass, float health);
     AIGameFlow AdvanceGameLifecycle(int scene, bool demo, bool reset, float dt,
@@ -3235,8 +3265,11 @@ public:
     static AIDrivingMove PlanDeadlyDriving(const AIDrivingFacts& facts);              // Deadly Driving: plans the deadliest crash it can
     static int PickDrivingPlan(int scenario);                                          // the crash style to try on this scenario
     static void LearnDrivingPlan(int scenario, int plan, int damage);                 // what that style earned (session memory)
+    static AITowerMove PlanTowerMove(const AITowerFacts& facts);                      // Chaotic Towers: the attract-mode climber's next move
     static AISummitMove PlanSummitWatch(const AISummitFacts& facts);                  // Summit Watch: the attract-mode climber's next move
     AIBossLearner bossLearner;                                                        // Boss Leader: what the enemy has learnt this session
+    // Boss Leader: the way round a problem for a squad member who has made no headway for `stuck` seconds.
+    static AIBossRescue RescueBossCrew(float stuck, bool quotaMet, bool riding);
     static int PilotBossCrew(const AIBossCrewFacts& facts);                           // Boss Leader: the job the attract-mode leader gives a walker (kAiBossJob*), or -1
     static int ChooseBossWeapon(const int* ammo, int count, int foesNear, float dist, bool buried);      // Boss Leader: the attract-mode gunner's weapon (ammo < 0 = unlimited)
     int ChooseBossTarget(const AIBossTargetFacts* crew, int count, float noise) const;      // Boss Leader: which crew member an enemy gunner shoots at (uses bossLearner)
@@ -3320,6 +3353,10 @@ public:
         int count, const AIDemoEscapeCandidate* candidates, int candidateCount, float dt);
     static float GunnerPositionScore(float targetDistance, int coverFaces, int firingLanes);
     static bool GunnerShouldAdvance(bool visible, float distance, float weaponRange, float contactAge);
+    // SOLDIER ON infantry: they move in on the soldier when he is near, and men hiding indoors come out for him.  Pure functions of the facts.
+    static bool  SoldierShouldClose(float distance, float aggression);       // is the soldier near enough to go after (same map, or a building's door)
+    static float SoldierStandOff(float weaponRange);                         // how close a shooter presses once closing (never point blank)
+    static float SoldierLeaveDelay(int floorsAway, float distance, float aggression);   // seconds before a man indoors has made his way out to the soldier
     static void BuildReachability(int width, int height, int start, AITerrainReader reader,
         const void* context, uint8_t* reachable, int capacity);
     static void PlanGroundVehicle(AIGroundVehicleMemory& memory, const AIGroundVehicleState& state,
@@ -3327,6 +3364,7 @@ public:
     // Vehicle intelligence (see AIVehicleFacts): pure functions of their arguments, fixed memory, no allocation.  Racing rivals / traffic and Street Thug traffic report facts and execute the orders.
     static AIDriverProfile VehicleDriverProfile(AIDriverType type, float difficulty01);
     static AIVehicleOrder PlanVehicle(AIVehicleMemory& memory, const AIVehicleFacts& facts, const AIDriverProfile& profile);
+    static AIRaceLaneOrder PlanRaceLane(const AIRaceLaneFacts& facts);
     static int ResolveVehicleDeadlock(const AIVehicleDeadlockEntry* entries, int count);                    // index of the vehicle granted movement priority
     static void SetVehicleDebug(bool enabled);                                                              // state-change logging through debug.logLevelMessage (off by default)
     static bool VehicleDebugEnabled();

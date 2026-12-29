@@ -126,6 +126,9 @@ set(SOURCES
     VectorShapes.cpp
     VectorRadar.cpp
     VectorRender.cpp
+    VectorScript.cpp
+    VectorGallery.cpp
+    translate.cpp
     WinMediaPlayer.cpp
     WinSystem.cpp
     XMLParser.cpp

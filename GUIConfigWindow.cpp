@@ -27,6 +27,7 @@
 #include "WinSystem.h"
 #include "Debug.h"
 #include "Configuration.h"
+#include "translate.h"
 #include "SingleInstance.h"
 
 extern std::shared_ptr<Renderer> renderer;
@@ -98,6 +99,11 @@ static std::vector<DispMode> ScanDisplayModes()
         out.push_back(DispMode{ config.myConfig.resolutionWidth,
                                 config.myConfig.resolutionHeight, 60 });
     }
+#endif
+#if !defined(PLATFORM_ANDROID)
+    // The default 1152 x 864 is always on offer, so the slider shows it even where the display does not enumerate it.
+    if (std::none_of(out.begin(), out.end(), [](const DispMode& m) { return m.w == 1152 && m.h == 864; }))
+        out.push_back(DispMode{ 1152, 864, 60 });
 #endif
     // Sort: largest resolution first, then highest refresh rate
     std::sort(out.begin(), out.end(), [](const DispMode& a, const DispMode& b) {
@@ -390,13 +396,15 @@ static std::wstring CfgFmtInt(int val) { return std::to_wstring(val); }
 //   Bottom buttons: (WX+10, WY+432)
 //
 // Control id prefixes:
-//   tbn0..tbn4  -> tab nav buttons
+//   tbn0..tbn3  -> tab nav buttons
 //   t0_*        -> Game Play
 //   t1_*        -> Audio
 //   t2_*        -> Video
 //   t3_*        -> Controls
-//   t4_*        -> Key Mapping
 // ---------------------------------------------------------------------------
+
+// The options window's page tabs.  The buttons and the underline of the selected one are both laid out from this one number.
+static constexpr int kCfgTabCount = 4;
 
 void GUIManager::CreateConfigWindow()
 {
@@ -451,13 +459,13 @@ void GUIManager::CreateConfigWindow()
     // RAISE kVideoRows WITH EVERY NEW VIDEO ROW: it sets how far the tab scrolls, so rows past it exist but can never be scrolled into view
     // (Horiz / Vert Interleave, rows 46 and 47, were unreachable until this was raised from 45).
     // +1 for "Render Angle" (desktop builds only; on mobile the extra row just leaves a little blank space at the end of the scroll).
-    constexpr int kVideoRows = 46, kVideoGroups = 10;      // (+1: the Render Angle confirm row)
+    constexpr int kVideoRows = 49, kVideoGroups = 10;      // (+1: the Render Angle confirm row)
     // Starting estimates only: once every tab is built, MeasureTabContent (below, before the scrollbar callbacks) raises each one to the
     // real bottom of that tab's last control, so a row added without updating these counts can never be scrolled out of reach again.
     auto tabContentH = std::make_shared<std::array<float, 5>>(std::array<float, 5>{
-        10.0f + 6.0f  * 32.0f,   // Tab 0: Game Play - debug, 4 AI rows, Enable Recording (6)
+        10.0f + 8.0f  * 32.0f,   // Tab 0: Game Play - debug, 4 AI rows, Enable Recording, Auto Fire, Language, Demo Length (8)
         10.0f + 8.0f  * 32.0f,   // Tab 1: 4 vols + music + TTS + TTSvol + mic (8)
-        10.0f + kVideoRows * 32.0f + kVideoGroups * 32.0f + (kVideoGroups - 1) * kSepGap + 4.0f,   // Tab 2: 46 option rows + 10 group title rows + the gaps between the groups
+        10.0f + kVideoRows * 32.0f + kVideoGroups * 32.0f + (kVideoGroups - 1) * kSepGap + 4.0f,   // Tab 2: 47 option rows + 10 group title rows + the gaps between the groups
         10.0f + 6.0f  * 32.0f,   // Tab 3: zoom/move/maxP/minP/joystick/joystick-rot (6)
         10.0f + 6.0f  * 32.0f,   // Tab 4: placeholder
     });
@@ -823,15 +831,14 @@ void GUIManager::CreateConfigWindow()
     // -----------------------------------------------------------------------
     const float TAB_Y = WY + TITLEBAR_HEIGHT;
     const float TAB_H = 26.0f;
-    const float TAB_W = WW / 5.0f;
+    const float TAB_W = WW / static_cast<float>(kCfgTabCount);
 
     struct TabDef { const char* id; const wchar_t* lbl; int idx; };
-    const TabDef TABS[5] = {
+    const TabDef TABS[kCfgTabCount] = {
         { "tbn0", L"Game Play",   0 },
         { "tbn1", L"Audio",       1 },
         { "tbn2", L"Video",       2 },
         { "tbn3", L"Controls",    3 },
-        { "tbn4", L"Key Mapping", 4 },
     };
     for (const auto& t : TABS) {
         GUIControl btn;
@@ -899,6 +906,40 @@ void GUIManager::CreateConfigWindow()
         addTogSlider("t0_rec", y, L"Enable Recording:", config.myConfig.enableRecording, true, 0,
             [](bool on) { config.myConfig.enableRecording = on; });
         y += ROW;
+        // Auto Fire: ON = holding the fire key / pad button keeps firing; OFF = one shot per press (read live by PollGameInput and the games that read their own fire keys)
+        addTogSlider("t0_autofire", y, L"Auto Fire:", config.myConfig.autoFire, false, 0,
+            [](bool on) { config.myConfig.autoFire = on; });
+        y += ROW;
+
+        {   // LANGUAGE: English plus every language that has its Assets/Lang file
+            const std::vector<Translator::Language> langs = Translator::Get().Available();
+            addLabel("t0_lang_lbl", CX, y, LBL_W, ROW_H, L"Language:", LBL_FS, true);
+            GUIControl cb;
+            cb.type = GUIControlType::ComboBox; cb.id = "t0_lang_cmb";
+            cb.position = Vector2(CONTROL_X(), y); cb.size = Vector2(220.0f, ROW_H);
+            cb.isVisible = true;
+            cb.bgColor = MyColor(30, 30, 50, 255); cb.hoverColor = MyColor(60, 60, 90, 255); cb.txtColor = MyColor(230, 235, 255, 255);
+            cb.lblFontSize = LBL_FS; cb.listItemHeight = 22; cb.dropdownMaxRows = 10;
+            cb.selectedIndex = 0;
+            std::vector<std::string> codes;
+            for (const Translator::Language& l : langs)
+            {
+                if (config.myConfig.language == l.code) cb.selectedIndex = static_cast<int>(codes.size());
+                cb.items.push_back(Translator::Get().IsInstalled(l.code) ? std::wstring(l.name) : std::wstring(l.name) + L"  (download)"); codes.push_back(l.code);
+            }
+            cb.onSelectionChanged = [codes](int i) { if (i >= 0 && i < static_cast<int>(codes.size())) config.myConfig.language = codes[static_cast<size_t>(i)]; };
+            configWindow->AddControl(cb);
+        }
+        y += ROW;
+        // Demo Play Length: the slider steps through the offered lengths only; read live by the demo loop (see GamingAI::DemoTimeLimit)
+        addSliderRow("t0_demolen", y, L"Demo Play Length:", false, 0,
+            0.0f, static_cast<float>(kDemoLengthCount - 1), static_cast<float>(DemoLengthIndex(config.myConfig.demoLengthMinutes)),
+            [](float v) {
+                const int minutes = kDemoLengthMinutes[std::clamp(static_cast<int>(std::round(v)), 0, kDemoLengthCount - 1)];
+                return CfgFmtInt(minutes) + (minutes == kDemoLengthMinutes[kDemoLengthCount - 1] ? L" Max" : L" Min");
+            },
+            [](float v) { config.myConfig.demoLengthMinutes = kDemoLengthMinutes[std::clamp(static_cast<int>(std::round(v)), 0, kDemoLengthCount - 1)]; });
+
     }
 
     // ===================================================================
@@ -1200,6 +1241,14 @@ void GUIManager::CreateConfigWindow()
             [](float v) {
                 config.myConfig.fov = (long double)std::clamp(std::round(v), 20.0f, 120.0f);
                 config.applyLive();
+            });
+        y += ROW;
+
+        addTogSlider("t2_autofov", y, L"Auto FOV (Performance):", config.myConfig.autoFov, false, 2,
+            [refreshVideoLocks](bool on) {
+                config.myConfig.autoFov = on;
+                config.applyLive();
+                refreshVideoLocks();
             });
         y += ROW;
 
@@ -1510,6 +1559,26 @@ void GUIManager::CreateConfigWindow()
             [](bool on) { config.myConfig.vectorEffects = on; });
         y += ROW;
 
+        // INTERLEAVE: show only every 2nd line of the vector picture (the lines between stay black).  Horiz and Vert exclude each other: switching one
+        // ON switches the other OFF, and its toggle slides back to show it (applies live; the vector demo reads both every frame).
+        auto setToggle = [weakWin](const std::string& pfx, bool on) {
+            auto w = weakWin.lock();
+            if (!w) return;
+            for (auto& c : w->controls) if (c.id == pfx + "_tog") c.sliderValue = on ? 1.0f : 0.0f;
+        };
+        addTogSlider("t2_vilh", y, L"Horiz Interleave:", config.myConfig.vectorInterleaveH, false, 2,
+            [setToggle](bool on) {
+                config.myConfig.vectorInterleaveH = on;
+                if (on && config.myConfig.vectorInterleaveV) { config.myConfig.vectorInterleaveV = false; setToggle("t2_vilv", false); }
+            });
+        y += ROW;
+        addTogSlider("t2_vilv", y, L"Vert Interleave:", config.myConfig.vectorInterleaveV, false, 2,
+            [setToggle](bool on) {
+                config.myConfig.vectorInterleaveV = on;
+                if (on && config.myConfig.vectorInterleaveH) { config.myConfig.vectorInterleaveH = false; setToggle("t2_vilh", false); }
+            });
+        y += ROW;
+
         // --- Parent / child availability: a child row is greyed out and inert while its parent option is off ---
         *videoLocks = [setRowEnabled]() {
             const auto& c = config.myConfig;
@@ -1533,6 +1602,10 @@ void GUIManager::CreateConfigWindow()
 
             // Emission
             setRowEnabled("t2_emisint", c.emissionEnabled);
+
+            // Manual FOV is intentionally unavailable while Auto FOV owns the
+            // live vector projection.  Re-enable it as soon as Auto FOV is off.
+            setRowEnabled("t2_fov", !c.autoFov);
 
             // Target FPS controls frame pacing for every quality level; Auto also adapts detail.
             setRowEnabled("t2_vqfps", true);
@@ -1589,15 +1662,6 @@ void GUIManager::CreateConfigWindow()
             0.0001f, 0.0100f, (float)config.myConfig.joystickRotationSensitivity,
             [](float v) { return CfgFmtFloat((long double)v, 5); },
             [](float v) { config.myConfig.joystickRotationSensitivity = (long double)v; });
-    }
-
-    // ===================================================================
-    // TAB 4: KEY MAPPING (placeholder)
-    // ===================================================================
-    {
-        float y = CY + 5.0f * ROW;
-        addLabel("t4_info", CX + 50.0f, y, 560.0f, ROW_H,
-            L"Key Mapping editor - coming in a future update.", 14.0f, false);
     }
 
     // ===================================================================
@@ -2105,7 +2169,7 @@ void GUIManager::CreateConfigWindow()
                 r->DrawLine(closeX + 5.0f, closeY + 4.0f, closeX + 15.0f, closeY + 14.0f, neon, 1.5f, true);
                 r->DrawLine(closeX + 15.0f, closeY + 4.0f, closeX + 5.0f, closeY + 14.0f, neon, 1.5f, true);
 
-                const float tabW = ww / 5.0f;
+                const float tabW = ww / static_cast<float>(kCfgTabCount);
                 const float tabX = wx + static_cast<float>(*actTab) * tabW;
                 r->DrawLine(tabX + 4.0f, wy + kTH + 25.0f, tabX + tabW - 4.0f,
                     wy + kTH + 25.0f, MyColor(255, 220, 80, sc(230)), 2.0f, true);
@@ -2234,7 +2298,7 @@ void GUIManager::CreateConfigWindow()
             // Selected tab receives a moving vector highlight after the
             // retained controls have rendered, keeping the effect in sync
             // with the active settings page without changing hit testing.
-            const float tabW = ww / 5.0f;
+            const float tabW = ww / static_cast<float>(kCfgTabCount);
             const float tabX = wx + static_cast<float>(*actTab) * tabW;
             const float tabGlow = 0.55f + 0.45f * std::sin(anim * 3.0f);
             r->DrawLine(tabX + 4.0f, wy + kTH + 25.0f, tabX + tabW - 4.0f, wy + kTH + 25.0f,

@@ -18,6 +18,7 @@
 
 #include <sstream>
 #include <fstream>
+#include "SecureSave.h"                   // the score table is sealed (encrypted + checksummed) on disk
 
 //==================================================================================================
 // MyMath - table driven trigonometry
@@ -951,7 +952,8 @@ bool MyHighScores::RecordDemoScore(int game, int score, int wave, double seconds
 
 void MyHighScores::Load()
 {
-    std::ifstream in(m_file);
+    std::string sealed; SecureSave::Read(m_file, sealed);       // unsealed or altered reads as empty, which resets the table
+    std::istringstream in(sealed);
     std::string line;
     // Scores from the old rules cannot be compared with recorded runs under
     // the new rules. Migrate once; the schema marker prevents future resets.
@@ -992,8 +994,7 @@ static std::string HsFileName(const char* name)
 void MyHighScores::Flush()
 {
     if (!m_dirty || m_file.empty()) return;
-    std::ofstream out(m_file, std::ios::trunc);
-    if (!out) return;                                      // read-only location: scores just stay in memory
+    std::ostringstream out;
     m_dirty = false;
     out << "CPGE_HIGHSCORES_2\n"; out.precision(12);
     for (int g = 0; g < kMaxGames; ++g)
@@ -1013,6 +1014,7 @@ void MyHighScores::Flush()
         for (const auto& table : m_times[g]) for (const Entry& entry : table.entries) if (entry.raceSeconds > 0)
             out << "T " << g << ' ' << table.context << ' ' << entry.raceSeconds << ' ' << entry.score << ' ' << entry.wave << ' ' << entry.demo << ' ' << HsFileName(entry.name) << ' ' << entry.seconds << ' ' << entry.replay << '\n';
     }
+    if (!SecureSave::Write(m_file, out.str())) m_dirty = true;      // read-only location: scores just stay in memory
 }
 
 void MyHighScores::SubmitName(const char* name)

@@ -70,7 +70,11 @@ bool VulkanRenderer::LoadTextureFromFilePlatform(const std::wstring& filename, b
                 L"[VulkanRenderer] stb_image failed to load: " + filename);
             return false;
         }
-        VulkanTexture tex = CreateTextureFromRGBA(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        // Phones often offer no BGRA sRGB swap chain, leaving a UNORM one that applies no gamma on write.  Sampling an sRGB
+        // texture into it darkens and reddens the picture, so the texture's format follows the swap chain's.
+        const bool srgbTarget = (m_swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB || m_swapchainFormat == VK_FORMAT_R8G8B8A8_SRGB);
+        VulkanTexture tex = CreateTextureFromRGBA(pixels, static_cast<uint32_t>(w), static_cast<uint32_t>(h),
+                                                  srgbTarget ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
         stbi_image_free(pixels);
         if (!tex.isValid) return false;
         if (is2D) { DestroyVulkanTexture(m_textures2D[textureId]); m_textures2D[textureId] = tex; }

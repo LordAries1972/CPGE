@@ -3,7 +3,7 @@
 **Cross Platform Gaming Engine by Daniel J. Hobson**  
 *Melbourne, Australia 2023-2026*
 
-*Current Build Version: v0.1.1967*
+*Current Build Version: v0.1.1969*
 
 ---
 
@@ -4525,6 +4525,20 @@ Engine notes for the newer standalone systems (added to the master in the Decemb
 - **`SongDecoder`:** decodes a whole compressed song to mono float samples for beat and pitch analysis.
 - **`AssetCache.h`:** encrypted, checksummed, compressed disk cache of decoded images, so later runs skip the decode.
 - **`LoadTrack.h`:** thread-safe registry of what is being loaded, for the loading screen.
+
+#### December 29, 2026
+
+Engine merge: translation system, sealed saves, model library viewer and fixes.
+
+- **Translation system:** new `translate.h` / `translate.cpp` (`Translator`): UTF-8 `.lang` / sealed `.lpk` language packs in `Assets/Lang`, a Language drop-down on the System Configuration Game Play tab (default English, saved), download of a pack that is not installed with a modal download screen (click to cancel). `GUIManager` captions and `MyVectorText` (`DrawVectorText`, `DrawUiText`, `DrawBanner`) are translated. 16 complete packs included: German, Spanish, French, Italian, Portuguese, Dutch, Polish, Chinese, Japanese, Korean, Hindi, Arabic, Russian, Turkish, Bengali, Urdu. Machine translated (Meta NLLB-200, CC BY-NC 4.0, non-commercial) and not yet verified by native speakers.
+- **Translation tools:** `Tools/Translate/` (`build_lang.py`, `languages.py`, `pack_lang.py`, fixes).
+- **Vector outlines for every script:** new `VectorScript.h` / `.cpp` (DirectWrite on Windows; other platforms use the platform text renderer).
+- **VectorGallery:** new `VectorGallery.h` / `.cpp`, a viewer for the shared `VectorShapes` model library (`Docs/VectorGallery-Example-Usage.md`).
+- **System Configuration:** four tabs (the Key Mapping placeholder is removed), Language, Auto Fire, Demo Play Length, Auto FOV and Horiz / Vert Interleave rows; drawn drop-down chevron and list scroll bar; open drop-downs paint over the window frame.
+- **Sealed saves:** new `SecureSave.h`; the score table is encrypted and checksummed on disk. `PUNPack` is initialised before the configuration is read on every platform.
+- **GamingAI:** direction commitment, threat latch and purchase planning added.
+- **Renderers / platforms:** Vulkan textured quads join the GPU 2D queue; Android Vulkan sRGB fix; macOS scroll wheel and iOS multi-finger touch; the fixed base-resolution option is removed.
+- **Build:** `cmake-build.bat` argument checks and `Includes.h` retry.
 
 ### November 2026 - Vector system merged into the base engine
 

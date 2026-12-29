@@ -126,6 +126,9 @@ set(SOURCES
     ${SRC_DIR}/VectorShapes.cpp
     ${SRC_DIR}/VectorRadar.cpp
     ${SRC_DIR}/VectorRender.cpp
+    ${SRC_DIR}/VectorScript.cpp
+    ${SRC_DIR}/VectorGallery.cpp
+    ${SRC_DIR}/translate.cpp
     ${SRC_DIR}/XMLParser.cpp
 )
 

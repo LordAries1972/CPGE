@@ -1375,6 +1375,7 @@ int main(int argc, char* argv[])
 
     baseDir = sysUtils.Get_Current_Directory();
 
+    punPack.Initialize();                                    // PUNPack first: it decodes the sealed GameConfig.cfg
     // Load in our Configuration file.
     config.loadConfig();
 
@@ -1523,6 +1524,7 @@ void android_main(struct android_app* app)
     if (!AndroidApp::GetInternalDataPath().empty())
         config.setConfigFile(sysUtils.widen(AndroidApp::GetInternalDataPath() + "/GameConfig.cfg"));
 
+    punPack.Initialize();                                    // PUNPack first: it decodes the sealed GameConfig.cfg
     // Load in our Configuration file.
     config.loadConfig();
 
@@ -1588,6 +1590,7 @@ extern "C" int AppleApp_RunEngine(void* metalLayer)
     if (!AppleApp::InstallAssets())
         debug.logLevelMessage(LogLevel::LOG_WARNING, L"[Apple] Game assets could not be fully installed to the writable data directory.");
 
+    punPack.Initialize();                                    // PUNPack first: it decodes the sealed GameConfig.cfg
     // Load in our Configuration file.
     config.loadConfig();
 
@@ -1604,6 +1607,33 @@ extern "C" int AppleApp_RunEngine(void* metalLayer)
 
     return RunEngine(nullptr, 0);
 }
+
+// AppleApp_HandleWheel - macOS mouse wheel / trackpad scroll, in the same 120-per-notch units as WM_MOUSEWHEEL (positive = up).  A trackpad
+// reports small pixel deltas: about 12 make one notch, and the remainder is kept so slow scrolling still adds up.
+extern "C" void AppleApp_HandleWheel(float deltaY, int32_t precise)
+{
+    static float remainder = 0.0f;
+    remainder += precise ? deltaY / 12.0f : deltaY;
+    const int notches = static_cast<int>(remainder);              // whole notches only (toward zero)
+    if (notches == 0) return;
+    remainder -= static_cast<float>(notches);
+    guiManager.HandleMouseWheel(notches * 120);
+}
+
+#if defined(PLATFORM_IOS)
+// AppleApp_HandleTouchEvent - one finger of an iOS touch (AppleApp.mm calls it for EVERY finger).  id = unique while the finger is down;
+// action: 0 = down, 1 = up / cancel, 2 = move.  Every finger goes to VectorPlatform's touch table; only the first finger down drives the GUI cursor.
+extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action);
+extern "C" void AppleApp_HandleTouchEvent(int32_t id, float x, float y, int32_t action)
+{
+    VectorPlatform::SetTouch(id, x, y, action != 1);
+    static int primaryId = -1;                                  // the finger that owns the GUI cursor (-1 = none)
+    if (action == 0 && primaryId < 0) primaryId = id;
+    if (id != primaryId) return;
+    AppleApp_HandlePointerEvent(x, y, action);
+    if (action == 1) primaryId = -1;                            // the next finger down takes over
+}
+#endif // PLATFORM_IOS
 
 // AppleApp_HandlePointerEvent — pointer input bridge for AppleApp.mm
 // (macOS mouse, iOS touch). AppleApp.mm converts the event to pixels in

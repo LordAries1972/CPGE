@@ -19,6 +19,8 @@
 
 extern LightsManager lightsManager;      // defined in main.cpp
 #include "MathPrecalculation.h"
+#include "translate.h"                   // on-screen text in the player's language
+#include "VectorScript.h"                // vector outlines for scripts the stroke font has no letters for
 
 #include <algorithm>
 #include <cstdarg>
@@ -1145,9 +1147,48 @@ namespace MyVectorText
                      case L'.': return &Period; case L',': return &Comma; default: return GetSymbolGlyph(c); }      // every other symbol (see GetSymbolGlyph)
     }
 
-    void DrawVectorText(Renderer& r, const std::wstring& text, float x, float y,
+    // SCRIPTS WITHOUT STROKE SHAPES (accented, Cyrillic, East Asian, Indic, Arabic ...): when the string holds such a letter the WHOLE string is drawn
+    // from font outlines (VectorScript), or by the platform's text renderer where no outlines exist.  Returns false when the stroke font can draw it.
+    // Pure ASCII costs one pass over the string.  Render thread only.  y is the text's vertical centre; maxWidth > 0 shrinks the line to fit.
+    static bool ScriptText(Renderer& r, const wchar_t* s, size_t n, float x, float y, float h, const MyColor& col, bool centered, float maxWidth)
+    {
+        float ems = 0.0f; bool needed = false;
+        for (size_t i = 0; i < n; ++i)
+        {
+            ems += (s[i] >= 0x2E80) ? 1.0f : 0.55f;                                // East Asian letters are full width
+            if (!needed && s[i] >= 0x80 && !GetGlyph(s[i])) needed = true;
+        }
+        if (!needed) return false;
+        static std::wstring text; text.assign(s, n);                               // (reused: no allocation once grown)
+        if (const VectorScript::Shape* shape = VectorScript::Get(text))
+        {
+            float em = h * 1.40f;
+            if (maxWidth > 0.0f && shape->width * em > maxWidth) em = maxWidth / shape->width;
+            const float left = centered ? x - shape->width * em * 0.5f : x, base = y + em * 0.35f;
+            const float th = (std::max)(0.55f, em * 0.026f);
+            const std::vector<float>& g = shape->segments;
+            for (size_t i = 0; i + 3 < g.size(); i += 4)
+            {
+                const float xa = left + g[i] * em, ya = base + g[i + 1] * em, xb = left + g[i + 2] * em, yb = base + g[i + 3] * em;
+                const float dx = xb - xa, dy = yb - ya, len = std::sqrt(dx * dx + dy * dy);
+                if (len < 0.01f) continue;
+                const float ux = -dy / len * th, uy = dx / len * th;
+                const Vector2 quad[4] = { Vector2(xa + ux, ya + uy), Vector2(xb + ux, yb + uy), Vector2(xb - ux, yb - uy), Vector2(xa - ux, ya - uy) };
+                r.DrawFilledPolygon(quad, 4, col);
+            }
+            return true;
+        }
+        float size = h * 1.45f, width = ems * size;
+        if (maxWidth > 0.0f && width > maxWidth) { size *= maxWidth / width; width = maxWidth; }
+        r.DrawMyText(text, Vector2(centered ? x - width * 0.5f : x, y - size * 0.6f), col, size);
+        return true;
+    }
+
+    void DrawVectorText(Renderer& r, const std::wstring& english, float x, float y,
                         float h, const MyColor& col, bool centered)
     {
+        const std::wstring& text = Translator::Get().Active() ? Translator::Get().Tr(english) : english;
+        if (ScriptText(r, text.c_str(), text.size(), x, y, h, col, centered, 0.0f)) return;
         const float adv = h * 0.78f;
         const float start = centered ? x - static_cast<float>(text.size()) * adv * 0.5f : x;
         const float thickness = (std::max)(1.0f, h * 0.075f);
@@ -1176,9 +1217,11 @@ namespace MyVectorText
     }
 
     // ---- DrawUiText: the clear, crisp stroke text of the vector windows (see VectorRender.h) ----
-    void DrawUiText(Renderer& r, const std::wstring& text, float x, float y, float h, const MyColor& col, bool centered, float maxWidth)
+    void DrawUiText(Renderer& r, const std::wstring& english, float x, float y, float h, const MyColor& col, bool centered, float maxWidth)
     {
-        if (text.empty() || h <= 0.5f) return;
+        if (english.empty() || h <= 0.5f) return;
+        const std::wstring& text = Translator::Get().Active() ? Translator::Get().Tr(english) : english;
+        if (ScriptText(r, text.c_str(), text.size(), x, y, h, col, centered, maxWidth)) return;
         // Layout: every character takes one advance cell (a space a little less).  Measured first so maxWidth can shrink the whole line to fit.
         const float kAdv = 0.84f, kSpace = 0.62f;
         float cells = 0.0f;
@@ -1268,7 +1311,9 @@ namespace MyVectorText
 
     void DrawBanner(Renderer& r, const wchar_t* text, float cx, float cy, float h, const MyColor& col, float time, float age, float maxWidth)
     {
+        text = Translator::Get().TrC(text);
         const int n = static_cast<int>(std::wcslen(text));
+        if (ScriptText(r, text, static_cast<size_t>(n), cx, cy, h, col, true, maxWidth)) return;   // (drawn whole, without the letter animation)
         // Letters advance 0.8 x height, plus one letter width: shrink when a width limit is given.
         if (maxWidth > 0.0f && n > 0) h = (std::min)(h, maxWidth / (0.80f * static_cast<float>(n - 1) + 1.0f));
         const float adv = h * 0.80f, x0 = cx - static_cast<float>(n - 1) * adv * 0.5f;

@@ -118,22 +118,21 @@ bool Configuration::loadConfig() {
         myConfig.MipMapping = j["MipMapping"];
         myConfig.BackCulling = j["BackCulling"];
         myConfig.aiRecordSessions = j.value("aiRecordSessions", true);
-        myConfig.aiRecallRecent = j.value("aiRecallRecent", true);
+        myConfig.aiRecallRecent = j.value("aiRecallRecent", false);
         myConfig.aiAdaptiveStrategies = j.value("aiAdaptiveStrategies", true);
-        myConfig.aiRestartCountdown = j.value("aiRestartCountdown", true);
+        myConfig.aiRestartCountdown = j.value("aiRestartCountdown", false);
         // Recording master enable: the default is the platform-guarded field default, so it applies only when the key is absent.
         // NOT part of calculateChecksum(): adding it there would fail validation on every existing config and reset it.
         myConfig.enableRecording = j.value("enableRecording", myConfig.enableRecording);
+        myConfig.autoFire = j.value("autoFire", false);
+        myConfig.language = j.value("language", std::string("en"));
+        myConfig.demoLengthMinutes = kDemoLengthMinutes[DemoLengthIndex(j.value("demoLengthMinutes", kDemoLengthDefault))];
         myConfig.showDebugInfo = j.value("showDebugInfo", false);
         myConfig.buildVersion = j["buildVersion"];
         myConfig.buildSubVersion = j["buildSubVersion"];
         myConfig.build = j["build"];
         myConfig.fov = j["fov"];
         myConfig.autoFov = j.value("autoFov", false);
-        myConfig.autoFire = j.value("autoFire", false);
-        myConfig.demoLengthMinutes = kDemoLengthMinutes[DemoLengthIndex(j.value("demoLengthMinutes", kDemoLengthDefault))];
-        myConfig.vectorInterleaveH = j.value("vectorInterleaveH", false);
-        myConfig.vectorInterleaveV = j.value("vectorInterleaveV", false) && !myConfig.vectorInterleaveH;     // never both (Horiz wins a hand-edited file)
         myConfig.maxPitch = j["maxPitch"];
         myConfig.minPitch = j["minPitch"];
         myConfig.nearPlane = j["nearPlane"];
@@ -149,8 +148,8 @@ bool Configuration::loadConfig() {
         myConfig.TTSVolume = std::clamp(j.value("TTSVolume", 1.0), 0.0, 1.0);
         myConfig.UseTTS = j["UseTTS"];
         myConfig.displayMode      = j.value("displayMode",      2);
-        myConfig.resolutionWidth  = j.value("resolutionWidth",  1920);
-        myConfig.resolutionHeight = j.value("resolutionHeight", 1080);
+        myConfig.resolutionWidth  = j.value("resolutionWidth",  1152);
+        myConfig.resolutionHeight = j.value("resolutionHeight", 864);
         myConfig.refreshRate      = j.value("refreshRate",      60);
         myConfig.rendererType     = j.value("rendererType", 0);
         myConfig.buffering        = j.value("buffering", 1);
@@ -175,12 +174,12 @@ bool Configuration::loadConfig() {
         myConfig.brightness       = std::clamp(j.value("brightness", 1.0), 0.5, 1.5);
         myConfig.contrast         = std::clamp(j.value("contrast",   1.0), 0.5, 1.5);
         myConfig.renderAngle      = std::clamp(j.value("renderAngle", 0), 0, 3);   // Render Angle: 0 / 90 / 180 / 270 deg
-        myConfig.baseResolution   = std::clamp(j.value("baseResolution", 1), 0, 1);  // fixed 1176 x 864 internal resolution (RenderAngle.h)
-        RenderAngle::BaseOnRef()  = (myConfig.baseResolution != 0);                // read by every renderer when it latches its mode
         myConfig.emissionEnabled   = j.value("emissionEnabled", true);
         myConfig.emissionIntensity = std::clamp(j.value("emissionIntensity", 1.0), 0.0, 3.0);
         // Vector system quality: optional keys (older configs do not have them), clamped to the ranges the Video tab offers.
         myConfig.vectorQuality    = std::clamp(j.value("vectorQuality", 0), 0, 3);
+        myConfig.buildingMapQuality = std::clamp(j.value("buildingMapQuality", 1), 0, 2);
+        myConfig.showMiniMap = j.value("showMiniMap", true);
         myConfig.vectorAutoOptimizeGames = j.value("vectorAutoOptimizeGames", false);
         myConfig.vectorLighting   = std::clamp(j.value("vectorLighting", 2), 0, 3);
         myConfig.vectorTargetFps  = std::clamp(j.value("vectorTargetFps", 60), 20, 240);
@@ -188,6 +187,8 @@ bool Configuration::loadConfig() {
         myConfig.vectorShadows    = j.value("vectorShadows", true);
         myConfig.vectorParticles  = std::clamp(j.value("vectorParticles", 1.0), 0.25, 1.0);
         myConfig.vectorEffects    = j.value("vectorEffects", true);
+        myConfig.vectorInterleaveH = j.value("vectorInterleaveH", false);
+        myConfig.vectorInterleaveV = j.value("vectorInterleaveV", false) && !myConfig.vectorInterleaveH;     // never both (Horiz wins a hand-edited file)
         myConfig.chksum = j["chksum"];
     }
     catch (const std::exception& e) {
@@ -287,13 +288,12 @@ bool Configuration::saveConfig() {
         j["aiAdaptiveStrategies"] = myConfig.aiAdaptiveStrategies;
         j["aiRestartCountdown"] = myConfig.aiRestartCountdown;
         j["enableRecording"] = myConfig.enableRecording;
+        j["autoFire"] = myConfig.autoFire;
+        j["language"] = myConfig.language;
+        j["demoLengthMinutes"] = myConfig.demoLengthMinutes;
         j["showDebugInfo"] = myConfig.showDebugInfo;
         j["fov"] = myConfig.fov;
         j["autoFov"] = myConfig.autoFov;
-        j["autoFire"] = myConfig.autoFire;
-        j["demoLengthMinutes"] = myConfig.demoLengthMinutes;
-        j["vectorInterleaveH"] = myConfig.vectorInterleaveH;
-        j["vectorInterleaveV"] = myConfig.vectorInterleaveV;
         j["maxPitch"] = myConfig.maxPitch;
         j["minPitch"] = myConfig.minPitch;
         j["zoomSensitivity"] = myConfig.zoomSensitivity;
@@ -332,12 +332,15 @@ bool Configuration::saveConfig() {
         j["brightness"]       = myConfig.brightness;
         j["contrast"]         = myConfig.contrast;
         j["renderAngle"]      = myConfig.renderAngle;
-        j["baseResolution"]   = myConfig.baseResolution;
         j["emissionEnabled"]   = myConfig.emissionEnabled;
         j["emissionIntensity"] = myConfig.emissionIntensity;
         j["vectorQuality"]     = myConfig.vectorQuality;
+        j["buildingMapQuality"] = myConfig.buildingMapQuality;
+        j["showMiniMap"] = myConfig.showMiniMap;
         j["vectorAutoOptimizeGames"] = myConfig.vectorAutoOptimizeGames;
         j["vectorLighting"]    = myConfig.vectorLighting;
+        j["vectorInterleaveH"] = myConfig.vectorInterleaveH;
+        j["vectorInterleaveV"] = myConfig.vectorInterleaveV;
         j["vectorTargetFps"]   = myConfig.vectorTargetFps;
         j["vectorDetailDist"]  = myConfig.vectorDetailDist;
         j["vectorShadows"]     = myConfig.vectorShadows;

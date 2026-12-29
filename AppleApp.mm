@@ -75,6 +75,8 @@
 // Bridges implemented in main.cpp (Apple arm).
 extern "C" int AppleApp_RunEngine(void* metalLayer);
 extern "C" void AppleApp_HandlePointerEvent(float x, float y, int32_t action);
+extern "C" void AppleApp_HandleTouchEvent(int32_t id, float x, float y, int32_t action);   // iOS: one finger (main.cpp)
+extern "C" void AppleApp_HandleWheel(float deltaY, int32_t precise);   // macOS: wheel / trackpad scroll (main.cpp)
 extern "C" void AppleApp_SetPointerSpace(float width, float height);   // the view's size in the pointer's pixels (Render Angle mapping)
 
 // Bridge implemented in apple-joystick.mm (Apple arm) — plain-C entry
@@ -425,7 +427,7 @@ void CenterWindow()
         addLocalMonitorForEventsMatchingMask:
             (NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged |
              NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
-             NSEventMaskLeftMouseDragged | NSEventMaskMouseMoved)
+             NSEventMaskLeftMouseDragged | NSEventMaskMouseMoved | NSEventMaskScrollWheel)
         handler:^NSEvent* (NSEvent* event) {
             [self handleEvent:event];
             return event;
@@ -483,6 +485,16 @@ void CenterWindow()
                 KeyboardHandler::GetInstance().HandleMacOSKeyEvent(
                     mods[i].keyCode, isDown, modifiers);
             }
+            break;
+        }
+        case NSEventTypeScrollWheel:
+        {
+            // Mouse wheel / trackpad scroll -> the games' wheel (card-game zoom, RTS zoom, lists).  Normalised so scrolling UP is positive whatever the
+            // "natural scrolling" setting is; a trackpad reports fine pixel deltas, which main.cpp turns back into whole notches.
+            float dy = (float)[event scrollingDeltaY];
+            if ([event isDirectionInvertedFromDevice])
+                dy = -dy;
+            AppleApp_HandleWheel(dy, [event hasPreciseScrollingDeltas] ? 1 : 0);
             break;
         }
         case NSEventTypeLeftMouseDown:
@@ -602,6 +614,7 @@ void CenterWindow()
 - (void)loadView
 {
     self.view = [[[CPGEView alloc] initWithFrame:[[UIScreen mainScreen] bounds]] autorelease];
+    self.view.multipleTouchEnabled = YES;                // the pad needs several fingers at once (stick + buttons, pinch)
 }
 
 - (void)viewDidLoad
@@ -692,17 +705,18 @@ void CenterWindow()
         };
 }
 
-// Touch: only the first finger drives the GUI cursor (mirrors Android —
-// extra fingers are ignored). UIKit coordinates are already top-left
-// origin in points; scale to pixels.
+// Touch: EVERY finger in the set is reported (the on-screen pad needs the stick, the buttons and pinch at the same time); the engine decides
+// which one drives the GUI cursor (AppleApp_HandleTouchEvent, main.cpp).  UIKit coordinates are already top-left origin in points; scale to
+// pixels.  A UITouch object lives from touchesBegan to touchesEnded / Cancelled, so its address is a stable finger id (no allocation).
 - (void)handleTouches:(NSSet<UITouch*>*)touches action:(int32_t)action
 {
-    UITouch* touch = [touches anyObject];
-    if (!touch)
-        return;
-    CGPoint p = [touch locationInView:self.view];
     const float scale = g_contentScale;
-    AppleApp_HandlePointerEvent((float)p.x * scale, (float)p.y * scale, action);
+    for (UITouch* touch in touches)
+    {
+        const CGPoint p = [touch locationInView:self.view];
+        const int32_t fingerId = (int32_t)(((uintptr_t)touch >> 4) & 0x3fffffff);
+        AppleApp_HandleTouchEvent(fingerId, (float)p.x * scale, (float)p.y * scale, action);
+    }
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event

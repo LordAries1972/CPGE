@@ -25,6 +25,7 @@ set "ARG1="
 set "ARG2="
 set "CLEAN_BUILD="
 set "CLEAN_ARG="
+set "EXTRA_ARGS="
 for %%A in (%*) do (
     if /i "%%~A"=="-clean" (
         set "CLEAN_BUILD=1"
@@ -33,6 +34,8 @@ for %%A in (%*) do (
         set "ARG1=%%~A"
     ) else if not defined ARG2 (
         set "ARG2=%%~A"
+    ) else (
+        set "EXTRA_ARGS=1"
     )
 )
 
@@ -42,6 +45,16 @@ if /i "%ARG1%"=="-h"     goto :help
 if /i "%ARG1%"=="--help" goto :help
 if /i "%ARG1%"=="/h"     goto :help
 if "%ARG1%"=="/?"        goto :help
+
+:: Reject typos before changing source files or consuming a build number.
+if defined EXTRA_ARGS (
+    echo ERROR: Too many arguments. Use cmake-build help for usage.
+    exit /b 1
+)
+if not "%ARG2%"=="" if /i not "%ARG2%"=="debug" if /i not "%ARG2%"=="release" (
+    echo ERROR: Configuration must be Debug or Release.
+    exit /b 1
+)
 
 :: Locate cmake from PATH — no hardcoded path.
 set CMAKE_EXE=
@@ -240,18 +253,17 @@ if not defined SKIP_VERSION_INCREMENT (
 :: The Windows block uses 8 spaces; Linux/Android use //#define (no gap),
 :: so [ \t]+ after optional // safely targets only the Windows block.
 echo Patching Includes.h: enabling %RENDERER_DEFINE% on %DETECTED_OS% ...
-powershell -NoProfile -Command "& { $define='%RENDERER_DEFINE%'; $f='%SCRIPT_DIR%Includes.h'; $t=[IO.File]::ReadAllText($f); foreach ($d in @('DIRECTX_11','DIRECTX_12','OPENGL','VULKAN','RADEON')) { $t=$t -replace ('(?m)^(?://)?([ \t]+#define __USE_'+$d+'__)'), '//$1' }; $t=$t -replace ('(?m)^//([ \t]+#define '+$define+')'), '$1'; [IO.File]::WriteAllText($f,$t) }"
+:: Includes.h is used throughout the engine. Preserve its timestamp when the
+:: selected renderer is already active, so incremental builds stay incremental.
+powershell -NoProfile -Command "& { $ErrorActionPreference='Stop'; $define='%RENDERER_DEFINE%'; $f='%SCRIPT_DIR%Includes.h'; $original=[IO.File]::ReadAllText($f); $t=$original; foreach ($d in @('DIRECTX_11','DIRECTX_12','OPENGL','VULKAN','RADEON')) { $t=$t -replace ('(?m)^(?://)?([ \t]+#define __USE_'+$d+'__)'), '//$1' }; $t=$t -replace ('(?m)^//([ \t]+#define '+$define+')'), '$1'; if ($t -cne $original) { for ($i=1; ; $i++) { try { [IO.File]::WriteAllText($f,$t); break } catch { if ($i -ge 30) { throw }; Write-Host '  Includes.h is in use by another program; retrying ...'; Start-Sleep -Seconds 1 } } } }"
 if errorlevel 1 (
     echo ERROR: Failed to patch Includes.h — build aborted.
     exit /b 1
 )
 echo Includes.h patched.
 
-:: --- Kill stale compiler processes ---
-:: Release any file handles left by a previous cancelled or failed build
-:: before we start a new one. Ctrl+C cannot be trapped in batch so this
-:: "kill at start" is the primary guarantee.
-call :killcompiler
+:: Compiler processes may belong to another checkout or an active IDE build.
+:: Leave their lifetime to MSBuild instead of terminating them globally.
 
 set "BUILD_DIR=%SCRIPT_DIR%build\%RENDERER%\%CONFIG%"
 
@@ -279,6 +291,8 @@ for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "if ([IO.File]
 echo Building: OS=%DETECTED_OS%  Renderer=%RENDERER%  GameName=%GAME_NAME_VAL%  Config=%CONFIG%  Dir=%BUILD_DIR%
 echo.
 
+rem Seal the development credits.dat into credits.bin + CreditsSeal.h (skipped without Python: the committed pair is used).
+where python >nul 2>nul && python "%SCRIPT_DIR%Tools\SealCredits.py"
 "%CMAKE_EXE%" -S "%SCRIPT_DIR:~0,-1%" -B "%BUILD_DIR%" -G "Visual Studio 17 2022" -A x64 -DRENDERER:STRING=%RENDERER% -DGAME_NAME:STRING=%GAME_NAME_VAL%
 if errorlevel 1 goto :error
 
@@ -301,13 +315,17 @@ echo Build succeeded: %RENDERER% %CONFIG% -- %DATE%  %TIME%
 :: missing reset.bat stops the build here: a release must never ship
 :: with stale scores.
 if /i "%CONFIG%"=="Release" if defined CLEAN_BUILD (
-    if exist "%SCRIPT_DIR%reset.bat" (
-        echo Resetting high scores and recordings for a fresh start ^(clean release build^) ...
+    if "%CPGE_SKIP_RESET%"=="1" (
+        echo === RESET SKIPPED ^(CPGE_SKIP_RESET=1^): high scores and recordings are KEPT ===
+    ) else if exist "%SCRIPT_DIR%reset.bat" (
+        echo === RESET ^(Windows clean release build^): clearing high scores and recording files ^(reset.bat^) ===
+        echo     Deletes Assets\highscores.txt and Assets\Playbacks\ *.mp4, *.json, *.cpr, AI history, profiling files, saved games and GameConfig.cfg
         call "%SCRIPT_DIR%reset.bat"
         if errorlevel 1 (
             echo ERROR: reset.bat failed -- the build is stopped so a clean release never ships with stale scores.
             exit /b 1
         )
+        echo === RESET complete ===
     ) else (
         echo ERROR: reset.bat missing: "%SCRIPT_DIR%reset.bat"
         echo   It ships in the repo at the project root -- your checkout is incomplete.
@@ -340,8 +358,6 @@ if not defined SKIP_INSTALL (
 goto :end
 
 :error
-:: Release handles from the build that just failed or was cancelled
-call :killcompiler
 echo.
 echo Build FAILED: %RENDERER% %CONFIG% -- %DATE%  %TIME%
 exit /b 1
@@ -390,16 +406,16 @@ echo What a build does:
 echo   1. Increments the build number in Version.id / BuildInfo.h
 echo      (once per run - "all" only bumps it for the first pipeline).
 echo   2. Patches Includes.h so only the chosen renderer #define is active.
-echo   3. Stops stale cl.exe / mspdbsrv.exe processes.
-echo   4. Configures and builds into build\^<Renderer^>\^<Config^>
+echo   3. Configures and builds into build\^<Renderer^>\^<Config^>
 echo      (Visual Studio 17 2022, x64).
 echo   5. Runs install-debug.bat or install-release.bat on success.
 echo   6. On a clean release build only (-clean AND release), resets
 echo      the high scores and their recordings for a fresh start
 echo      (reset.bat): deletes Assets\highscores.txt and the
-echo      recording files in Assets\Playbacks\ (*.mp4, *.json, *.cpr).
-echo      The Playbacks\ folder itself is kept -- nothing recreates
-echo      it -- and unrelated files are never touched. A failed reset
+echo      recording files in Assets\Playbacks\ (*.mp4, *.json, *.cpr),
+echo      AI history, profiling files, saved games ^(chess, System Explorer^)
+echo      and GameConfig.cfg ^(recreated with defaults on first start^).
+echo      Folders are kept and unrelated files are never touched. A failed reset
 echo      stops the build here: a clean release build must never ship
 echo      with stale scores. Debug builds and builds without -clean
 echo      never reset, and neither does the bare "clean" directive,
@@ -417,12 +433,3 @@ echo.
 endlocal
 exit /b 0
 
-:: -----------------------------------------------------------------------
-:: Kill all cl.exe and mspdbsrv.exe processes to release any locked handles.
-:: Errors are suppressed — if nothing is running, taskkill exits non-zero
-:: but that is harmless.
-:: -----------------------------------------------------------------------
-:killcompiler
-taskkill /F /IM cl.exe       >nul 2>&1
-taskkill /F /IM mspdbsrv.exe >nul 2>&1
-exit /b 0

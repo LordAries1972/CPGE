@@ -153,6 +153,12 @@ inline int wcscat_s(wchar_t* d, size_t cap, const wchar_t* s)
     return n < cap ? wcsncpy_s(d + n, cap - n, s, _TRUNCATE) : EINVAL;
 }
 template <size_t N> int wcscat_s(wchar_t (&d)[N], const wchar_t* s) { return wcscat_s(d, N, s); }
+// Bounded append of at most `count` characters; truncates to fit and always terminates.
+inline int wcsncat_s(wchar_t* d, size_t cap, const wchar_t* s, size_t count)
+{
+    const size_t n = std::wcslen(d);
+    return n < cap ? wcsncpy_s(d + n, cap - n, s, count) : EINVAL;
+}
 inline int _wcsicmp(const wchar_t* a, const wchar_t* b)
 {
     for (;; ++a, ++b)

@@ -288,7 +288,35 @@ void VulkanRenderer::Blit2DObject(BlitObj2DIndexType iIndex, int iX, int iY)
 // transform maps onto the screen quad.
 bool VulkanRenderer::DrawTextureQuad(int textureId, const Vector2* quad, float u0, float v0, float u1, float v1)
 {
-    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS || !m_d2dTextures[textureId]) return false;
+    if (!quad || textureId < 0 || textureId >= MAX_TEXTURE_BUFFERS) return false;
+    // GPU 2D (see BeginGpu2D): the polygons are in the Vulkan queue, which is composited UNDER the Direct2D layer, so a picture drawn through
+    // Direct2D would cover everything (road textures over the cars).  The picture joins the same queue instead, keeping the painter's order:
+    // a 4 x 4 grid of cells whose corners follow the projective map (as on Linux / Android).
+    if (m_gpu2d)
+    {
+        if (!m_textures2D[textureId].isValid) return false;                     // the caller then fills it flat
+        constexpr int kN = 4;
+        VkVertex2D* v = Add2DVertices(textureId, kN * kN * 6);
+        if (!v) return false;
+        const VkVertex2D base = Colour2DVertex(MyColor(255, 255, 255, 255));
+        float h[8];
+        QuadHomography(quad, h);
+        auto put = [&](float s, float t)
+        {
+            const float w = h[6] * s + h[7] * t + 1.0f;
+            *v = base; v->x = (h[0] * s + h[1] * t + h[2]) / w; v->y = (h[3] * s + h[4] * t + h[5]) / w;
+            v->u = u0 + (u1 - u0) * s; v->v = v0 + (v1 - v0) * t; ++v;
+        };
+        for (int j = 0; j < kN; ++j)
+            for (int i = 0; i < kN; ++i)
+            {
+                const float s0 = static_cast<float>(i) / kN, s1 = static_cast<float>(i + 1) / kN;
+                const float t0 = static_cast<float>(j) / kN, t1 = static_cast<float>(j + 1) / kN;
+                put(s0, t0); put(s1, t0); put(s1, t1); put(s0, t0); put(s1, t1); put(s0, t1);
+            }
+        return true;
+    }
+    if (!m_d2dTextures[textureId]) return false;
     ComPtr<ID2D1DeviceContext> dc;
     if (!m_d2dRenderTarget || FAILED(m_d2dRenderTarget.As(&dc))) return false;
     float m[8];
